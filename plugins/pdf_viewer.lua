@@ -114,9 +114,15 @@ function PdfView:new(filename)
   self.page_count = 1
   self.page_sizes = {}
   self.zoom = 1.0
+  self.pan_x = 0
+  self.pan_y = 0
+  self.last_mouse_x = 0
+  self.last_mouse_y = 0
   self.mode = "browsh" -- Default to Browsh Character Sub-Pixel Engine
   self.inverted = false -- Dark / Inverted color mode toggle
   self.fit_mode = nil
+  self._pending_res_sync_at = nil
+  self._last_viewport_w = nil
   
   self.loading = (filename ~= nil and filename ~= "")
   self.loading_msg = self.loading and "Reading PDF character matrix..." or nil
@@ -150,31 +156,89 @@ function PdfView:get_filename()
 end
 
 function PdfView:get_page_dimensions(page_data)
-  if not page_data then
+  local meta = self.page_sizes and self.page_sizes[self.page]
+  if not page_data and not meta then
     return 850 * self.zoom, 1100 * self.zoom, 1.0, 1.0
   end
   if self.mode == "hd" then
-    local base_w = math.max(600, math.min(1000, (page_data.orig_w or 612) * (96 / 72)))
-    local base_h = base_w * ((page_data.h or 1100) / (page_data.w or 850))
+    local orig_w = (page_data and page_data.orig_w) or (meta and meta.w) or 612
+    local orig_h = (page_data and page_data.orig_h) or (meta and meta.h) or 792
+    local base_w = math.max(600, math.min(1200, math.max(orig_w * (96 / 72), self.size.x - 80 * SCALE)))
+    local ratio = (page_data and page_data.w and page_data.h and (page_data.h / math.max(1, page_data.w))) or (orig_h / math.max(1, orig_w))
+    local base_h = base_w * ratio
     local pw = base_w * self.zoom
     local ph = base_h * self.zoom
-    local scale_x = pw / (page_data.w or 850)
-    local scale_y = ph / (page_data.h or 1100)
+    local ref_w = (page_data and page_data.w) or pw
+    local ref_h = (page_data and page_data.h) or ph
+    local scale_x = pw / math.max(1, ref_w)
+    local scale_y = ph / math.max(1, ref_h)
     return pw, ph, scale_x, scale_y
   elseif self.mode == "browsh" then
     local char_w = math.max(6, self.font:get_width(" ")) * self.zoom
     local lh = self.font:get_height() * self.zoom
-    local pw = (page_data.cols or 110) * char_w
-    local ph = (page_data.rows or 60) * lh
+    local pw = (page_data and page_data.cols or 110) * char_w
+    local ph = (page_data and page_data.rows or 60) * lh
     return pw, ph, char_w, lh
   elseif self.mode == "text" then
-    local pw = math.min(self.size.x - 80 * SCALE, 850 * SCALE)
-    local lh = style.font:get_height() + 4 * SCALE
-    local lines = select(2, (page_data.text or ""):gsub("\n", "\n")) + 5
+    local pw = math.min(self.size.x - 80 * SCALE, 850 * SCALE) * self.zoom
+    local lh = (style.font:get_height() + 4 * SCALE) * self.zoom
+    local lines = select(2, (page_data and page_data.text or ""):gsub("\n", "\n")) + 5
     local ph = lines * lh
     return pw, ph, 1.0, 1.0
   end
   return 850 * self.zoom, 1100 * self.zoom, 1.0, 1.0
+end
+
+function PdfView:get_page_origin_x(pw)
+  if pw >= self.size.x - 40 * SCALE then
+    return self.position.x + 40 * SCALE - (self.scroll.x or 0)
+  end
+  return self.position.x + math.floor((self.size.x - pw) / 2 + (self.pan_x or 0))
+end
+
+function PdfView:get_page_origin_y(ph)
+  local avail_h = math.max(1, self.size.y - self.toolbar_h)
+  if ph >= avail_h - 40 * SCALE then
+    return self.position.y + self.toolbar_h + 20 * SCALE - (self.scroll.y or 0)
+  end
+  return self.position.y + self.toolbar_h + math.floor((avail_h - ph) / 2 + (self.pan_y or 0))
+end
+
+function PdfView:clamp_pan()
+  local page_data = self.cache[self.page .. "_" .. self.mode]
+  local pw, ph = self:get_page_dimensions(page_data)
+  local avail_h = math.max(1, self.size.y - self.toolbar_h)
+  if pw >= self.size.x - 40 * SCALE then
+    self.pan_x = 0
+  else
+    local max_px = math.max(0, (self.size.x - pw) / 2 - 12 * SCALE)
+    self.pan_x = math.max(-max_px, math.min(max_px, self.pan_x or 0))
+  end
+  if ph >= avail_h - 40 * SCALE then
+    self.pan_y = 0
+  else
+    local max_py = math.max(0, (avail_h - ph) / 2 - 12 * SCALE)
+    self.pan_y = math.max(-max_py, math.min(max_py, self.pan_y or 0))
+  end
+end
+
+function PdfView:get_target_render_width(mode)
+  mode = mode or self.mode
+  if mode == "browsh" then
+    local char_w = math.max(6, self.font:get_width(" "))
+    local avail_w = math.max(400, self.size.x - 60 * SCALE)
+    return math.min(180, math.max(70, math.floor(avail_w / (char_w * math.max(0.4, self.zoom)))))
+  elseif mode == "hd" then
+    local cached = self.cache[self.page .. "_hd"]
+    local pw = select(1, self:get_page_dimensions(cached))
+    local bucketed = math.ceil(pw / 256) * 256
+    return math.max(640, math.min(3072, bucketed))
+  end
+  return 120
+end
+
+function PdfView:schedule_resolution_sync(delay)
+  self._pending_res_sync_at = system.get_time() + (delay or 0.16)
 end
 
 function PdfView:get_scrollable_size()
@@ -221,43 +285,54 @@ function PdfView:load_pdf_info()
   end
 end
 
-function PdfView:request_page(page_idx, mode)
+function PdfView:request_page(page_idx, mode, req_width, is_upgrade)
   mode = mode or self.mode
+  page_idx = math.max(1, math.min(self.page_count, page_idx))
   local cache_key = page_idx .. "_" .. mode
-  if self.cache[cache_key] then
+  local cached = self.cache[cache_key]
+  local desired_w = req_width or self:get_target_render_width(mode)
+
+  if cached and not is_upgrade then
     self.loading = false
+    if mode == "hd" then
+      local cur_rw = cached.render_w or cached.w or 1300
+      if desired_w > cur_rw * 1.15 or cur_rw > desired_w * 1.45 then
+        self:request_page(page_idx, mode, desired_w, true)
+      end
+    elseif mode == "browsh" and math.abs(desired_w - (cached.cols or 110)) >= 12 then
+      self:request_page(page_idx, mode, desired_w, true)
+    end
     core.redraw = true
     return
   end
-  
-  if self.active_proc and self.active_page_loading == cache_key then
+
+  if self.active_proc and self.active_page_loading == cache_key and (not is_upgrade or self.active_proc_render_w == desired_w) then
     return
   end
-  
-  self.loading = true
-  self.loading_msg = string.format("Rendering Page %d (%s mode)...", page_idx, mode:upper())
+  if self.active_proc and (self.active_proc_type == "page" or self.active_proc_type == "upgrade") then
+    pcall(function() self.active_proc:terminate() end)
+    self.active_proc = nil
+  end
+
+  if not cached or not is_upgrade then
+    self.loading = true
+    self.loading_msg = string.format("Rendering Page %d (%s mode)...", page_idx, mode:upper())
+  end
   self.error_msg = nil
   self.active_page_loading = cache_key
-  
+  self.active_proc_render_w = desired_w
+
   local out_file = clean_temp_path("p" .. page_idx .. "_" .. mode) .. ".lua"
   self.active_proc_file = out_file
-  self.active_proc_type = "page"
-  
-  local target_w = 120
-  if mode == "browsh" then
-    local char_w = math.max(6, self.font:get_width(" "))
-    local avail_w = math.max(400, self.size.x - 60 * SCALE)
-    target_w = math.min(180, math.max(70, math.floor(avail_w / (char_w * self.zoom))))
-  elseif mode == "hd" then
-    local avail_w = math.max(600, self.size.x - 60 * SCALE)
-    target_w = math.max(1300, math.min(2200, math.floor(avail_w * math.max(1.3, self.zoom * 1.3))))
-  end
-  
-  local cmd = { "python", PYTHON_ENGINE, "render", self.abs_filename, tostring(page_idx - 1), out_file, tostring(target_w), mode }
+  self.active_proc_type = is_upgrade and "upgrade" or "page"
+
+  local cmd = { "python", PYTHON_ENGINE, "render", self.abs_filename, tostring(page_idx - 1), out_file, tostring(desired_w), mode }
   self.active_proc = process.start(cmd)
   if not self.active_proc then
     self.loading = false
-    self.error_msg = "Failed to launch PDF rendering engine."
+    if not cached then
+      self.error_msg = "Failed to launch PDF rendering engine."
+    end
     core.redraw = true
   end
 end
@@ -278,6 +353,10 @@ function PdfView:goto_page(page_idx)
   page_idx = math.max(1, math.min(self.page_count, page_idx))
   if self.page ~= page_idx then
     self.page = page_idx
+    self.pan_x = 0
+    self.pan_y = 0
+    self.scroll.to.x = 0
+    self.scroll.x = 0
     self.scroll.to.y = 0
     self.scroll.y = 0
     self:request_page(self.page, self.mode)
@@ -285,13 +364,40 @@ function PdfView:goto_page(page_idx)
   end
 end
 
-function PdfView:set_zoom(new_zoom)
+function PdfView:set_zoom(new_zoom, anchor_x, anchor_y)
   new_zoom = math.max(0.3, math.min(3.5, new_zoom))
-  if math.abs(self.zoom - new_zoom) > 0.01 then
+  local old_zoom = self.zoom or 1.0
+  if math.abs(new_zoom - old_zoom) > 0.005 then
+    local page_data = self.cache[self.page .. "_" .. self.mode]
+    local old_pw, old_ph = self:get_page_dimensions(page_data)
+    local old_ox = self:get_page_origin_x(old_pw)
+    local old_oy = self:get_page_origin_y(old_ph)
+
     self.zoom = new_zoom
-    -- Invalidate current page cache to trigger sharp re-render at new zoom
-    self.cache[self.page .. "_" .. self.mode] = nil
-    self:request_page(self.page, self.mode)
+    local new_pw, new_ph = self:get_page_dimensions(page_data)
+
+    if anchor_x and anchor_y and old_pw > 1 and old_ph > 1 then
+      local rel_x = (anchor_x - old_ox) / old_pw
+      local rel_y = (anchor_y - old_oy) / old_ph
+      if new_pw >= self.size.x - 40 * SCALE then
+        self.scroll.to.x = self.position.x + 40 * SCALE + rel_x * new_pw - anchor_x
+        self.scroll.x = self.scroll.to.x
+      else
+        self.pan_x = anchor_x - rel_x * new_pw - (self.position.x + (self.size.x - new_pw) / 2)
+      end
+      local avail_h = math.max(1, self.size.y - self.toolbar_h)
+      if new_ph >= avail_h - 40 * SCALE then
+        self.scroll.to.y = self.position.y + self.toolbar_h + 20 * SCALE + rel_y * new_ph - anchor_y
+        self.scroll.y = self.scroll.to.y
+      else
+        self.pan_y = anchor_y - rel_y * new_ph - (self.position.y + self.toolbar_h + (avail_h - new_ph) / 2)
+      end
+    end
+
+    self:clamp_scroll_position()
+    self:clamp_pan()
+    -- Keep existing cached page visible during smooth zoom and schedule background upgrade render
+    self:schedule_resolution_sync(0.16)
     core.redraw = true
   end
 end
@@ -471,16 +577,23 @@ function PdfView:update()
         end
         core.redraw = true
         
-      elseif proc_type == "page" then
+      elseif proc_type == "page" or proc_type == "upgrade" then
+        local req_key = self.active_page_loading
+        local req_w = self.active_proc_render_w
+        self.active_page_loading = nil
+        self.active_proc_render_w = nil
         local fn, err = loadfile(proc_file)
         if fn then
           local ok, data = pcall(fn)
           os.remove(proc_file)
           if ok and data then
             if data.error then
-              self.error_msg = data.error
-              self.loading = false
+              if proc_type == "page" then
+                self.error_msg = data.error
+                self.loading = false
+              end
             else
+              data.render_w = data.render_w or req_w or data.w
               -- Pre-process spans into spatial vertical bands with zero-GC cached colors
               if data.spans then
                 local BAND_SIZE = 64
@@ -506,19 +619,23 @@ function PdfView:update()
                 end
               end
 
-              local cache_key = self.page .. "_" .. (data.mode or self.mode)
+              local cache_key = req_key or (self.page .. "_" .. (data.mode or self.mode))
               self.cache[cache_key] = data
               self.loading = false
               self.error_msg = nil
             end
           else
-            self.loading = false
-            self.error_msg = "Failed to load rendered page data: " .. tostring(data)
+            if proc_type == "page" then
+              self.loading = false
+              self.error_msg = "Failed to load rendered page data: " .. tostring(data)
+            end
           end
         else
           os.remove(proc_file)
-          self.loading = false
-          self.error_msg = "Failed to compile page cache: " .. tostring(err)
+          if proc_type == "page" then
+            self.loading = false
+            self.error_msg = "Failed to compile page cache: " .. tostring(err)
+          end
         end
         core.redraw = true
         
@@ -545,6 +662,28 @@ function PdfView:update()
           self.loading = false
         end
         core.redraw = true
+      end
+    end
+  end
+
+  -- Auto-resolution watcher: detect viewport resize or zoom changes and upgrade in background
+  if self._last_viewport_w and math.abs((self.size.x or 0) - self._last_viewport_w) > 32 * SCALE then
+    self:schedule_resolution_sync(0.18)
+  end
+  self._last_viewport_w = self.size.x
+
+  if self._pending_res_sync_at and system.get_time() >= self._pending_res_sync_at then
+    self._pending_res_sync_at = nil
+    local cached = self.cache[self.page .. "_" .. self.mode]
+    if cached and (self.mode == "hd" or self.mode == "browsh") and not self.loading then
+      local desired_w = self:get_target_render_width(self.mode)
+      if self.mode == "hd" then
+        local cur_rw = cached.render_w or cached.w or 1300
+        if desired_w > cur_rw * 1.15 or cur_rw > desired_w * 1.45 then
+          self:request_page(self.page, self.mode, desired_w, true)
+        end
+      elseif math.abs(desired_w - (cached.cols or 110)) >= 12 then
+        self:request_page(self.page, self.mode, desired_w, true)
       end
     end
   end
@@ -905,14 +1044,16 @@ function PdfView:draw()
     local lh = style.font:get_height()
     common.draw_text(style.font, _COLOR_CACHE_19, "Error: " .. self.error_msg, "center", tx, ty + th / 2 - 20, tw, lh)
   elseif page_data then
-    local pw = self:get_page_dimensions(page_data)
-    local cx = math.max(tx + 20 * SCALE, tx + (tw - pw) / 2)
+    local pw, ph = self:get_page_dimensions(page_data)
+    self:clamp_pan()
+    local cx = self:get_page_origin_x(pw)
+    local cy = self:get_page_origin_y(ph)
     if self.mode == "browsh" then
-      self:draw_browsh_page(page_data, cx, content_y)
+      self:draw_browsh_page(page_data, cx, cy)
     elseif self.mode == "hd" then
-      self:draw_hd_page(page_data, cx, content_y)
+      self:draw_hd_page(page_data, cx, cy)
     elseif self.mode == "text" then
-      self:draw_text_page(page_data, cx, content_y)
+      self:draw_text_page(page_data, cx, cy)
     end
   end
   
@@ -928,14 +1069,21 @@ end
 -- ============================================================================
 
 function PdfView:on_mouse_moved(px, py, dx, dy)
+  self.last_mouse_x = px
+  self.last_mouse_y = py
   if self.dragging_canvas then
     local dy_drag = py - self.drag_start_y
     local dx_drag = px - self.drag_start_x
     self.scroll.to.y = self.drag_scroll_y - dy_drag
     self.scroll.to.x = self.drag_scroll_x - dx_drag
+    self.pan_x = (self.drag_pan_x or 0) + dx_drag
+    self.pan_y = (self.drag_pan_y or 0) + dy_drag
     self:clamp_scroll_position()
+    self:clamp_pan()
     self.scroll.y = self.scroll.to.y
     self.scroll.x = self.scroll.to.x
+    self.cursor = "hand"
+    core.request_cursor("hand")
     core.redraw = true
     return true
   end
@@ -1030,13 +1178,21 @@ function PdfView:on_mouse_pressed(button, px, py, clicks)
     elseif target_btn == "zoom_out" then
       self:set_zoom(self.zoom - 0.15)
     elseif target_btn == "zoom_reset" then
+      self.pan_x = 0
+      self.pan_y = 0
       self:set_zoom(1.0)
     elseif target_btn == "fit_width" then
       local page_data = self.cache[self.page .. "_" .. self.mode]
-      if page_data then
-        local base_w = math.max(400, math.min(1200, (page_data.orig_w or 612) * (96 / 72)))
-        self:set_zoom(math.max(0.4, (self.size.x - 60 * SCALE) / base_w))
+      local meta = self.page_sizes and self.page_sizes[self.page]
+      if page_data or meta then
+        local orig_w = (page_data and page_data.orig_w) or (meta and meta.w) or 612
+        local base_w = math.max(600, math.min(1200, math.max(orig_w * (96 / 72), self.size.x - 80 * SCALE)))
+        self.pan_x = 0
+        self.pan_y = 0
+        self:set_zoom(math.max(0.3, (self.size.x - 60 * SCALE) / base_w))
       else
+        self.pan_x = 0
+        self.pan_y = 0
         self:set_zoom(1.0)
       end
     elseif target_btn == "search" then
@@ -1065,13 +1221,17 @@ function PdfView:on_mouse_pressed(button, px, py, clicks)
     end
   end
 
-  -- 2. Drag Canvas Panning with Middle click, Space+Left, or Right click
-  if button == "middle" or (button == "left" and keymap.modkeys["space"]) or button == "right" then
+  -- 2. Drag Canvas Panning (Middle, Space+Left, Right, or Left click when not text-selecting in HD)
+  if button == "middle" or (button == "left" and (keymap.modkeys["space"] or self.mode ~= "hd")) or button == "right" then
     self.dragging_canvas = true
     self.drag_start_x = px
     self.drag_start_y = py
     self.drag_scroll_x = self.scroll.to.x
     self.drag_scroll_y = self.scroll.to.y
+    self.drag_pan_x = self.pan_x or 0
+    self.drag_pan_y = self.pan_y or 0
+    self.cursor = "hand"
+    core.request_cursor("hand")
     return true
   end
 
@@ -1080,8 +1240,8 @@ function PdfView:on_mouse_pressed(button, px, py, clicks)
     local page_data = self.cache[self.page .. "_hd"]
     if clicks == 2 and page_data and page_data.words then
       local pw, ph = self:get_page_dimensions(page_data)
-      local cx = self.position.x + math.max(20 * SCALE, (self.size.x - pw) / 2)
-      local cy = self.position.y + self.toolbar_h + 20 * SCALE - self.scroll.y
+      local cx = self:get_page_origin_x(pw)
+      local cy = self:get_page_origin_y(ph)
       
       for _, word in ipairs(page_data.words) do
         local wx = cx + word.x * pw
@@ -1131,8 +1291,8 @@ function PdfView:on_mouse_released(button, px, py)
     local page_data = self.cache[self.page .. "_hd"]
     if page_data and page_data.words then
       local pw, ph = self:get_page_dimensions(page_data)
-      local cx = self.position.x + math.max(20 * SCALE, (self.size.x - pw) / 2)
-      local cy = self.position.y + self.toolbar_h + 20 * SCALE - self.scroll.y
+      local cx = self:get_page_origin_x(pw)
+      local cy = self:get_page_origin_y(ph)
       
       local x1 = math.min(self.sel_start_x, self.sel_end_x)
       local x2 = math.max(self.sel_start_x, self.sel_end_x)
@@ -1192,11 +1352,8 @@ end
 
 function PdfView:on_mouse_wheel(y, x)
   if keymap.modkeys["ctrl"] then
-    if y > 0 then
-      self:set_zoom(self.zoom + 0.1)
-    else
-      self:set_zoom(self.zoom - 0.1)
-    end
+    local step = (y > 0) and 0.12 or -0.12
+    self:set_zoom((self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
     return true
   end
 
@@ -1204,9 +1361,22 @@ function PdfView:on_mouse_wheel(y, x)
   self.scroll.to.y = self.scroll.to.y - scroll_delta
   if x and x ~= 0 then
     self.scroll.to.x = self.scroll.to.x - x * 50 * SCALE
+  elseif keymap.modkeys["shift"] then
+    self.scroll.to.x = self.scroll.to.x - scroll_delta
   end
-  
+
+  local page_data = self.cache[self.page .. "_" .. self.mode]
+  local pw, ph = self:get_page_dimensions(page_data)
+  local avail_h = math.max(1, self.size.y - self.toolbar_h)
+  if pw < self.size.x - 40 * SCALE and (keymap.modkeys["shift"] or (x and x ~= 0)) then
+    self.pan_x = (self.pan_x or 0) + ((x and x ~= 0) and x or y) * 50 * SCALE
+  end
+  if ph < avail_h - 40 * SCALE and not keymap.modkeys["shift"] then
+    self.pan_y = (self.pan_y or 0) + y * 50 * SCALE
+  end
+
   self:clamp_scroll_position()
+  self:clamp_pan()
   core.redraw = true
   return true
 end
@@ -1341,6 +1511,8 @@ end, {
     view:set_zoom(view.zoom - 0.15)
   end,
   ["pdf:zoom-reset"] = function(view)
+    view.pan_x = 0
+    view.pan_y = 0
     view:set_zoom(1.0)
   end,
   ["pdf:toggle-mode"] = function(view)

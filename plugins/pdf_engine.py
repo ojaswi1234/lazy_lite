@@ -211,32 +211,33 @@ def render_page_browsh(pdf, page_idx, cols=110):
     resized.close()
     return cols, rows, page_bg, graphic_runs, text_lines, full_text
 
-def render_page_hd(pdf, page_idx, target_width=1300):
+def render_page_hd(pdf, page_idx, target_width=1440):
     """
     Renders PDF page to high-fidelity 2D coalesced Run-Length Encoded (RLE) pixel spans.
-    Preserves exact font anti-aliasing and subpixel geometry with zero degradation.
+    Preserves exact font anti-aliasing and subpixel geometry with adaptive high-res coalescing.
     """
     page = pdf[page_idx]
     orig_w, orig_h = page.get_size()
-    scale = target_width / max(orig_w, 1)
-    
+    eff_target_w = 1440 if (not target_width or int(target_width) <= 200) else max(480, min(3200, int(target_width)))
+    scale = eff_target_w / max(orig_w, 1)
+
     pil_img = page.render(scale=scale).to_pil().convert('RGB')
-    
-    # Enhance edge contrast for crisp readability of small/congested text
+
+    # Enhance edge contrast slightly for crisp readability without crushing fine detail
     if ImageEnhance:
         enhancer = ImageEnhance.Contrast(pil_img)
-        pil_img = enhancer.enhance(1.15)
-        
+        pil_img = enhancer.enhance(1.12)
+
     w, h = pil_img.size
     pixels = pil_img.load()
-    
+
     # Detect page background color
     corners = [
         pixels[0, 0], pixels[w - 1, 0], pixels[0, h - 1], pixels[w - 1, h - 1],
         pixels[w // 2, 0], pixels[w // 2, h - 1], pixels[0, h // 2], pixels[w - 1, h // 2]
     ]
     page_bg = max(set(corners), key=corners.count)
-    
+
     def is_bg(c):
         return c == page_bg or (abs(c[0] - page_bg[0]) <= 2 and abs(c[1] - page_bg[1]) <= 2 and abs(c[2] - page_bg[2]) <= 2)
 
@@ -245,48 +246,57 @@ def render_page_hd(pdf, page_idx, target_width=1300):
         full_text = text_page.get_text_range().replace("\r", "")
     except:
         full_text = ""
-        
-    # 1. Fast horizontal RLE row runs
-    row_spans = []
-    for y in range(h):
-        current_row = []
-        x = 0
-        while x < w:
-            c = pixels[x, y]
-            if is_bg(c):
-                x += 1
-                continue
-            run = 1
-            while x + run < w:
-                nc = pixels[x + run, y]
-                if is_bg(nc) or nc != c:
-                    break
-                run += 1
-            current_row.append([x, y, run, 1, c])
-            x += run
-        row_spans.append(current_row)
-        
+
+    def _coalesce_spans(ctol):
+        row_spans = []
+        for y in range(h):
+            current_row = []
+            x = 0
+            while x < w:
+                c = pixels[x, y]
+                if is_bg(c):
+                    x += 1
+                    continue
+                run = 1
+                while x + run < w:
+                    nc = pixels[x + run, y]
+                    if is_bg(nc):
+                        break
+                    if ctol == 0:
+                        if nc != c:
+                            break
+                    else:
+                        if abs(nc[0] - c[0]) > ctol or abs(nc[1] - c[1]) > ctol or abs(nc[2] - c[2]) > ctol:
+                            break
+                    run += 1
+                current_row.append([x, y, run, 1, c])
+                x += run
+            row_spans.append(current_row)
+
+        active_rects = {}
+        merged = []
+        for y in range(h):
+            current_active = {}
+            for span in row_spans[y]:
+                sx, sy, run, _, c = span
+                key = (sx, run, c)
+                if key in active_rects:
+                    rect = active_rects[key]
+                    rect[3] += 1
+                    current_active[key] = rect
+                else:
+                    rect = [sx, sy, run, 1, c]
+                    current_active[key] = rect
+                    merged.append(rect)
+            active_rects = current_active
+        return merged
+
+    merged_spans = _coalesce_spans(0)
+    max_spans = min(140000, max(45000, int(w * h * 0.25)))
+    if len(merged_spans) > max_spans:
+        merged_spans = _coalesce_spans(5)
+
     pil_img.close()
-    
-    # 2. Fast O(N) Hash-Map Vertical Coalescing
-    # Active rects: key = (sx, run, color) -> [sx, start_y, run, height, color]
-    active_rects = {}
-    merged_spans = []
-    
-    for y in range(h):
-        current_active = {}
-        for span in row_spans[y]:
-            sx, sy, run, _, c = span
-            key = (sx, run, c)
-            if key in active_rects:
-                rect = active_rects[key]
-                rect[3] += 1  # extend height
-                current_active[key] = rect
-            else:
-                rect = [sx, sy, run, 1, c]
-                current_active[key] = rect
-                merged_spans.append(rect)
-        active_rects = current_active
 
     formatted_spans = [
         f"    {{{s[0]},{s[1]},{s[2]},{s[3]},{s[4][0]},{s[4][1]},{s[4][2]}}}"
@@ -422,11 +432,13 @@ def render_page(pdf_path, page_idx, out_file, width=110, mode="browsh"):
             raise IndexError(f"Page index {page_idx} out of range (0..{len(pdf)-1})")
             
         if mode == "hd":
-            target_w = int(width) if width else 1300
+            raw_w = int(width) if width else 1440
+            target_w = 1440 if raw_w <= 200 else max(480, min(3200, raw_w))
             orig_w, orig_h, w, h, page_bg, spans, text, words, links = render_page_hd(pdf, page_idx, target_width=target_w)
             with open(out_file, "w", encoding="utf-8") as f:
                 f.write("return {\n")
                 f.write("  mode = 'hd',\n")
+                f.write(f"  render_w = {w},\n")
                 f.write(f"  w = {w},\n  h = {h},\n")
                 f.write(f"  orig_w = {int(orig_w)},\n  orig_h = {int(orig_h)},\n")
                 f.write(f"  bg = {{{page_bg[0]}, {page_bg[1]}, {page_bg[2]}}},\n")
