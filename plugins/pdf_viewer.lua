@@ -93,6 +93,81 @@ local function open_external_url(url)
   core.log("[PDF] Opening link in browser: %s", url)
 end
 
+local _PDF_FONT_CACHE = {}
+local _PDF_FONT_CACHE_KEYS = {}
+local MAX_PDF_FONT_CACHE = 180
+
+local function get_pdf_font(raw_px, fam, is_bold, is_italic)
+  local px_size = math.max(6, math.min(240, math.floor((raw_px or 12) + 0.5)))
+  fam = fam or "sans"
+  local tag = (is_bold and "b" or "") .. (is_italic and "i" or "")
+  if tag == "" then tag = "r" end
+  local key = px_size .. "_" .. fam .. "_" .. tag
+
+  if not _PDF_FONT_CACHE[key] then
+    if #_PDF_FONT_CACHE_KEYS >= MAX_PDF_FONT_CACHE then
+      local oldest = table.remove(_PDF_FONT_CACHE_KEYS, 1)
+      if oldest then _PDF_FONT_CACHE[oldest] = nil end
+    end
+    table.insert(_PDF_FONT_CACHE_KEYS, key)
+
+    local cands = {}
+    if fam == "serif" then
+      if is_bold and is_italic then
+        table.insert(cands, "C:/Windows/Fonts/timesbi.ttf")
+        table.insert(cands, "C:/Windows/Fonts/georgiaz.ttf")
+      elseif is_italic then
+        table.insert(cands, "C:/Windows/Fonts/timesi.ttf")
+        table.insert(cands, "C:/Windows/Fonts/georgiai.ttf")
+      elseif is_bold then
+        table.insert(cands, "C:/Windows/Fonts/timesbd.ttf")
+        table.insert(cands, "C:/Windows/Fonts/georgiab.ttf")
+      else
+        table.insert(cands, "C:/Windows/Fonts/times.ttf")
+        table.insert(cands, "C:/Windows/Fonts/georgia.ttf")
+      end
+    elseif fam == "mono" then
+      if is_bold and is_italic then
+        table.insert(cands, "C:/Windows/Fonts/consolaz.ttf")
+      elseif is_italic then
+        table.insert(cands, "C:/Windows/Fonts/consolai.ttf")
+      elseif is_bold then
+        table.insert(cands, "C:/Windows/Fonts/consolab.ttf")
+      else
+        table.insert(cands, "C:/Windows/Fonts/consola.ttf")
+      end
+    end
+    if is_bold and is_italic then
+      table.insert(cands, "C:/Windows/Fonts/segoeuiz.ttf")
+      table.insert(cands, "C:/Windows/Fonts/arialbi.ttf")
+    elseif is_italic then
+      table.insert(cands, "C:/Windows/Fonts/segoeuii.ttf")
+      table.insert(cands, "C:/Windows/Fonts/ariali.ttf")
+    elseif is_bold then
+      table.insert(cands, "C:/Windows/Fonts/segoeuib.ttf")
+      table.insert(cands, "C:/Windows/Fonts/arialbd.ttf")
+    else
+      table.insert(cands, "C:/Windows/Fonts/segoeui.ttf")
+      table.insert(cands, "C:/Windows/Fonts/arial.ttf")
+    end
+    table.insert(cands, DATADIR .. "/fonts/FiraSans-Regular.ttf")
+
+    local loaded = nil
+    for _, fp in ipairs(cands) do
+      if system.get_file_info(fp) then
+        local ok, f = pcall(renderer.font.load, fp, px_size)
+        if ok and f then loaded = f; break end
+      end
+    end
+    if not loaded and style.font then
+      local ok, f = pcall(function() return style.font:copy(px_size) end)
+      if ok and f then loaded = f end
+    end
+    _PDF_FONT_CACHE[key] = loaded or style.font
+  end
+  return _PDF_FONT_CACHE[key] or style.font
+end
+
 local PdfView = View:extend()
 
 function PdfView:new(filename)
@@ -118,7 +193,7 @@ function PdfView:new(filename)
   self.pan_y = 0
   self.last_mouse_x = 0
   self.last_mouse_y = 0
-  self.mode = "browsh" -- Default to Browsh Character Sub-Pixel Engine
+  self.mode = "hd" -- Default to Hybrid Vector-Typography & Crisp Graphics HD Engine
   self.inverted = false -- Dark / Inverted color mode toggle
   self.fit_mode = nil
   self._pending_res_sync_at = nil
@@ -894,14 +969,16 @@ function PdfView:draw_hd_page(page_data, cx, cy)
         for _, span in ipairs(band) do
           if span.frame_id ~= frame_id then
             span.frame_id = frame_id
-            local sx = cx + span[1] * scale_x
-            local sy = cy + span[2] * scale_y
-            local sw = math.max(1, math.ceil(span[3] * scale_x))
-            local sh = math.max(1, math.ceil(span[4] * scale_y))
-            
-            if sy + sh >= view_top and sy <= view_bot then
+            local px1 = math.floor(cx + span[1] * scale_x + 0.5)
+            local px2 = math.floor(cx + (span[1] + span[3]) * scale_x + 0.5)
+            local py1 = math.floor(cy + span[2] * scale_y + 0.5)
+            local py2 = math.floor(cy + (span[2] + span[4]) * scale_y + 0.5)
+            local sw = math.max(1, px2 - px1)
+            local sh = math.max(1, py2 - py1)
+
+            if py1 + sh >= view_top and py1 <= view_bot then
               local col = inv and span.inv_color or span.color
-              renderer.draw_rect(sx, sy, sw, sh, col)
+              renderer.draw_rect(px1, py1, sw, sh, col)
             end
           end
         end
@@ -910,14 +987,38 @@ function PdfView:draw_hd_page(page_data, cx, cy)
   else
     local spans = page_data.spans or {}
     for _, span in ipairs(spans) do
-      local sx = cx + span[1] * scale_x
-      local sy = cy + span[2] * scale_y
-      local sw = math.max(1, math.ceil(span[3] * scale_x))
-      local sh = math.max(1, math.ceil(span[4] * scale_y))
-      
-      if sy + sh >= view_top and sy <= view_bot then
+      local px1 = math.floor(cx + span[1] * scale_x + 0.5)
+      local px2 = math.floor(cx + (span[1] + span[3]) * scale_x + 0.5)
+      local py1 = math.floor(cy + span[2] * scale_y + 0.5)
+      local py2 = math.floor(cy + (span[2] + span[4]) * scale_y + 0.5)
+      local sw = math.max(1, px2 - px1)
+      local sh = math.max(1, py2 - py1)
+
+      if py1 + sh >= view_top and py1 <= view_bot then
         local col = invert_color({ span[5], span[6], span[7] }, self.inverted)
-        renderer.draw_rect(sx, sy, sw, sh, col)
+        renderer.draw_rect(px1, py1, sw, sh, col)
+      end
+    end
+  end
+
+  -- 0.5 Razor-Sharp Native Hardware FreeType Typography Layer
+  if page_data.text_runs and #page_data.text_runs > 0 then
+    local pt_scale = pw / math.max(1, page_data.orig_w or 612)
+    for _, tr in ipairs(page_data.text_runs) do
+      local tx = cx + tr.x * pw
+      local ty = cy + tr.y * ph
+      local box_w = math.max(2, tr.w * pw)
+      local box_h = math.max(4, tr.h * ph)
+      if ty + box_h >= view_top - 4 and ty <= view_bot + 4 then
+        local target_px = (tr.size or 11) * pt_scale
+        local font = get_pdf_font(target_px, tr.fam, tr.bold, tr.italic)
+        local rw = font:get_width(tr.text)
+        if rw > box_w * 1.04 and #tr.text > 1 then
+          font = get_pdf_font(target_px * (box_w / rw), tr.fam, tr.bold, tr.italic)
+        end
+        local draw_y = math.floor(ty + (box_h - font:get_height()) * 0.45 + 0.5)
+        local col = invert_color(tr.color or { 0, 0, 0 }, self.inverted)
+        renderer.draw_text(font, tr.text, math.floor(tx + 0.5), draw_y, col)
       end
     end
   end

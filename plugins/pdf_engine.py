@@ -27,10 +27,50 @@ except ImportError:
     pypdf = None
 
 try:
-    from PIL import Image, ImageEnhance
+    import pymupdf
+except ImportError:
+    pymupdf = None
+
+try:
+    from PIL import Image
 except ImportError:
     Image = None
-    ImageEnhance = None
+
+_MONO_FONT_HINTS = ("consolas", "courier", "mono", "fira", "jetbrains", "menlo", "monaco", "code", "inconsolata", "dejavusansmono")
+_SERIF_FONT_HINTS = ("times", "georgia", "cambria", "garamond", "palatino", "serif", "book", "charter", "century", "baskerville", "nimbusrom")
+_SYM_FONT_HINTS = ("symbol", "wingding", "webding", "zapf", "dingbat", "cmr", "cmsy", "cmmi", "cmex", "msam", "msbm", "mtex", "marlett")
+_LIGATURE_MAP = str.maketrans({
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\u00a0": " ",
+})
+
+def _clean_pdf_span_text(raw: str):
+    if not raw:
+        return ""
+    txt = raw.translate(_LIGATURE_MAP).replace("\r", "").replace("\n", "")
+    if not txt.strip():
+        return ""
+    for ch in txt:
+        oc = ord(ch)
+        if oc == 0xFFFD or (0xE000 <= oc <= 0xF8FF):
+            return ""
+    return txt
+
+def _classify_pdf_font(font_name: str, flags: int):
+    fn = (font_name or "").lower()
+    bold = bool(flags & 16) or any(k in fn for k in ("bold", "heavy", "black", "semibold", "demi", "medi"))
+    italic = bool(flags & 2) or any(k in fn for k in ("italic", "oblique", "slant"))
+    if (flags & 8) or any(h in fn for h in _MONO_FONT_HINTS):
+        fam = "mono"
+    elif (flags & 4) or any(h in fn for h in _SERIF_FONT_HINTS):
+        fam = "serif"
+    else:
+        fam = "sans"
+    return fam, bold, italic
 
 ASCII_RAMP = " .:-=+*#%@"
 
@@ -211,22 +251,96 @@ def render_page_browsh(pdf, page_idx, cols=110):
     resized.close()
     return cols, rows, page_bg, graphic_runs, text_lines, full_text
 
-def render_page_hd(pdf, page_idx, target_width=1440):
+def render_page_hd(pdf, page_idx, target_width=1440, pdf_path=None):
     """
-    Renders PDF page to high-fidelity 2D coalesced Run-Length Encoded (RLE) pixel spans.
-    Preserves exact font anti-aliasing and subpixel geometry with adaptive high-res coalescing.
+    Hybrid Vector-Typography & Lossless Graphics Renderer for PDF HD Mode:
+    - Extracts crisp horizontal text runs (font family, pt size, bold/italic, RGB color, bbox)
+      for hardware FreeType rendering inside Lite XL at any zoom level.
+    - Separates non-text graphics/images and special/rotated glyphs into a lossless 2D
+      RLE pixel layer free of artificial contrast distortion.
     """
     page = pdf[page_idx]
     orig_w, orig_h = page.get_size()
     eff_target_w = 1440 if (not target_width or int(target_width) <= 200) else max(480, min(3200, int(target_width)))
     scale = eff_target_w / max(orig_w, 1)
 
-    pil_img = page.render(scale=scale).to_pil().convert('RGB')
+    text_runs = []
+    pil_img = None
+    if pymupdf and pdf_path:
+        try:
+            mdoc = pymupdf.open(pdf_path)
+            mpage = mdoc[page_idx]
+            mw = max(1.0, float(mpage.rect.width))
+            mh = max(1.0, float(mpage.rect.height))
+            td = mpage.get_text("dict")
+            redacted_any = False
 
-    # Enhance edge contrast slightly for crisp readability without crushing fine detail
-    if ImageEnhance:
-        enhancer = ImageEnhance.Contrast(pil_img)
-        pil_img = enhancer.enhance(1.12)
+            for b in td.get("blocks", []):
+                if b.get("type") != 0:
+                    continue
+                for line in b.get("lines", []):
+                    d = line.get("dir", (1, 0))
+                    is_horiz = (abs(d[0] - 1.0) < 0.05 and abs(d[1]) < 0.05)
+                    if not is_horiz:
+                        continue
+                    raw_spans = line.get("spans", [])
+                    line_ok = []
+                    all_ok = True
+                    for s in raw_spans:
+                        txt = _clean_pdf_span_text(s.get("text", ""))
+                        if not txt:
+                            if s.get("text", "").strip():
+                                all_ok = False
+                            continue
+                        fn = (s.get("font") or "").lower()
+                        if any(sym in fn for sym in _SYM_FONT_HINTS):
+                            all_ok = False
+                            continue
+                        bbox = s.get("bbox") or (0, 0, 0, 0)
+                        bw_pt = max(0.5, float(bbox[2]) - float(bbox[0]))
+                        bh_pt = max(0.5, float(bbox[3]) - float(bbox[1]))
+                        fam, bold, italic = _classify_pdf_font(s.get("font", ""), int(s.get("flags", 0)))
+                        col_int = int(s.get("color", 0))
+                        cr = (col_int >> 16) & 255
+                        cg = (col_int >> 8) & 255
+                        cb = col_int & 255
+                        line_ok.append((s, {
+                            "text": txt,
+                            "x": round(float(bbox[0]) / mw, 5),
+                            "y": round(float(bbox[1]) / mh, 5),
+                            "w": round(bw_pt / mw, 5),
+                            "h": round(bh_pt / mh, 5),
+                            "size": round(float(s.get("size", 11.0)), 2),
+                            "fam": fam,
+                            "bold": bold,
+                            "italic": italic,
+                            "color": (cr, cg, cb),
+                        }))
+
+                    if line_ok:
+                        if all_ok and line.get("bbox"):
+                            mpage.add_redact_annot(pymupdf.Rect(line["bbox"]), fill=False)
+                            redacted_any = True
+                        else:
+                            for raw_s, _ in line_ok:
+                                mpage.add_redact_annot(pymupdf.Rect(raw_s["bbox"]), fill=False)
+                                redacted_any = True
+                        for _, item in line_ok:
+                            text_runs.append(item)
+
+            if redacted_any:
+                mpage.apply_redactions(images=0, graphics=0, text=0)
+
+            mscale = eff_target_w / mw
+            pix = mpage.get_pixmap(matrix=pymupdf.Matrix(mscale, mscale), alpha=False)
+            pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            mdoc.close()
+        except Exception:
+            text_runs = []
+            pil_img = None
+
+    if pil_img is None:
+        pil_img = page.render(scale=scale).to_pil().convert('RGB')
 
     w, h = pil_img.size
     pixels = pil_img.load()
@@ -420,7 +534,14 @@ def render_page_hd(pdf, page_idx, target_width=1440):
         for l_item in links
     ]
 
-    return orig_w, orig_h, w, h, page_bg, formatted_spans, full_text, formatted_words, formatted_links
+    formatted_text_runs = [
+        f"    {{ text = {escape_lua_string(tr['text'])}, x = {tr['x']}, y = {tr['y']}, w = {tr['w']}, h = {tr['h']}, "
+        f"size = {tr['size']}, fam = \"{tr['fam']}\", bold = {'true' if tr['bold'] else 'false'}, "
+        f"italic = {'true' if tr['italic'] else 'false'}, color = {{{tr['color'][0]},{tr['color'][1]},{tr['color'][2]}}} }}"
+        for tr in text_runs
+    ]
+
+    return orig_w, orig_h, w, h, page_bg, formatted_spans, full_text, formatted_words, formatted_links, formatted_text_runs
 
 def render_page(pdf_path, page_idx, out_file, width=110, mode="browsh"):
     try:
@@ -434,15 +555,18 @@ def render_page(pdf_path, page_idx, out_file, width=110, mode="browsh"):
         if mode == "hd":
             raw_w = int(width) if width else 1440
             target_w = 1440 if raw_w <= 200 else max(480, min(3200, raw_w))
-            orig_w, orig_h, w, h, page_bg, spans, text, words, links = render_page_hd(pdf, page_idx, target_width=target_w)
+            orig_w, orig_h, w, h, page_bg, spans, text, words, links, text_runs = render_page_hd(pdf, page_idx, target_width=target_w, pdf_path=pdf_path)
             with open(out_file, "w", encoding="utf-8") as f:
                 f.write("return {\n")
                 f.write("  mode = 'hd',\n")
                 f.write(f"  render_w = {w},\n")
                 f.write(f"  w = {w},\n  h = {h},\n")
-                f.write(f"  orig_w = {int(orig_w)},\n  orig_h = {int(orig_h)},\n")
+                f.write(f"  orig_w = {orig_w:.2f},\n  orig_h = {orig_h:.2f},\n")
                 f.write(f"  bg = {{{page_bg[0]}, {page_bg[1]}, {page_bg[2]}}},\n")
                 f.write(f"  text = {escape_lua_string(text)},\n")
+                f.write("  text_runs = {\n")
+                f.write(",\n".join(text_runs))
+                f.write("\n  },\n")
                 f.write("  words = {\n")
                 f.write(",\n".join(words))
                 f.write("\n  },\n")
