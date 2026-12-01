@@ -525,13 +525,13 @@ def _apply_rot_flip(img, rot_deg=0.0, flip_h=False, flip_v=False):
     return img
 
 
-def _render_vector_shape_spans(geom, fill_color, border_color, border_w_pt, nw, nh, prst_av, flip_h, flip_v, rot_deg=0.0, cust_geom_el=None):
-    """Render non-rectangular vector shapes and custom DrawingML geometry with 2x supersampling."""
+def _render_vector_shape_spans(geom, fill_color, border_color, border_w_pt, nw, nh, prst_av, flip_h, flip_v, rot_deg=0.0, cust_geom_el=None, target_w=1440, target_h=810):
+    """Render non-rectangular vector shapes and custom DrawingML geometry scaled to target slide pixels."""
     if Image is None:
         return None
-    tw = max(48, min(960, int(round(nw * 1440))))
-    th = max(48, min(720, int(round(nh * 810))))
-    ss = 2
+    tw = max(32, min(2400, int(round(nw * max(480, target_w)))))
+    th = max(32, min(1800, int(round(nh * max(270, target_h)))))
+    ss = 2 if max(tw, th) <= 1200 else 1
     cw, ch = tw * ss, th * ss
 
     img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
@@ -657,8 +657,9 @@ def _render_vector_shape_spans(geom, fill_color, border_color, border_w_pt, nw, 
     img.close()
     if abs(rot_deg) > 0.5:
         resized = _apply_rot_flip(resized, rot_deg=rot_deg)
-    spans = _encode_rgba_rle(resized)
     rtw, rth = resized.size
+    dyn_spans = min(90000, max(28000, int(rtw * rth * 0.25)))
+    spans = _encode_rgba_rle(resized, max_spans=dyn_spans)
     resized.close()
     return rtw, rth, spans
 
@@ -1165,8 +1166,8 @@ def _catmull_rom_points(pts, subdiv=6):
     return out
 
 
-def render_chart_to_rgba_rle(chart_shape, nw, nh, theme_colors, effective_bg):
-    """Render OpenXML c:chart XML accurately into anti-aliased RGBA RLE spans."""
+def render_chart_to_rgba_rle(chart_shape, nw, nh, theme_colors, effective_bg, target_w=1440, target_h=810):
+    """Render OpenXML c:chart XML accurately into anti-aliased RGBA RLE spans at target resolution."""
     if Image is None or not chart_shape.has_chart:
         return None
     try:
@@ -1174,9 +1175,9 @@ def render_chart_to_rgba_rle(chart_shape, nw, nh, theme_colors, effective_bg):
     except Exception:
         return None
 
-    tw = max(240, min(960, int(round(nw * 1440))))  # 2x base res -> sharp at any display scale
-    th = max(180, min(640, int(round(nh * 810))))
-    ss = 2  # 2x supersampling -> 4x effective pixel density
+    tw = max(160, min(2200, int(round(nw * max(480, target_w)))))
+    th = max(120, min(1600, int(round(nh * max(270, target_h)))))
+    ss = 2 if max(tw, th) <= 1200 else 1
     pt_scale = tw / max(nw * 720.0, 1.0)
     s_px = ss * pt_scale
     cw, ch = tw * ss, th * ss
@@ -1825,7 +1826,7 @@ def _rotated_norm_box(nx, ny, nw, nh, rot_deg, slide_aspect):
     return cx - rnw * 0.5, cy - rnh * 0.5, rnw, rnh
 
 
-def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, layers, text_blocks, full_text_lines, default_text_color, ox=0.0, oy=0.0, sx=1.0, sy=1.0, bg_tracker=None):
+def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, layers, text_blocks, full_text_lines, default_text_color, ox=0.0, oy=0.0, sx=1.0, sy=1.0, bg_tracker=None, target_w=1440, target_h=810):
     """Extract a shape (or grouped shape hierarchy) preserving true Z-order."""
     # Group shapes (direct child grpSpPr only so nested sub-groups resolve cleanly)
     if MSO_SHAPE_TYPE and shape.shape_type == MSO_SHAPE_TYPE.GROUP:
@@ -1855,6 +1856,7 @@ def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, la
                     child, slide, sw, sh, theme_colors, theme_fonts,
                     layers, text_blocks, full_text_lines, default_text_color,
                     ox=sub_ox, oy=sub_oy, sx=sub_sx, sy=sub_sy, bg_tracker=bg_tracker,
+                    target_w=target_w, target_h=target_h,
                 )
         except Exception:
             pass
@@ -1937,7 +1939,7 @@ def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, la
         # Charts (p:graphicFrame -> c:chart)
         if getattr(shape, "has_chart", False):
             eff_bg = bg_tracker[0] if bg_tracker else (255, 255, 255)
-            rendered = render_chart_to_rgba_rle(shape, nw, nh, theme_colors, eff_bg)
+            rendered = render_chart_to_rgba_rle(shape, nw, nh, theme_colors, eff_bg, target_w=target_w, target_h=target_h)
             if rendered:
                 tw, th, spans = rendered
                 layers.append({
@@ -2024,7 +2026,7 @@ def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, la
                                     d_ln = d_spPr.find(f"{{{A_NS}}}ln")
                                     d_bcol = _resolve_fill_element(d_ln.find(f"{{{A_NS}}}solidFill"), theme_colors) if (d_ln is not None and d_ln.find(f"{{{A_NS}}}noFill") is None) else None
                                     if d_fill or d_bcol:
-                                        rend = _render_vector_shape_spans(d_geom, d_fill, d_bcol, 1, dnw, dnh, d_av, False, False) if d_geom != "rect" else None
+                                        rend = _render_vector_shape_spans(d_geom, d_fill, d_bcol, 1, dnw, dnh, d_av, False, False, target_w=target_w, target_h=target_h) if d_geom != "rect" else None
                                         if rend:
                                             rtw, rth, rsp = rend
                                             layers.append({"kind": "image", "x": round(dnx, 4), "y": round(dny, 4), "w": round(dnw, 4), "h": round(dnh, 4), "tw": rtw, "th": rth, "spans": rsp})
@@ -2052,7 +2054,7 @@ def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, la
         # Vector shapes: plain unrotated rects stay fast native rects; curved/arrow/line/rotated/custGeom use AA RGBA spans
         if fill_color or border_color:
             if geom != "rect" or abs(rot_deg) > 0.5:
-                rendered = _render_vector_shape_spans(geom, fill_color, border_color, border_w, nw, nh, prst_av, flip_h, flip_v, rot_deg=rot_deg, cust_geom_el=cust_geom_el)
+                rendered = _render_vector_shape_spans(geom, fill_color, border_color, border_w, nw, nh, prst_av, flip_h, flip_v, rot_deg=rot_deg, cust_geom_el=cust_geom_el, target_w=target_w, target_h=target_h)
                 if rendered:
                     tw, th, spans = rendered
                     rnx, rny, rnw, rnh = _rotated_norm_box(nx, ny, nw, nh, rot_deg, slide_aspect)
@@ -2102,15 +2104,15 @@ def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, la
 
         if pic_blob and Image:
             try:
-                thumb_w = min(900, max(64, int(round(nw * 1280))))
+                desired_w = min(2400, max(32, int(round(nw * max(480, target_w)))))
                 # Compute SVG height using actual physical shape aspect (accounts for 4:3 vs 16:9)
-                thumb_h_est = max(48, int(round(thumb_w * (nh / max(nw, 1e-4)) / max(slide_aspect, 1e-4))))
+                thumb_h_est = max(24, int(round(desired_w * (nh / max(nw, 1e-4)) / max(slide_aspect, 1e-4))))
                 pil_img = None
 
                 # Check for SVG blob or svgBlip extension when raster fallback fails
                 is_svg = pic_blob.lstrip()[:16].lower().startswith((b"<svg", b"<?xml"))
                 if is_svg:
-                    pil_img = _render_svg_to_rgba(pic_blob, thumb_w, thumb_h_est)
+                    pil_img = _render_svg_to_rgba(pic_blob, desired_w, thumb_h_est)
                 else:
                     try:
                         pil_img = Image.open(io.BytesIO(pic_blob)).convert("RGBA")
@@ -2120,7 +2122,7 @@ def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, la
                         if svg_el is not None:
                             srid = svg_el.attrib.get(f"{{{R_NS}}}embed")
                             if srid and srid in slide.part.rels:
-                                pil_img = _render_svg_to_rgba(slide.part.rels[srid].target_part.blob, thumb_w, thumb_h_est)
+                                pil_img = _render_svg_to_rgba(slide.part.rels[srid].target_part.blob, desired_w, thumb_h_est)
 
                 if pil_img is not None:
                     # Apply <a:srcRect l="" t="" r="" b=""/> image crop if present
@@ -2143,10 +2145,16 @@ def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, la
                                 pil_img = pil_img.crop((x0_c, y0_c, x1_c, y1_c))
 
                     pil_img = _apply_rot_flip(pil_img, rot_deg=rot_deg, flip_h=flip_h, flip_v=flip_v)
-                    thumb_h = max(24, int(round(thumb_w * (pil_img.height / max(pil_img.width, 1)))))
-                    resized = pil_img.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
-                    pil_img.close()
-                    spans = _encode_rgba_rle(resized)
+                    # Preserve full native fidelity up to desired_w, avoid >2x artificial upscaling
+                    thumb_w = desired_w if is_svg else min(desired_w, max(min(desired_w, pil_img.width * 2), 64))
+                    thumb_h = max(16, int(round(thumb_w * (pil_img.height / max(pil_img.width, 1)))))
+                    if pil_img.size != (thumb_w, thumb_h):
+                        resized = pil_img.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
+                        pil_img.close()
+                    else:
+                        resized = pil_img
+                    dyn_spans = min(95000, max(28000, int(thumb_w * thumb_h * 0.35)))
+                    spans = _encode_rgba_rle(resized, max_spans=dyn_spans)
                     resized.close()
                     rnx, rny, rnw, rnh = _rotated_norm_box(nx, ny, nw, nh, rot_deg, slide_aspect)
                     layers.append({
@@ -2304,12 +2312,14 @@ def _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, la
         pass
 
 
-def extract_slide_structured(prs, slide):
+def extract_slide_structured(prs, slide, target_w=1440):
     """Extract slide background, Z-ordered shapes/charts/images, and typography."""
     sw = float(prs.slide_width)
     sh = float(prs.slide_height)
     aspect = round(sw / max(sh, 1.0), 4)
     width_pt = round(sw / EMU_PER_PT, 2)
+    render_w = max(480, min(3200, int(target_w or 1440)))
+    render_h = max(270, int(round(render_w / max(aspect, 0.25))))
 
     theme_colors, theme_fonts = load_theme_info(prs)
     bg_color = get_slide_background(slide, prs, theme_colors)
@@ -2338,13 +2348,13 @@ def extract_slide_structured(prs, slide):
     if master and slide_show_master and layout_show_master:
         for msh in master.shapes:
             if not msh.is_placeholder:
-                _extract_shape_recursive(msh, slide, sw, sh, theme_colors, theme_fonts, layers, text_blocks, full_text_lines, default_text_color, bg_tracker=bg_tracker)
+                _extract_shape_recursive(msh, slide, sw, sh, theme_colors, theme_fonts, layers, text_blocks, full_text_lines, default_text_color, bg_tracker=bg_tracker, target_w=render_w, target_h=render_h)
 
     # 2. Layout non-placeholder shapes (critical for Google Slides dark/themed layouts!)
     if layout and slide_show_master:
         for lsh in layout.shapes:
             if not lsh.is_placeholder:
-                _extract_shape_recursive(lsh, slide, sw, sh, theme_colors, theme_fonts, layers, text_blocks, full_text_lines, default_text_color, bg_tracker=bg_tracker)
+                _extract_shape_recursive(lsh, slide, sw, sh, theme_colors, theme_fonts, layers, text_blocks, full_text_lines, default_text_color, bg_tracker=bg_tracker, target_w=render_w, target_h=render_h)
 
     # Refresh default text color if layout/master contributed a full-bleed background shape
     effective_bg = bg_tracker[0]
@@ -2353,7 +2363,7 @@ def extract_slide_structured(prs, slide):
 
     # 3. Slide's own shapes in true Z-order
     for shape in slide.shapes:
-        _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, layers, text_blocks, full_text_lines, default_text_color, bg_tracker=bg_tracker)
+        _extract_shape_recursive(shape, slide, sw, sh, theme_colors, theme_fonts, layers, text_blocks, full_text_lines, default_text_color, bg_tracker=bg_tracker, target_w=render_w, target_h=render_h)
 
     bg_color = bg_tracker[0]
     shapes_list = [x for x in layers if x["kind"] == "shape"]
@@ -2471,11 +2481,14 @@ def render_slide(pptx_path, slide_idx, out_file, width=110, mode="hd"):
             raise IndexError(f"Slide index {slide_idx} out of range (0..{len(prs.slides)-1})")
 
         slide = prs.slides[slide_idx]
-        aspect, width_pt, bg_color, notes, shapes, images, layers, text_blocks, full_text = extract_slide_structured(prs, slide)
+        raw_w = int(width) if width else 1440
+        target_hd_w = 1440 if (mode == "hd" and raw_w <= 200) else max(480, min(3200, raw_w))
+        aspect, width_pt, bg_color, notes, shapes, images, layers, text_blocks, full_text = extract_slide_structured(prs, slide, target_w=target_hd_w)
 
         with open(out_file, "w", encoding="utf-8") as f:
             f.write("return {\n")
             f.write(f"  mode = '{mode}',\n")
+            f.write(f"  render_w = {target_hd_w},\n")
             f.write(f"  aspect_ratio = {aspect},\n")
             f.write(f"  width_pt = {width_pt},\n")
             f.write(f"  bg = {{{bg_color[0]}, {bg_color[1]}, {bg_color[2]}}},\n")

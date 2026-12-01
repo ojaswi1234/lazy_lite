@@ -106,21 +106,12 @@ end
 -- DYNAMIC TRUE-TYPE FONT CACHING FOR CRISP NATIVE TYPOGRAPHY
 -- ============================================================================
 local _FONT_CACHE = {}
+local _FONT_CACHE_KEYS = {}
+local MAX_FONT_CACHE = 160
 
--- Quantize to rich discrete pixel sizes so large 40-72pt titles keep authentic scale
-local QUANTIZED_SIZES = { 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 26, 28, 30, 34, 38, 42, 46, 54, 64, 76, 90, 108, 128 }
-
+-- Exact integer pixel sizing with bounded LRU/FIFO cache so zoom & slideshow text stay razor-sharp
 local function quantize_size(raw_size)
-  local best = QUANTIZED_SIZES[1]
-  local min_diff = math.abs(raw_size - best)
-  for i = 2, #QUANTIZED_SIZES do
-    local diff = math.abs(raw_size - QUANTIZED_SIZES[i])
-    if diff < min_diff then
-      min_diff = diff
-      best = QUANTIZED_SIZES[i]
-    end
-  end
-  return best
+  return math.max(6, math.min(240, math.floor((raw_size or 16) + 0.5)))
 end
 
 local function get_slide_font(size_pt, is_bold, scale_factor, font_family, is_italic)
@@ -133,6 +124,11 @@ local function get_slide_font(size_pt, is_bold, scale_factor, font_family, is_it
   local cache_key = px_size .. "_" .. fam .. "_" .. style_tag
 
   if not _FONT_CACHE[cache_key] then
+    if #_FONT_CACHE_KEYS >= MAX_FONT_CACHE then
+      local oldest = table.remove(_FONT_CACHE_KEYS, 1)
+      if oldest then _FONT_CACHE[oldest] = nil end
+    end
+    table.insert(_FONT_CACHE_KEYS, cache_key)
     local candidates = {}
     if fam == "serif" then
       if is_bold and is_italic then
@@ -230,6 +226,11 @@ function PptxView:new(filename)
 
   -- Modes & Display Controls
   self.zoom = 1.0
+  self.pan_x = 0
+  self.pan_y = 0
+  self.dragging_canvas = false
+  self.drag_moved = false
+  self.drag_button = nil
   self.mode = "hd" -- "hd" (Vector & Native FreeType Typography), "browsh", "text"
   self.inverted = false
   self.show_thumbnails = true
@@ -237,6 +238,11 @@ function PptxView:new(filename)
   self.slideshow_mode = false
   self.blank_screen = nil
   self.show_slideshow_notes = false
+  self._pending_res_sync_at = nil
+  self._last_stage_w = nil
+  self._saved_normal_zoom = nil
+  self._saved_normal_pan_x = nil
+  self._saved_normal_pan_y = nil
 
   -- Acoustic Snap Control State (Fullscreen Slideshow only)
   self.snap_active = false
@@ -339,40 +345,134 @@ function PptxView:load_pptx_info()
   end
 end
 
-function PptxView:request_slide(slide_idx, mode)
+function PptxView:get_stage_bounds()
+  if self.slideshow_mode then
+    local win_w, win_h = system.get_window_size()
+    return 0, 0, math.max(1, win_w), math.max(1, win_h)
+  end
+  local stage_x = self.position.x + (self.show_thumbnails and self.thumbnail_w or 0)
+  local stage_w = math.max(1, self.size.x - (self.show_thumbnails and self.thumbnail_w or 0))
+  local stage_y = self.position.y + self.toolbar_h
+  local stage_h = math.max(1, self.size.y - self.toolbar_h - (self.show_notes and self.notes_h or 0))
+  return stage_x, stage_y, stage_w, stage_h
+end
+
+function PptxView:get_target_render_width(mode)
+  mode = mode or self.mode
+  if mode == "text" then return 110 end
+  local _, _, vw, vh = self:get_stage_bounds()
+  local aspect = self.aspect_ratio or 1.7778
+  local cached = self.cache[self.slide .. "_" .. mode]
+  if cached and cached.aspect_ratio then aspect = cached.aspect_ratio end
+
+  if mode == "browsh" then
+    local char_w = math.max(6, (self.font and self.font:get_width(" ") or 8))
+    local avail_w = math.max(400, vw - 48 * SCALE)
+    return math.min(180, math.max(70, math.floor(avail_w / (char_w * math.max(0.4, self.zoom or 1.0)))))
+  end
+
+  local pw = select(1, self:get_slide_dimensions(cached or { aspect_ratio = aspect }, vw, vh))
+  local bucketed = math.ceil(pw / 256) * 256
+  return math.max(640, math.min(3072, bucketed))
+end
+
+function PptxView:clamp_pan(pw, ph, vw, vh)
+  if not (pw and ph and vw and vh) then
+    local _, _, sw_b, sh_b = self:get_stage_bounds()
+    vw = vw or sw_b
+    vh = vh or sh_b
+    local page_data = self.cache[self.slide .. "_" .. self.mode]
+    pw, ph = self:get_slide_dimensions(page_data, vw, vh)
+  end
+  local margin = 28 * SCALE
+  local max_px = (pw > vw) and ((pw - vw) / 2 + margin) or math.max(0, (vw - pw) / 2 - 12 * SCALE)
+  local max_py = (ph > vh) and ((ph - vh) / 2 + margin) or math.max(0, (vh - ph) / 2 - 12 * SCALE)
+  self.pan_x = math.max(-max_px, math.min(max_px, self.pan_x or 0))
+  self.pan_y = math.max(-max_py, math.min(max_py, self.pan_y or 0))
+end
+
+function PptxView:schedule_resolution_sync(delay)
+  self._pending_res_sync_at = system.get_time() + (delay or 0.16)
+end
+
+function PptxView:set_zoom(new_zoom, anchor_x, anchor_y)
+  new_zoom = math.max(0.25, math.min(4.0, new_zoom))
+  local old_zoom = self.zoom or 1.0
+  if math.abs(new_zoom - old_zoom) < 0.005 then
+    return
+  end
+
+  local sx, sy, sw_b, sh_b = self:get_stage_bounds()
+  local page_data = self.cache[self.slide .. "_" .. self.mode]
+  local old_pw, old_ph = self:get_slide_dimensions(page_data, sw_b, sh_b)
+  self.zoom = new_zoom
+  local new_pw, new_ph = self:get_slide_dimensions(page_data, sw_b, sh_b)
+
+  if anchor_x and anchor_y and old_pw > 1 and old_ph > 1 then
+    local center_x = sx + sw_b / 2
+    local center_y = sy + sh_b / 2
+    local rel_x = (anchor_x - (center_x + (self.pan_x or 0))) / old_pw
+    local rel_y = (anchor_y - (center_y + (self.pan_y or 0))) / old_ph
+    self.pan_x = anchor_x - center_x - rel_x * new_pw
+    self.pan_y = anchor_y - center_y - rel_y * new_ph
+  end
+
+  self:clamp_pan(new_pw, new_ph, sw_b, sh_b)
+  self:schedule_resolution_sync(0.16)
+  core.redraw = true
+end
+
+function PptxView:request_slide(slide_idx, mode, req_width, is_upgrade)
   mode = mode or self.mode
   slide_idx = math.max(1, math.min(self.slide_count, slide_idx))
 
   local cache_key = slide_idx .. "_" .. mode
-  if self.cache[cache_key] then
+  local cached = self.cache[cache_key]
+  local desired_w = req_width or self:get_target_render_width(mode)
+
+  if cached and not is_upgrade then
     self.loading = false
-    self:prefetch_next_slide()
+    if mode == "hd" then
+      local cur_rw = cached.render_w or 1440
+      if desired_w > cur_rw * 1.15 or cur_rw > desired_w * 1.45 then
+        self:request_slide(slide_idx, mode, desired_w, true)
+      else
+        self:prefetch_next_slide()
+      end
+    else
+      self:prefetch_next_slide()
+    end
     core.redraw = true
     return
   end
 
-  if self.active_proc and self.active_slide_loading == cache_key then
+  if self.active_proc and self.active_slide_loading == cache_key and (not is_upgrade or self.active_proc_render_w == desired_w) then
     return
   end
-  if self.active_proc and (self.active_proc_type == "slide" or self.active_proc_type == "prefetch") then
+  if self.active_proc and (self.active_proc_type == "slide" or self.active_proc_type == "prefetch" or self.active_proc_type == "upgrade") then
     pcall(function() self.active_proc:terminate() end)
     self.active_proc = nil
   end
 
-  self.loading = true
-  self.loading_msg = string.format("Rendering Slide %d / %d (%s)...", slide_idx, self.slide_count, mode:upper())
+  if not cached or not is_upgrade then
+    self.loading = true
+    self.loading_msg = string.format("Rendering Slide %d / %d (%s)...", slide_idx, self.slide_count, mode:upper())
+  end
   self.error_msg = nil
   self.active_slide_loading = cache_key
+  self.active_proc_render_w = desired_w
 
   local out_file = clean_temp_path("s" .. slide_idx .. "_" .. mode) .. ".lua"
   self.active_proc_file = out_file
-  self.active_proc_type = "slide"
+  self.active_proc_type = is_upgrade and "upgrade" or "slide"
 
-  local cmd = { "python", PYTHON_ENGINE, "render", self.abs_filename, tostring(slide_idx - 1), out_file, "110", mode }
+  local cmd = { "python", PYTHON_ENGINE, "render", self.abs_filename, tostring(slide_idx - 1), out_file, tostring(desired_w), mode }
   self.active_proc = process.start(cmd)
   if not self.active_proc then
     self.loading = false
-    self.error_msg = "Failed to launch PPTX rendering engine."
+    if not cached then
+      self.error_msg = "Failed to launch PPTX rendering engine."
+    end
     core.redraw = true
   end
 end
@@ -383,10 +483,12 @@ function PptxView:prefetch_next_slide()
     local key = next_slide .. "_" .. self.mode
     if not self.cache[key] and not self.active_proc then
       local out_file = clean_temp_path("s" .. next_slide .. "_" .. self.mode) .. ".lua"
+      local req_w = self:get_target_render_width(self.mode)
       self.active_proc_file = out_file
       self.active_proc_type = "prefetch"
       self.active_slide_loading = key
-      local cmd = { "python", PYTHON_ENGINE, "render", self.abs_filename, tostring(next_slide - 1), out_file, "110", self.mode }
+      self.active_proc_render_w = req_w
+      local cmd = { "python", PYTHON_ENGINE, "render", self.abs_filename, tostring(next_slide - 1), out_file, tostring(req_w), self.mode }
       self.active_proc = process.start(cmd)
     end
   end
@@ -417,8 +519,12 @@ function PptxView:goto_slide(slide_idx)
     self.snap_forward_lock_until = (dwell > 0) and (system.get_time() + dwell) or 0
   end
   self.slide = slide_idx
+  self.pan_x = 0
+  self.pan_y = 0
   self.scroll.to.x = 0
   self.scroll.to.y = 0
+  self.scroll.x = 0
+  self.scroll.y = 0
   self.blank_screen = nil
   self:request_slide(slide_idx)
   self:scroll_thumbnail_into_view(slide_idx)
@@ -473,6 +579,14 @@ end
 -- ============================================================================
 
 function PptxView:start_slideshow()
+  self._saved_normal_zoom = self.zoom
+  self._saved_normal_pan_x = self.pan_x
+  self._saved_normal_pan_y = self.pan_y
+  self.zoom = 1.0
+  self.pan_x = 0
+  self.pan_y = 0
+  self.dragging_canvas = false
+  self.drag_moved = false
   self.slideshow_mode = true
   self.blank_screen = nil
   self.show_slideshow_notes = false
@@ -490,17 +604,24 @@ function PptxView:start_slideshow()
     end
   end
 
+  self:schedule_resolution_sync(0.05)
   self:prefetch_next_slide()
   core.redraw = true
-  core.log("[Slideshow] Fullscreen presentation active. Press Escape to exit, Space/Arrows or on-screen buttons to navigate.")
+  core.log("[Slideshow] Fullscreen presentation active. Drag to pan, Ctrl+Wheel to zoom, Esc to exit.")
 end
 
 function PptxView:exit_slideshow()
   self:stop_snap_detector(true)
   if self.slideshow_mode then
     self.slideshow_mode = false
+    self.dragging_canvas = false
+    self.drag_moved = false
     self.blank_screen = nil
     self.show_slideshow_notes = false
+    self.zoom = self._saved_normal_zoom or 1.0
+    self.pan_x = self._saved_normal_pan_x or 0
+    self.pan_y = self._saved_normal_pan_y or 0
+    self._saved_normal_zoom = nil
 
     -- Restore window mode and title bar
     system.set_window_mode(self.prev_window_mode or "normal")
@@ -511,6 +632,8 @@ function PptxView:exit_slideshow()
       end
     end
 
+    self:clamp_pan()
+    self:schedule_resolution_sync(0.05)
     core.redraw = true
     core.log("[Slideshow] Exited fullscreen presentation.")
   end
@@ -910,7 +1033,9 @@ function PptxView:update()
         end
         core.redraw = true
 
-      elseif proc_type == "slide" or proc_type == "prefetch" then
+      elseif proc_type == "slide" or proc_type == "prefetch" or proc_type == "upgrade" then
+        local req_w = self.active_proc_render_w
+        self.active_proc_render_w = nil
         local fn, err = loadfile(proc_file)
         if fn then
           local ok, data = pcall(fn)
@@ -922,9 +1047,10 @@ function PptxView:update()
                 self.error_msg = data.error
               end
             else
+              data.render_w = data.render_w or req_w or 1440
               local cache_key = requested_slide or (self.slide .. "_" .. (data.mode or self.mode))
               self.cache[cache_key] = data
-              if proc_type == "slide" then
+              if proc_type == "slide" or proc_type == "upgrade" then
                 self.loading = false
                 self.error_msg = nil
                 self:prefetch_next_slide()
@@ -960,14 +1086,37 @@ function PptxView:update()
             else
               core.log("[PPTX] No matches found for '%s'.", self.search_query)
             end
+            else
+              self.loading = false
+            end
           else
+            os.remove(proc_file)
             self.loading = false
           end
-        else
-          os.remove(proc_file)
-          self.loading = false
+          core.redraw = true
         end
-        core.redraw = true
+      end
+    end
+
+  -- Auto-resolution watcher: detect viewport resize, slideshow enter/exit, or zoom in/out
+  local _, _, cur_sw = self:get_stage_bounds()
+  if self._last_stage_w and math.abs(cur_sw - self._last_stage_w) > 32 * SCALE then
+    self:schedule_resolution_sync(0.18)
+  end
+  self._last_stage_w = cur_sw
+
+  if self._pending_res_sync_at and system.get_time() >= self._pending_res_sync_at then
+    self._pending_res_sync_at = nil
+    local cached = self.cache[self.slide .. "_" .. self.mode]
+    if cached and (self.mode == "hd" or self.mode == "browsh") and not self.loading then
+      local desired_w = self:get_target_render_width(self.mode)
+      local cur_rw = (self.mode == "hd") and (cached.render_w or 1440) or (cached.cols or 110)
+      if self.mode == "hd" then
+        if desired_w > cur_rw * 1.15 or cur_rw > desired_w * 1.45 then
+          self:request_slide(self.slide, self.mode, desired_w, true)
+        end
+      elseif math.abs(desired_w - cur_rw) >= 12 then
+        self:request_slide(self.slide, self.mode, desired_w, true)
       end
     end
   end
@@ -979,64 +1128,56 @@ end
 
 function PptxView:get_slide_dimensions(slide_data, avail_w, avail_h)
   local aspect = (slide_data and slide_data.aspect_ratio) or self.aspect_ratio or 1.7778
+  local zoom = self.zoom or 1.0
 
   if self.slideshow_mode then
-    local sw = avail_w
-    local sh = sw / aspect
-    if sh > avail_h then
-      sh = avail_h
-      sw = sh * aspect
+    local base_sw = avail_w
+    local base_sh = base_sw / aspect
+    if base_sh > avail_h then
+      base_sh = avail_h
+      base_sw = base_sh * aspect
     end
-    return sw, sh, 1.0, 1.0
+    return base_sw * zoom, base_sh * zoom, 1.0, 1.0
   end
 
   if self.mode == "hd" then
-    local max_w = math.max(400, avail_w - 48 * SCALE)
-    local max_h = math.max(240, avail_h - 48 * SCALE)
-    local base_w = math.min(max_w, 1280 * SCALE)
+    local max_w = math.max(320, avail_w - 40 * SCALE)
+    local max_h = math.max(200, avail_h - 40 * SCALE)
+    local base_w = max_w
     local base_h = base_w / aspect
     if base_h > max_h then
       base_h = max_h
       base_w = base_h * aspect
     end
-    local sw = base_w * self.zoom
-    local sh = base_h * self.zoom
+    local sw = base_w * zoom
+    local sh = base_h * zoom
     return sw, sh, 1.0, 1.0
 
   elseif self.mode == "browsh" then
-    local char_w = math.max(6, self.font:get_width(" ")) * self.zoom
-    local lh = self.font:get_height() * self.zoom
+    local char_w = math.max(6, self.font:get_width(" ")) * zoom
+    local lh = self.font:get_height() * zoom
     local sw = (slide_data and slide_data.cols or 110) * char_w
     local sh = (slide_data and slide_data.rows or 35) * lh
     return sw, sh, char_w, lh
 
   elseif self.mode == "text" then
-    local sw = math.min(avail_w - 60 * SCALE, 900 * SCALE)
-    local lh = style.font:get_height() + 6 * SCALE
+    local sw = math.min(avail_w - 60 * SCALE, 900 * SCALE) * zoom
+    local lh = (style.font:get_height() + 6 * SCALE) * zoom
     local text = slide_data and slide_data.text or ""
     local lines = select(2, text:gsub("\n", "\n")) + 8
     local sh = lines * lh
     return sw, sh, 1.0, 1.0
   end
 
-  return 960 * self.zoom, (960 / aspect) * self.zoom, 1.0, 1.0
+  return 960 * zoom, (960 / aspect) * zoom, 1.0, 1.0
 end
 
 function PptxView:get_scrollable_size()
-  if self.slideshow_mode then
-    return self.size.y
-  end
-  local page_data = self.cache[self.slide .. "_" .. self.mode]
-  if page_data then
-    local avail_w = self.size.x - (self.show_thumbnails and self.thumbnail_w or 0)
-    local _, sh = self:get_slide_dimensions(page_data, avail_w, self.size.y)
-    local total_h = sh + self.toolbar_h + 80 * SCALE
-    if self.show_notes then
-      total_h = total_h + self.notes_h
-    end
-    return total_h
-  end
   return self.size.y
+end
+
+function PptxView:get_h_scrollable_size()
+  return self.size.x
 end
 
 -- ============================================================================
@@ -1343,7 +1484,7 @@ function PptxView:draw_hd_slide(page_data, cx, cy, pw, ph)
       end
       if s.border then
         local border_col = invert_color(s.border, self.inverted)
-        local bw = math.max(1, math.floor((s.border_w or 1) * SCALE))
+        local bw = math.max(1, math.floor((s.border_w or 1) * (pw / 960) + 0.5))
         renderer.draw_rect(sx, sy, sw, bw, border_col)
         renderer.draw_rect(sx, sy + sh - bw, sw, bw, border_col)
         renderer.draw_rect(sx, sy, bw, sh, border_col)
@@ -1662,6 +1803,9 @@ function PptxView:draw_slideshow_hud(tx, ty, tw, th)
     { id = "hud_indicator", label = string.format("Slide %d of %d", self.slide, self.slide_count), active = false, extra_pad = 22 },
     { id = "hud_next", label = "Next", active = false },
     { id = "hud_last", label = "Last", active = false },
+    { id = "hud_zoom_out", label = "-", active = false, extra_pad = 14 },
+    { id = "hud_zoom_reset", label = string.format("%d%%", math.floor((self.zoom or 1.0) * 100 + 0.5)), active = math.abs((self.zoom or 1.0) - 1.0) > 0.01, extra_pad = 14 },
+    { id = "hud_zoom_in", label = "+", active = false, extra_pad = 14 },
     { id = "hud_notes", label = "Notes", active = self.show_slideshow_notes },
     { id = "hud_blank", label = "Blank", active = (self.blank_screen ~= nil) },
     { id = "hud_snap", label = self.snap_active and "Snap: ON" or "Snap", active = self.snap_active },
@@ -1835,16 +1979,11 @@ function PptxView:draw_fullscreen(tx, ty, tw, th)
   elseif self.error_msg then
     common.draw_text(style.font, _COLOR_ERROR, "Error: " .. self.error_msg, "center", tx, ty + th / 2 - 20, tw, 20)
   elseif page_data then
-    -- Fit slide 100% edge-to-edge preserving aspect ratio
-    local aspect = page_data.aspect_ratio or self.aspect_ratio or 1.7778
-    local sw = tw
-    local sh = sw / aspect
-    if sh > th then
-      sh = th
-      sw = sh * aspect
-    end
-    local cx = tx + math.floor((tw - sw) / 2)
-    local cy = ty + math.floor((th - sh) / 2)
+    -- Fit slide preserving aspect ratio, zoomed & panned smoothly across fullscreen stage
+    local sw, sh = self:get_slide_dimensions(page_data, tw, th)
+    self:clamp_pan(sw, sh, tw, th)
+    local cx = tx + math.floor((tw - sw) / 2 + (self.pan_x or 0))
+    local cy = ty + math.floor((th - sh) / 2 + (self.pan_y or 0))
 
     if self.mode == "browsh" then
       self:draw_browsh_slide(page_data, cx, cy, sw, sh)
@@ -1899,7 +2038,6 @@ function PptxView:draw()
   core.push_clip_rect(stage_x, ty + self.toolbar_h, stage_w, stage_h)
   renderer.draw_rect(stage_x, ty + self.toolbar_h, stage_w, stage_h, _COLOR_BG_STAGE)
 
-  local content_y = ty + self.toolbar_h + 24 * SCALE - self.scroll.y
   local page_data = self.cache[self.slide .. "_" .. self.mode]
 
   if self.loading then
@@ -1914,11 +2052,9 @@ function PptxView:draw()
     common.draw_text(style.font, _COLOR_ERROR, "Error: " .. self.error_msg, "center", stage_x, ty + stage_h / 2, stage_w, 20)
   elseif page_data then
     local pw, ph = self:get_slide_dimensions(page_data, stage_w, stage_h)
-    local cx = math.max(stage_x + 20 * SCALE, stage_x + (stage_w - pw) / 2 - self.scroll.x)
-    local stage_content_y = content_y
-    if ph < stage_h - 36 * SCALE then
-      stage_content_y = ty + self.toolbar_h + (stage_h - ph) / 2 - self.scroll.y
-    end
+    self:clamp_pan(pw, ph, stage_w, stage_h)
+    local cx = stage_x + math.floor((stage_w - pw) / 2 + (self.pan_x or 0))
+    local stage_content_y = ty + self.toolbar_h + math.floor((stage_h - ph) / 2 + (self.pan_y or 0))
 
     if self.mode == "browsh" then
       self:draw_browsh_slide(page_data, cx, stage_content_y, pw, ph)
@@ -1974,6 +2110,21 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
   if self.slideshow_mode then
     self.hud_visible = true
     self.hud_timer = 3.5
+
+    if self.dragging_canvas then
+      local dx_drag = px - (self.drag_start_x or px)
+      local dy_drag = py - (self.drag_start_y or py)
+      if math.abs(dx_drag) > 4 * SCALE or math.abs(dy_drag) > 4 * SCALE then
+        self.drag_moved = true
+      end
+      self.pan_x = (self.drag_scroll_x or 0) + dx_drag
+      self.pan_y = (self.drag_scroll_y or 0) + dy_drag
+      self:clamp_pan()
+      core.request_cursor("hand")
+      core.redraw = true
+      return true
+    end
+
     core.redraw = true
 
     self.hovered_btn = nil
@@ -2000,18 +2151,19 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
     if config.plugins and config.plugins.pptx then
       config.plugins.pptx.thumbnail_width = math.floor(self.thumbnail_w / SCALE)
     end
+    self:schedule_resolution_sync(0.18)
     core.request_cursor("sizeh")
     core.redraw = true
     return true
   end
 
   if self.dragging_canvas then
-    local dy_drag = py - self.drag_start_y
-    local dx_drag = px - self.drag_start_x
-    self.scroll.to.y = self.drag_scroll_y - dy_drag
-    self.scroll.to.x = self.drag_scroll_x - dx_drag
-    self.scroll.y = self.scroll.to.y
-    self.scroll.x = self.scroll.to.x
+    local dy_drag = py - (self.drag_start_y or py)
+    local dx_drag = px - (self.drag_start_x or px)
+    self.pan_x = (self.drag_scroll_x or 0) + dx_drag
+    self.pan_y = (self.drag_scroll_y or 0) + dy_drag
+    self:clamp_pan()
+    core.request_cursor("hand")
     core.redraw = true
     return true
   end
@@ -2063,6 +2215,8 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
     core.request_cursor("sizeh")
   elseif self.hovered_btn then
     core.request_cursor("hand")
+  elseif math.abs((self.zoom or 1.0) - 1.0) > 0.01 and py > self.position.y + self.toolbar_h then
+    core.request_cursor("hand")
   else
     core.request_cursor("arrow")
   end
@@ -2086,6 +2240,12 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
             elseif btn.id == "hud_indicator" then command.perform("pptx:goto-slide")
             elseif btn.id == "hud_next" then self:next_slide()
             elseif btn.id == "hud_last" then self:goto_slide(self.slide_count)
+            elseif btn.id == "hud_zoom_out" then self:set_zoom((self.zoom or 1.0) - 0.15)
+            elseif btn.id == "hud_zoom_reset" then
+              self.pan_x = 0
+              self.pan_y = 0
+              self:set_zoom(1.0)
+            elseif btn.id == "hud_zoom_in" then self:set_zoom((self.zoom or 1.0) + 0.15)
             elseif btn.id == "hud_notes" then self:toggle_notes()
             elseif btn.id == "hud_blank" then self:toggle_blank_screen("black")
             elseif btn.id == "hud_snap" then self:toggle_snap_control()
@@ -2135,9 +2295,16 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
       return true
     end
 
-    -- 5. Left click advances slide, Right click goes back
-    if button == "left" then
-      self:next_slide()
+    -- 5. Left/middle press supports drag-panning; short left click (<4px) advances slide, short right click goes back
+    if button == "left" or button == "middle" then
+      self.dragging_canvas = true
+      self.drag_moved = false
+      self.drag_button = button
+      self.drag_start_x = px
+      self.drag_start_y = py
+      self.drag_scroll_x = self.pan_x or 0
+      self.drag_scroll_y = self.pan_y or 0
+      core.request_cursor("hand")
       return true
     elseif button == "right" then
       self:previous_slide()
@@ -2172,18 +2339,18 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
         elseif btn.id == "toggle_thumbnails" then self:toggle_thumbnails()
         elseif btn.id == "toggle_notes" then self:toggle_notes()
         elseif btn.id == "zoom_in" then
-          self.zoom = math.min(3.0, self.zoom + 0.15)
-          core.redraw = true
+          self:set_zoom((self.zoom or 1.0) + 0.15)
         elseif btn.id == "zoom_out" then
-          self.zoom = math.max(0.4, self.zoom - 0.15)
-          core.redraw = true
+          self:set_zoom((self.zoom or 1.0) - 0.15)
         elseif btn.id == "zoom_reset" then
-          self.zoom = 1.0
+          self.pan_x = 0
+          self.pan_y = 0
+          self:set_zoom(1.0)
           core.redraw = true
         elseif btn.id == "zoom_fit" then
-          self.zoom = 1.0
-          self.scroll.to.x = 0
-          self.scroll.to.y = 0
+          self.pan_x = 0
+          self.pan_y = 0
+          self:set_zoom(1.0)
           core.redraw = true
         elseif btn.id == "mode_hd" then
           self.mode = "hd"
@@ -2221,13 +2388,16 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
     return true
   end
 
-  -- Canvas drag panning
-  if button == "left" then
+  -- Canvas drag panning (works at any zoom in or out)
+  if button == "left" or button == "middle" then
     self.dragging_canvas = true
+    self.drag_moved = false
+    self.drag_button = button
     self.drag_start_x = px
     self.drag_start_y = py
-    self.drag_scroll_x = self.scroll.x
-    self.drag_scroll_y = self.scroll.y
+    self.drag_scroll_x = self.pan_x or 0
+    self.drag_scroll_y = self.pan_y or 0
+    core.request_cursor("hand")
     return true
   end
 
@@ -2240,12 +2410,30 @@ function PptxView:on_mouse_released(button, px, py)
     core.redraw = true
     return true
   end
-  self.dragging_canvas = false
+  if self.dragging_canvas then
+    local was_drag = self.drag_moved
+    local btn = self.drag_button
+    self.dragging_canvas = false
+    self.drag_moved = false
+    self.drag_button = nil
+    core.request_cursor("arrow")
+    if self.slideshow_mode and not was_drag and btn == "left" then
+      self:next_slide()
+    else
+      core.redraw = true
+    end
+    return true
+  end
   return PptxView.super.on_mouse_released(self, button, px, py)
 end
 
 function PptxView:on_mouse_wheel(y, x)
   if self.slideshow_mode then
+    if keymap.modkeys["ctrl"] then
+      local step = (y > 0) and 0.12 or -0.12
+      self:set_zoom((self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
+      return true
+    end
     if y < 0 then
       self:next_slide()
     elseif y > 0 then
@@ -2268,16 +2456,20 @@ function PptxView:on_mouse_wheel(y, x)
   end
 
   if keymap.modkeys["ctrl"] then
-    if y > 0 then
-      self.zoom = math.min(3.0, self.zoom + 0.1)
-    else
-      self.zoom = math.max(0.4, self.zoom - 0.1)
-    end
-    core.redraw = true
+    local step = (y > 0) and 0.12 or -0.12
+    self:set_zoom((self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
     return true
   end
 
-  return PptxView.super.on_mouse_wheel(self, y, x)
+  -- Wheel panning on normal canvas when zoomed or panned
+  if keymap.modkeys["shift"] or (x and x ~= 0) then
+    self.pan_x = (self.pan_x or 0) + ((x and x ~= 0) and x or y) * 48 * SCALE
+  else
+    self.pan_y = (self.pan_y or 0) + y * 48 * SCALE
+  end
+  self:clamp_pan()
+  core.redraw = true
+  return true
 end
 
 -- ============================================================================
@@ -2593,17 +2785,17 @@ end, {
   end,
 
   ["pptx:zoom-in"] = function(view)
-    view.zoom = math.min(3.0, view.zoom + 0.15)
-    core.redraw = true
+    view:set_zoom((view.zoom or 1.0) + 0.15)
   end,
 
   ["pptx:zoom-out"] = function(view)
-    view.zoom = math.max(0.4, view.zoom - 0.15)
-    core.redraw = true
+    view:set_zoom((view.zoom or 1.0) - 0.15)
   end,
 
   ["pptx:zoom-reset"] = function(view)
-    view.zoom = 1.0
+    view.pan_x = 0
+    view.pan_y = 0
+    view:set_zoom(1.0)
     core.redraw = true
   end,
 
