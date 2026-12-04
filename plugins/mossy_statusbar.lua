@@ -298,12 +298,13 @@ core.status_view:add_item({
     -- it to status_text, so this correctly goes dark on a light status bar.
     local fg = style.text
     
-    -- The branch icon (using standard Nerd Font code \xee\x82\xa0 which is U+E0A0)
-    -- or just a clear text prefix. We'll use the standard branch icon character.
+    -- Octicon git-branch glyph (\u{f418}) rendered in FiraCodeNerdFont (style.icon_font)
     return {
       fg,
+      style.icon_font or style.font,
+      "\u{f418}",
       style.font,
-      "\xee\x82\xa0 " .. current_branch,
+      " " .. current_branch,
       core.status_view.separator2
     }
   end,

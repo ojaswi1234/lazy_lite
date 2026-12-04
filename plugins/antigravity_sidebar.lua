@@ -1832,6 +1832,7 @@ function AGView:_add_chat()
     mention_suggestions = nil,
     mention_idx = 1,
     scroll_to_bottom = true,
+    message_queue = {},
     history = { { input = "", cursor = 0 } },
     history_idx = 1,
   }
@@ -2240,6 +2241,88 @@ function AGView:_build_agy_usage_text()
   core.redraw = true
 end
 
+function AGView:_stop_tab(tab, stop_note)
+  if not tab then return end
+  if tab.process then
+    pcall(function() graceful_kill(tab.process) end)
+    tab.process = nil
+  end
+  tab.stopped_by_user = true
+  tab.autopilot_turns = 0
+  tab.needs_supervised_approval = nil
+  tab.pending_completion_check = nil
+  tab.progress_status = nil
+  if tab.tmpfile then
+    pcall(os.remove, tab.tmpfile)
+    tab.tmpfile = nil
+  end
+  tab._ai_buf = (tab._ai_buf or "") .. (stop_note or "\n\n*[Stopped by user]*")
+  tab._ai_displayed_chars = #tab._ai_buf
+  tab.status = "idle"
+  if tab.sessions and tab.sessions[#tab.sessions] and tab.sessions[#tab.sessions].role == "ai" then
+    tab.sessions[#tab.sessions].text = tab._ai_buf
+    tab.sessions[#tab.sessions].blocks = nil
+    tab.sessions[#tab.sessions]._stream_done = true
+  end
+  self:_record_tab_turn(tab, tab._last_user_prompt, tab._ai_buf)
+end
+
+function AGView:_enqueue_message(tab, prompt_text)
+  if not tab or not prompt_text or prompt_text == "" then return end
+  tab.message_queue = tab.message_queue or {}
+  local q_id = (rawget(_G, "_ag_queue_counter") or 0) + 1
+  rawset(_G, "_ag_queue_counter", q_id)
+  table.insert(tab.message_queue, {
+    id = q_id,
+    text = prompt_text,
+    queued_at = os.time(),
+  })
+  core.log("[Aether] Message queued (#%d) — will run when current task finishes.", #tab.message_queue)
+  core.redraw = true
+end
+
+function AGView:_remove_queued_message(tab, idx)
+  if not tab or not tab.message_queue or not tab.message_queue[idx] then return end
+  table.remove(tab.message_queue, idx)
+  self.hover_queue_run_idx = nil
+  self.hover_queue_del_idx = nil
+  core.redraw = true
+end
+
+function AGView:_submit_on_tab(tab, prompt_text, is_auto_continuation)
+  if not tab or not prompt_text or prompt_text == "" then return end
+  local target_idx = nil
+  for i, c in ipairs(self.chats or {}) do
+    if c == tab then
+      target_idx = i
+      break
+    end
+  end
+  if not target_idx then return end
+  local prev_idx = self.active_idx
+  self.active_idx = target_idx
+  local ok, err = pcall(function()
+    self:submit(prompt_text, is_auto_continuation)
+  end)
+  self.active_idx = prev_idx
+  if not ok then
+    core.error("[Aether] Failed to launch queued message: %s", tostring(err))
+  end
+end
+
+function AGView:_run_queued_now(tab, idx)
+  if not tab or not tab.message_queue or not tab.message_queue[idx] then return end
+  local item = table.remove(tab.message_queue, idx)
+  self.hover_queue_run_idx = nil
+  self.hover_queue_del_idx = nil
+  if tab.process or tab.status == "running" then
+    self:_stop_tab(tab, "\n\n*[Interrupted to run queued message]*")
+  end
+  tab.stopped_by_user = nil
+  self:_submit_on_tab(tab, item.text, false)
+  core.redraw = true
+end
+
 function AGView:submit(prompt, is_auto_continuation)
   if not prompt or prompt == "" then return end
   if not is_auto_continuation then
@@ -2293,6 +2376,7 @@ function AGView:submit(prompt, is_auto_continuation)
     self:state().has_session = false
     self:state().status = "idle"
     self:state().cid = nil
+    self:state().message_queue = {}
     self.active_skill = nil
     os.remove(USERDIR .. PATHSEP .. "scripts/.team_config.json")
     core.redraw = true
@@ -2523,12 +2607,20 @@ function AGView:submit(prompt, is_auto_continuation)
     return
   end
 
-  -- If AI is already running, intercept input and send it to stdin (e.g. for HITL approvals)
-  if self:state().status == "running" and self:state().process then
-    pcall(function() self:state().process:write(prompt_text .. "\r\n") end)
-    self:_add_session("user", prompt_text)
-    self:state().scroll_to_bottom = true
-    core.redraw = true
+  -- If AI is already running: send HITL approvals to stdin, otherwise enqueue message for after completion
+  local cur_tab = self:state()
+  if (cur_tab.status == "running" or cur_tab.process ~= nil) and not is_auto_continuation then
+    local last_sess = cur_tab.sessions and cur_tab.sessions[#cur_tab.sessions]
+    local awaiting_hitl = last_sess and last_sess.role == "ai" and (last_sess.text or ""):find("[HITL_APPROVAL_REQUIRED]", 1, true) ~= nil
+    local p_low = prompt_text:lower()
+    if awaiting_hitl and cur_tab.process and (p_low == "y" or p_low == "yes" or p_low == "n" or p_low == "no" or p_low == "approve" or p_low == "reject") then
+      pcall(function() cur_tab.process:write(prompt_text .. "\r\n") end)
+      self:_add_session("user", prompt_text)
+      cur_tab.scroll_to_bottom = true
+      core.redraw = true
+      return
+    end
+    self:_enqueue_message(cur_tab, prompt_text)
     return
   end
 
@@ -3377,11 +3469,15 @@ function AGView:update()
         core.redraw = true
       end
 
-      -- Check for autonomous task continuation or supervised approval
+      -- Check for queued follow-up message or autonomous task continuation
       if not is_active_process and not is_typing and tab.status == "idle" and tab.pending_completion_check then
         tab.pending_completion_check = nil
 
-        if not tab.stopped_by_user and not (tab._err_buf and (tab._err_buf:find("429") or tab._err_buf:find("quota") or tab._err_buf:find("rate_limit"))) then
+        if not tab.stopped_by_user and tab.message_queue and #tab.message_queue > 0 then
+          local next_q = table.remove(tab.message_queue, 1)
+          tab.autopilot_turns = 0
+          self:_submit_on_tab(tab, next_q.text, false)
+        elseif not tab.stopped_by_user and not (tab._err_buf and (tab._err_buf:find("429") or tab._err_buf:find("quota") or tab._err_buf:find("rate_limit"))) then
           local full_text = (tab._ai_buf or ""):lower()
           local continuation_triggers = {
             "let me start by", "i'll analyze", "i will analyze", "next steps:",
@@ -4578,9 +4674,91 @@ function AGView:draw()
   local composer_bottom = y + h - pad
   local inp_x = x + pad
   local inp_y = composer_bottom - input_h
-  
-  -- Restrict chat history rendering to stop above the composer
-  local chat_bot = inp_y - pad
+
+  -- Message Queue Strip (drawn right above the composer when messages are waiting)
+  self._queue_run_rects = {}
+  self._queue_del_rects = {}
+  local q_list = st.message_queue or {}
+  local q_total_h = 0
+  local small_q_font = style.small_font
+  if not small_q_font then
+    small_q_font = style.font:copy(12 * SCALE)
+    style.small_font = small_q_font
+  end
+  if #q_list > 0 then
+    local q_max_vis = math.min(#q_list, 4)
+    local q_row_h   = 24 * SCALE
+    local q_gap     = 4 * SCALE
+    local q_hdr_h   = 18 * SCALE
+    q_total_h = q_hdr_h + q_max_vis * q_row_h + (q_max_vis - 1) * q_gap + 8 * SCALE
+    local q_y = inp_y - q_total_h - 6 * SCALE
+
+    renderer.draw_rect(inp_x, q_y, inp_w, q_total_h, P.bg_darker)
+    draw_rect_outline(inp_x, q_y, inp_w, q_total_h, P.border)
+
+    local hdr_txt = string.format("Queued Messages (%d) — click bolt to run now", #q_list)
+    if #q_list > q_max_vis then
+      hdr_txt = string.format("Queued Messages (%d, showing %d)", #q_list, q_max_vis)
+    end
+    renderer.draw_text(small_q_font, hdr_txt, inp_x + 8 * SCALE, q_y + 3 * SCALE, P.fg_muted)
+
+    local row_y = q_y + q_hdr_h + 2 * SCALE
+    local icon_f = style.icon_font or small_q_font
+    local run_glyph = "\u{f0e7}"
+    local del_glyph = "\u{f00d}"
+    for qi = 1, q_max_vis do
+      local q_item = q_list[qi]
+      local rx = inp_x + 4 * SCALE
+      local rw = inp_w - 8 * SCALE
+
+      renderer.draw_rect(rx, row_y, rw, q_row_h, P.bg_btn)
+      renderer.draw_rect(rx, row_y, 2 * SCALE, q_row_h, P.fg_accent)
+      draw_rect_outline(rx, row_y, rw, q_row_h, { P.border[1], P.border[2], P.border[3], 120 })
+
+      local del_w = 20 * SCALE
+      local btn_h = 18 * SCALE
+      local by = row_y + math.floor((q_row_h - btn_h) / 2)
+      local del_x = rx + rw - 4 * SCALE - del_w
+      local run_w = 22 * SCALE
+      local run_x = del_x - 4 * SCALE - run_w
+
+      local is_hov_run = (self.hover_queue_run_idx == qi)
+      local is_hov_del = (self.hover_queue_del_idx == qi)
+
+      renderer.draw_rect(run_x, by, run_w, btn_h, is_hov_run and P.bg_btn_hl or P.bg_input)
+      draw_rect_outline(run_x, by, run_w, btn_h, is_hov_run and P.fg_accent or P.border)
+      local r_col = is_hov_run and P.fg_accent or P.fg
+      renderer.draw_text(icon_f, run_glyph,
+        run_x + math.floor((run_w - icon_f:get_width(run_glyph)) / 2),
+        by + math.floor((btn_h - icon_f:get_height()) / 2),
+        r_col)
+      table.insert(self._queue_run_rects, { x = run_x, y = by, w = run_w, h = btn_h, idx = qi })
+
+      renderer.draw_rect(del_x, by, del_w, btn_h, is_hov_del and _COLOR_CACHE_5 or P.bg_input)
+      draw_rect_outline(del_x, by, del_w, btn_h, is_hov_del and _COLOR_CACHE_12 or P.border)
+      renderer.draw_text(icon_f, del_glyph,
+        del_x + math.floor((del_w - icon_f:get_width(del_glyph)) / 2),
+        by + math.floor((btn_h - icon_f:get_height()) / 2),
+        is_hov_del and _COLOR_CACHE_12 or P.fg_muted)
+      table.insert(self._queue_del_rects, { x = del_x, y = by, w = del_w, h = btn_h, idx = qi })
+
+      local idx_lbl = string.format("#%d", qi)
+      local idx_x = rx + 6 * SCALE
+      local text_y = row_y + math.floor((q_row_h - small_q_font:get_height()) / 2)
+      renderer.draw_text(small_q_font, idx_lbl, idx_x, text_y, P.fg_accent)
+
+      local preview_x = idx_x + small_q_font:get_width(idx_lbl) + 6 * SCALE
+      local preview_max_w = math.max(20 * SCALE, run_x - preview_x - 6 * SCALE)
+      local flat_txt = (q_item.text or ""):gsub("[\r\n]+", " ")
+      local disp_txt = truncate_text(small_q_font, flat_txt, preview_max_w)
+      renderer.draw_text(small_q_font, disp_txt, preview_x, text_y, P.fg)
+
+      row_y = row_y + q_row_h + q_gap
+    end
+  end
+
+  -- Restrict chat history rendering to stop above the queue strip / composer
+  local chat_bot = inp_y - (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) - pad
 
   -- Draw glowing border if running
   if is_running then
@@ -4614,7 +4792,7 @@ function AGView:draw()
   local text_y_start = inp_y + c_pad
 
   if #raw_input == 0 then
-    local placeholder = self.voice_active and (self.voice_speaking and "🎙️ Hearing you... (Speak normally)" or "🎙️ Listening... (Speak normally, auto-submits on silence)") or "Ask anything..."
+    local placeholder = self.voice_active and (self.voice_speaking and "🎙️ Hearing you... (Speak normally)" or "🎙️ Listening... (Speak normally, auto-submits on silence)") or (is_running and "Queue next message (Enter to queue)..." or "Ask anything...")
     renderer.draw_text(font, placeholder, inp_x + c_pad, text_y_start, self.voice_active and { common.color "#E06C75" } or P.fg_muted)
     if core.active_view == self and math.floor(self.tick / 30) % 2 == 0 then
       renderer.draw_rect(inp_x + c_pad, text_y_start, 2 * SCALE, font:get_height(), P.fg_accent)
@@ -6157,22 +6335,7 @@ function AGView:on_key_pressed(key, ...)
       return true
     end
     if self:state().process or self:state().status == "running" then
-      if self:state().process then
-        pcall(function() graceful_kill(self:state().process) end)
-        self:state().process = nil
-      end
-      self:state().stopped_by_user = true
-      self:state().autopilot_turns = 0
-      self:state().needs_supervised_approval = nil
-      self:state()._ai_buf = (self:state()._ai_buf or "") .. "\n\n*[Stopped by user]*"
-      self:state()._ai_displayed_chars = #(self:state()._ai_buf)
-      self:state().status = "idle"
-      if self:state().sessions[#self:state().sessions] and self:state().sessions[#self:state().sessions].role == "ai" then
-        self:state().sessions[#self:state().sessions].text = self:state()._ai_buf
-        self:state().sessions[#self:state().sessions].blocks = nil
-        self:state().sessions[#self:state().sessions]._stream_done = true
-      end
-      self:_record_tab_turn(self:state(), self:state()._last_user_prompt, self:state()._ai_buf)
+      self:_stop_tab(self:state(), "\n\n*[Stopped by user]*")
       core.log("Chat generation stopped by user.")
       core.redraw = true
       return true
@@ -6274,6 +6437,7 @@ function AGView:on_key_pressed(key, ...)
     self:state().select_anchor = nil
     self:state().status   = "idle"
     self:state().has_session = false
+    self:state().message_queue = {}
     self:state().history = { { input = "", cursor = 0 } }
     self:state().history_idx = 1
     if self:state().process then pcall(function() graceful_kill(self:state().process) end) end
@@ -6771,6 +6935,26 @@ function AGView:on_mouse_moved(mx, my, ...)
   if self._send_rect then
     local r = self._send_rect
     self.hover_send = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
+  end
+  self.hover_queue_run_idx = nil
+  if self._queue_run_rects then
+    for _, r in ipairs(self._queue_run_rects) do
+      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+        self.hover_queue_run_idx = r.idx
+        system.set_cursor("hand")
+        break
+      end
+    end
+  end
+  self.hover_queue_del_idx = nil
+  if self._queue_del_rects then
+    for _, r in ipairs(self._queue_del_rects) do
+      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+        self.hover_queue_del_idx = r.idx
+        system.set_cursor("hand")
+        break
+      end
+    end
   end
   self.hover_attach = false
   if self._attach_rect then
@@ -9020,6 +9204,24 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     end
   end
 
+  -- Message Queue buttons (Run Instantly / Remove) — hit-test bounds directly
+  if button == "left" and self._queue_run_rects then
+    for _, r in ipairs(self._queue_run_rects) do
+      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+        self:_run_queued_now(self:state(), r.idx)
+        return true
+      end
+    end
+  end
+  if button == "left" and self._queue_del_rects then
+    for _, r in ipairs(self._queue_del_rects) do
+      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+        self:_remove_queued_message(self:state(), r.idx)
+        return true
+      end
+    end
+  end
+
   -- Check if clicked inside input
   if self._input_rect then
     local r = self._input_rect
@@ -9086,19 +9288,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
       local c = self.chats[r.idx]
       if c and c.process then
-        pcall(function() graceful_kill(c.process) end)
-        c.process = nil
-        c.status = "idle"
-        c.stopped_by_user = true
-        c.autopilot_turns = 0
-        c.needs_supervised_approval = nil
-        if c.tmpfile then pcall(os.remove, c.tmpfile); c.tmpfile = nil end
-        if c.sessions[#c.sessions] and c.sessions[#c.sessions].role == "ai" then
-          c.sessions[#c.sessions].text = (c.sessions[#c.sessions].text or "") .. "\n\n[Stopped by user]"
-          c.sessions[#c.sessions].blocks = nil
-          c.sessions[#c.sessions]._stream_done = true
-        end
-        self:_record_tab_turn(c, c._last_user_prompt, c.sessions[#c.sessions] and c.sessions[#c.sessions].text or c._ai_buf)
+        self:_stop_tab(c, "\n\n[Stopped by user]")
         core.redraw = true
         return true
       end
@@ -9253,20 +9443,14 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
 
   -- Send/Stop button
   if self.hover_send then
-    if self:state().process then
-      pcall(function() graceful_kill(self:state().process) end)
-      self:state().process = nil
-      self:state().status = "idle"
-      if self:state().tmpfile then pcall(os.remove, self:state().tmpfile); self:state().tmpfile = nil end
-      -- Append a small message indicating it was stopped
-      if self:state().sessions[#self:state().sessions] and self:state().sessions[#self:state().sessions].role == "ai" then
-        self:state().sessions[#self:state().sessions].text = (self:state().sessions[#self:state().sessions].text or "") .. "\n\n[Stopped by user]"
-        self:state().sessions[#self:state().sessions].lines = nil
-      end
+    if self:state().process or self:state().status == "running" then
+      self:_stop_tab(self:state(), "\n\n[Stopped by user]")
     else
       local q = self:state().input:match("^%s*(.-)%s*$")
       if q and #q > 0 then self:submit(q) end
       self:state().input = ""
+      self:state().cursor = 0
+      self:state().select_anchor = nil
     end
     core.redraw = true
     return true
