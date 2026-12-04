@@ -4985,7 +4985,7 @@ function AGView:draw()
     local msg_h = math.max(lh_f + 2 * msg_pad, raw_content_h)
 
     local is_running_ai = (self:state().status == "running" and not is_user and sess == self:state().sessions[#self:state().sessions])
-    local loader_h = style.code_font:get_height() + 8 * SCALE
+    local loader_h = style.font:get_height() + 4 * SCALE
     if is_running_ai then
       if sess.text == "" or #sess.blocks == 0 then
         msg_h = loader_h + 2 * msg_pad
@@ -5459,7 +5459,7 @@ function AGView:draw()
       end
     end
 
-    -- Modern dynamic step loader capsule pill on active AI message while running
+    -- Borderless inline status text on active AI message while running (no box/pill)
     if is_running_ai then
       local elapsed = system.get_time() - (self:state()._chat_start_time or system.get_time())
       
@@ -5641,47 +5641,42 @@ function AGView:draw()
       end
 
       -- Animated trailing dots and elapsed time
+      local loader_font = style.font
       local dots = string.rep(".", (math.floor(self.tick / 12) % 4))
       local time_str = string.format(" (%.1fs)", elapsed)
       local avail_w = math.max(10 * SCALE, msg_w - 2 * msg_pad)
       
       -- Dot width and time string width
-      local dot_w = style.code_font:get_width("● ")
-      local time_w = style.code_font:get_width(time_str)
+      local dot_w = loader_font:get_width("● ")
+      local time_w = loader_font:get_width(time_str)
       
       -- Responsively trim status_text if total string exceeds available bubble width
-      local max_status_w = avail_w - dot_w - time_w - 18 * SCALE
-      if max_status_w > 20 * SCALE and style.code_font:get_width(status_text) > max_status_w then
-        while #status_text > 4 and style.code_font:get_width(status_text .. "…") > max_status_w do
+      local max_status_w = avail_w - dot_w - time_w - 6 * SCALE
+      if max_status_w > 20 * SCALE and loader_font:get_width(status_text) > max_status_w then
+        while #status_text > 4 and loader_font:get_width(status_text .. "…") > max_status_w do
           status_text = status_text:sub(1, -2)
         end
         status_text = status_text .. "…"
       end
 
-      local loader_h = style.code_font:get_height() + 6 * SCALE
+      local loader_h = loader_font:get_height() + 4 * SCALE
       local loader_y = (sess.text == "" or #sess.blocks == 0) and (ty + msg_pad) or (line_y + 4 * SCALE)
-      local content_w = dot_w + style.code_font:get_width(status_text .. dots) + time_w
-      local pill_w = math.min(avail_w, content_w + 14 * SCALE)
-      local pill_x = x + pad + msg_pad
-      
-      -- Modern capsule pill container with subtle accent outline
-      renderer.draw_rect(pill_x, loader_y, pill_w, loader_h, P.bg_btn)
-      draw_rect_outline(pill_x, loader_y, pill_w, loader_h, { P.fg_accent[1], P.fg_accent[2], P.fg_accent[3], 50 })
+      local base_x = x + pad + msg_pad
       
       -- Smooth 60fps opacity sine pulse on accent dot
       local pulse = (math.sin(self.tick / 10) + 1) / 2
       local alpha = math.floor(130 + 125 * pulse)
       local dot_col = { P.fg_accent[1], P.fg_accent[2], P.fg_accent[3], alpha }
       
-      local tx = pill_x + 7 * SCALE
-      local text_y = loader_y + math.floor((loader_h - style.code_font:get_height()) / 2)
+      local tx = base_x
+      local text_y = loader_y + math.floor((loader_h - loader_font:get_height()) / 2)
       
-      core.push_clip_rect(pill_x, loader_y, pill_w, loader_h)
-      draw_text_emoji(style.code_font, "●", tx, text_y, dot_col)
+      core.push_clip_rect(base_x, loader_y, avail_w, loader_h)
+      draw_text_emoji(loader_font, "●", tx, text_y, dot_col)
       tx = tx + dot_w
-      renderer.draw_text(style.code_font, status_text .. dots, tx, text_y, P.fg)
-      tx = tx + style.code_font:get_width(status_text .. dots)
-      renderer.draw_text(style.code_font, time_str, tx, text_y, P.fg_muted)
+      renderer.draw_text(loader_font, status_text .. dots, tx, text_y, P.fg_dim or P.fg)
+      tx = tx + loader_font:get_width(status_text .. dots)
+      renderer.draw_text(loader_font, time_str, tx, text_y, P.fg_muted)
       core.pop_clip_rect()
     end
     end -- outer viewport card culling
