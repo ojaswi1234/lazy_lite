@@ -5224,23 +5224,8 @@ function AGView:draw()
       msg_h = msg_h + 36 * SCALE
     end
 
-    -- Role label badge
-    if ty + msg_h + lh_f >= chat_top and ty <= chat_bot then
-      local tid  = config.ai_sidebar.active_tool or "agy"
-      local tdef = AI_TOOLS.get(tid)
-
-      local role_name = is_user and "YOU" or (tdef and tdef.name:upper() or "AETHER")
-      local role_lbl = is_user and role_name or ("✦ " .. role_name)
-      local badge_h = style.font:get_height() + 4 * SCALE
-      local badge_w = style.font:get_width(role_lbl) + 12 * SCALE
-      local badge_y = math.max(chat_top, math.min(ty, chat_bot - badge_h))
-      local badge_bg = is_user and P.bg_btn or { P.fg_accent[1], P.fg_accent[2], P.fg_accent[3], 45 }
-      local badge_fg = is_user and P.fg_muted or P.fg_accent
-
-      renderer.draw_rect(x + pad, badge_y, badge_w, badge_h, badge_bg)
-      draw_rect_outline(x + pad, badge_y, badge_w, badge_h, { P.border[1], P.border[2], P.border[3], 70 })
-      renderer.draw_text(style.font, role_lbl, x + pad + 6 * SCALE, badge_y + 2 * SCALE, badge_fg)
-    end
+    -- Reserve vertical header band for role label badge (drawn solid after card so sticky label stays opaque above scrolled text)
+    local badge_start_y = ty
     ty = ty + style.font:get_height() + 6 * SCALE
 
     -- Outer Viewport Culling: skip all card background, blocks, tokenization, and hit rects when off-screen
@@ -5901,6 +5886,47 @@ function AGView:draw()
       core.pop_clip_rect()
     end
     end -- outer viewport card culling
+
+    -- Role label badge ("YOU" / "✦ CLOUD AI" etc.) — 100% opaque solid background drawn above card body
+    if badge_start_y + msg_h + lh_f >= chat_top and badge_start_y <= chat_bot then
+      local tid  = config.ai_sidebar.active_tool or "agy"
+      local tdef = AI_TOOLS.get(tid)
+
+      local role_name = is_user and "YOU" or (tdef and tdef.name:upper() or "AETHER")
+      local role_lbl = is_user and role_name or ("✦ " .. role_name)
+      local badge_h = style.font:get_height() + 4 * SCALE
+      local badge_w = style.font:get_width(role_lbl) + 12 * SCALE
+      local max_stick_y = math.min(chat_bot - badge_h, badge_start_y + lh_f + 6 * SCALE + msg_h - badge_h)
+      local badge_y = math.max(chat_top, math.min(badge_start_y, math.max(badge_start_y, max_stick_y)))
+
+      local base_src = P.bg_darker or P.bg
+      local badge_bg
+      local badge_fg
+      local badge_border
+      if is_user then
+        local ubg = P.bg_user_msg or P.bg_btn or base_src
+        badge_bg = { ubg[1], ubg[2], ubg[3], 255 }
+        badge_fg = { P.fg[1], P.fg[2], P.fg[3], 255 }
+        badge_border = { P.border[1], P.border[2], P.border[3], 255 }
+      else
+        local ac = P.fg_accent
+        local r = math.floor((base_src[1] or 30) * 0.78 + ac[1] * 0.22 + 0.5)
+        local g = math.floor((base_src[2] or 30) * 0.78 + ac[2] * 0.22 + 0.5)
+        local b = math.floor((base_src[3] or 30) * 0.78 + ac[3] * 0.22 + 0.5)
+        badge_bg = { r, g, b, 255 }
+        badge_fg = { ac[1], ac[2], ac[3], 255 }
+        badge_border = {
+          math.floor((P.border[1] or 80) * 0.55 + ac[1] * 0.45 + 0.5),
+          math.floor((P.border[2] or 80) * 0.55 + ac[2] * 0.45 + 0.5),
+          math.floor((P.border[3] or 80) * 0.55 + ac[3] * 0.45 + 0.5),
+          255
+        }
+      end
+
+      renderer.draw_rect(x + pad, badge_y, badge_w, badge_h, badge_bg)
+      draw_rect_outline(x + pad, badge_y, badge_w, badge_h, badge_border)
+      renderer.draw_text(style.font, role_lbl, x + pad + 6 * SCALE, badge_y + 2 * SCALE, badge_fg)
+    end
 
     ty = ty + msg_h + 6 * SCALE
     total_h = total_h + style.font:get_height() + 6 * SCALE + msg_h + 6 * SCALE
