@@ -4294,6 +4294,27 @@ local function compute_session_raw_height(sess, msg_pad, lh_f, lh_c)
   return h
 end
 
+-- Fast binary search text truncation with UTF-8 safe ellipsis
+local function truncate_text(font, text, max_w)
+  if not text or text == "" then return "" end
+  if font:get_width(text) <= max_w then return text end
+  local ell = "..."
+  local ell_w = font:get_width(ell)
+  if max_w <= ell_w then return ell end
+  local low, high, best = 1, #text, ""
+  while low <= high do
+    local mid = math.floor((low + high) / 2)
+    local sub = utf8_safe_sub(text, 1, mid)
+    if font:get_width(sub) + ell_w <= max_w then
+      best = sub
+      low = mid + 1
+    else
+      high = mid - 1
+    end
+  end
+  return best .. ell
+end
+
 function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, action_row_h, c_pad, attach_w, is_running)
   -- Right-side control buttons
   local send_w = 28 * SCALE
@@ -10185,28 +10206,7 @@ end
     draw_text_emoji(f, text, bx + math.floor((bw - tw) / 2), by + math.floor((bh - th) / 2), text_col)
   end
 
-  -- Fast binary search text truncation with ellipsis
-  local function truncate_text(font, text, max_w)
-    if not text or text == "" then return "" end
-    if font:get_width(text) <= max_w then return text end
-    local ell = "..."
-    local ell_w = font:get_width(ell)
-    if max_w <= ell_w then return ell end
-    local low, high, best = 1, #text, ""
-    while low <= high do
-      local mid = math.floor((low + high) / 2)
-      local sub = text:sub(1, mid)
-      if font:get_width(sub) + ell_w <= max_w then
-        best = sub
-        low = mid + 1
-      else
-        high = mid - 1
-      end
-    end
-    return best .. ell
-  end
-
-  -- Clean word-wrapped lines with ellipsis truncation on final line
+  -- Clean word-wrapped lines with ellipsis truncation on final line (reuses shared truncate_text helper)
   local function draw_wrapped_lines(font, text, x, y, max_w, max_lines, color, line_spacing)
     if not text or text == "" then return y end
     local lh = font:get_height() + (line_spacing or (2 * SCALE))
