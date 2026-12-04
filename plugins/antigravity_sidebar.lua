@@ -3229,7 +3229,7 @@ function AGView:update()
     local ai_len = tab._ai_buf and #tab._ai_buf or 0
     local is_typing = tab._ai_displayed_chars and (tab._ai_displayed_chars < ai_len)
 
-    if is_active_process or is_typing then
+    if is_active_process or is_typing or tab.pending_completion_check then
       local dirty = false
 
       -- Read stdout and stderr if process is alive
@@ -3448,7 +3448,8 @@ function AGView:update()
         end
       end
 
-      -- Re-evaluate length after reading new output
+      -- Re-evaluate live process & typewriter state after reading/exit
+      is_active_process = (tab.process ~= nil)
       ai_len = tab._ai_buf and #tab._ai_buf or 0
       is_typing = tab._ai_displayed_chars and (tab._ai_displayed_chars < ai_len)
 
@@ -3469,6 +3470,9 @@ function AGView:update()
         core.redraw = true
       end
 
+      -- Re-evaluate typing after advancing displayed_chars this frame
+      is_typing = tab._ai_displayed_chars and (tab._ai_displayed_chars < ai_len)
+
       -- Check for queued follow-up message or autonomous task continuation
       if not is_active_process and not is_typing and tab.status == "idle" and tab.pending_completion_check then
         tab.pending_completion_check = nil
@@ -3477,6 +3481,7 @@ function AGView:update()
           local next_q = table.remove(tab.message_queue, 1)
           tab.autopilot_turns = 0
           self:_submit_on_tab(tab, next_q.text, false)
+          core.redraw = true
         elseif not tab.stopped_by_user and not (tab._err_buf and (tab._err_buf:find("429") or tab._err_buf:find("quota") or tab._err_buf:find("rate_limit"))) then
           local full_text = (tab._ai_buf or ""):lower()
           local continuation_triggers = {
@@ -3537,6 +3542,18 @@ function AGView:update()
           tab.autopilot_turns = 0
         end
       end
+    end
+
+    -- Fallback queue runner: always launch the top (#1) queued task once current task is completely idle & done typing
+    local now_running = (tab.process ~= nil) or (tab.status == "running")
+    local now_ai_len = tab._ai_buf and #tab._ai_buf or 0
+    local now_typing = tab._ai_displayed_chars and (tab._ai_displayed_chars < now_ai_len)
+    if not now_running and not now_typing and tab.status == "idle" and not tab.stopped_by_user and tab.message_queue and #tab.message_queue > 0 then
+      local next_q = table.remove(tab.message_queue, 1)
+      tab.pending_completion_check = nil
+      tab.autopilot_turns = 0
+      self:_submit_on_tab(tab, next_q.text, false)
+      core.redraw = true
     end
   end
 end
@@ -4717,11 +4734,16 @@ function AGView:draw()
     renderer.draw_rect(inp_x, q_y, inp_w, q_total_h, P.bg_darker)
     draw_rect_outline(inp_x, q_y, inp_w, q_total_h, P.border)
 
-    local hdr_txt = string.format("Queued Messages (%d) — click bolt to run now", #q_list)
+    local is_paused = (not is_running) and (st.stopped_by_user or st.status == "error")
+    local hdr_txt = is_paused
+      and string.format("Queue Paused (%d) — click bolt to run top/selected", #q_list)
+      or string.format("Queue (%d) — #1 runs next (bolt = run now)", #q_list)
     if #q_list > q_max_vis then
-      hdr_txt = string.format("Queued Messages (%d, showing %d)", #q_list, q_max_vis)
+      hdr_txt = is_paused
+        and string.format("Queue Paused (%d, showing %d) — click bolt to run", #q_list, q_max_vis)
+        or string.format("Queue (%d, showing %d) — #1 runs next", #q_list, q_max_vis)
     end
-    renderer.draw_text(small_q_font, hdr_txt, inp_x + 8 * SCALE, q_y + 3 * SCALE, P.fg_muted)
+    renderer.draw_text(small_q_font, hdr_txt, inp_x + 8 * SCALE, q_y + 3 * SCALE, is_paused and { common.color "#FABD2F" } or P.fg_muted)
 
     local row_y = q_y + q_hdr_h + 2 * SCALE
     local icon_f = style.icon_font or small_q_font
@@ -4763,10 +4785,10 @@ function AGView:draw()
         is_hov_del and _COLOR_CACHE_12 or P.fg_muted)
       table.insert(self._queue_del_rects, { x = del_x, y = by, w = del_w, h = btn_h, idx = qi })
 
-      local idx_lbl = string.format("#%d", qi)
+      local idx_lbl = (qi == 1) and "#1 NEXT" or string.format("#%d", qi)
       local idx_x = rx + 6 * SCALE
       local text_y = row_y + math.floor((q_row_h - small_q_font:get_height()) / 2)
-      renderer.draw_text(small_q_font, idx_lbl, idx_x, text_y, P.fg_accent)
+      renderer.draw_text(small_q_font, idx_lbl, idx_x, text_y, (qi == 1) and P.fg_accent or P.fg_muted)
 
       local preview_x = idx_x + small_q_font:get_width(idx_lbl) + 6 * SCALE
       local preview_max_w = math.max(20 * SCALE, run_x - preview_x - 6 * SCALE)
