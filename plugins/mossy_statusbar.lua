@@ -113,7 +113,7 @@ function core.status_view:draw(...)
       local cur_left_x = base_x + pad
       local max_left_reach = base_x + math.floor(bar_w * 0.45)
 
-      for _, item in ipairs(left_items) do
+      for idx, item in ipairs(left_items) do
         local iw = item.w or 0
         if cur_left_x + iw > max_left_reach then
           local avail = math.max(0, max_left_reach - cur_left_x)
@@ -134,6 +134,10 @@ function core.status_view:draw(...)
           else
             item._mossy_x = nil
             item._mossy_w = 0
+          end
+          for j = idx + 1, #left_items do
+            left_items[j]._mossy_x = nil
+            left_items[j]._mossy_w = 0
           end
           cur_left_x = max_left_reach
           break
@@ -165,8 +169,10 @@ function core.status_view:draw(...)
         local item_x = cur_right_x - iw
 
         if item_x < min_right_reach then
-          item._mossy_x = nil
-          item._mossy_w = 0
+          for j = i, 1, -1 do
+            right_items[j]._mossy_x = nil
+            right_items[j]._mossy_w = 0
+          end
           break -- Stop drawing if no space left; guarantees zero overlap
         end
 
@@ -384,7 +390,17 @@ if pos_item then
   end
 end
 
--- ── 4. Clean Up Clutter ────────────────────────────────────────────────────────
+local old_sv_on_mouse_wheel = StatusView.on_mouse_wheel
+function StatusView:on_mouse_wheel(...)
+  if old_sv_on_mouse_wheel then
+    old_sv_on_mouse_wheel(self, ...)
+  end
+  if self.visible then
+    return true
+  end
+end
+
+-- Clean Up Clutter ────────────────────────────────────────────────────────
 -- Remove rarely used items to save space
 status_view:remove_item("doc:line-ending")
 status_view:remove_item("doc:lines")

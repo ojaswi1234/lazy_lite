@@ -149,12 +149,18 @@ end
 -- ── Mouse hover detection ───────────────────────────────────────────────────
 local old_on_mouse_moved = Node.on_mouse_moved
 function Node:on_mouse_moved(x, y, ...)
-  local res = old_on_mouse_moved(self, x, y, ...)
-  if not is_editor_node(self) or self.size.x < 180 * SCALE then return res end
+  if not is_editor_node(self) or not self:should_show_tabs() or (self.size.x or 0) < 180 * SCALE then
+    if self.hovered_split ~= nil then
+      self.hovered_split = nil
+      core.redraw = true
+    end
+    return old_on_mouse_moved(self, x, y, ...)
+  end
 
   local th = style.font:get_height() + (style.padding.y * 2)
   if self.tab_height then th = self.tab_height end
 
+  local prev_hovered = self.hovered_split
   self.hovered_split = nil
   if y >= self.position.y and y <= self.position.y + th then
     local root = core.root_view.root_node
@@ -171,9 +177,9 @@ function Node:on_mouse_moved(x, y, ...)
     local at_limit = count_editor_leaves(root) >= MAX_EDITOR_SPLITS
 
     if x >= bx_down and x < bx_down + btn_w then
-      -- Allow hover if: split is active (can close) OR under limit (can open)
       if is_split_down or not at_limit then
         self.hovered_split = "down"
+        if prev_hovered ~= self.hovered_split then core.redraw = true end
         core.request_cursor("hand")
         return true
       end
@@ -181,44 +187,50 @@ function Node:on_mouse_moved(x, y, ...)
     if x >= bx_right and x < bx_right + btn_w then
       if is_split_right or not at_limit then
         self.hovered_split = "right"
+        if prev_hovered ~= self.hovered_split then core.redraw = true end
         core.request_cursor("hand")
         return true
       end
     end
   end
-  return res
+  if prev_hovered ~= self.hovered_split then core.redraw = true end
+  return old_on_mouse_moved(self, x, y, ...)
 end
 
 -- ── Click handling ──────────────────────────────────────────────────────────
 local old_on_mouse_pressed = RootView.on_mouse_pressed
 function RootView:on_mouse_pressed(button, x, y, clicks)
   local node = self.root_node:get_child_overlapping_point(x, y)
-  if button == "left" and node and is_editor_node(node) and (node.size.x or 0) >= 180 * SCALE then
+  if node and is_editor_node(node) and node:should_show_tabs() and (node.size.x or 0) >= 180 * SCALE then
     local th = style.font:get_height() + (style.padding.y * 2)
     if node.tab_height then th = node.tab_height end
     if y >= node.position.y and y <= node.position.y + th then
+      local root = self.root_node
       local real_right = node.position.x + (node._real_size_x or node.size.x)
       local btn_w = 25 * SCALE
       local bx_down = real_right - btn_w
       local bx_right = real_right - 2 * btn_w
+      local parent = node:get_parent_node(root)
+      local is_split_right = parent and parent.type == "hsplit" and parent.a == node
+      local is_split_down  = parent and parent.type == "vsplit" and parent.a == node
+      local at_limit = count_editor_leaves(root) >= MAX_EDITOR_SPLITS
+
       if x >= bx_down and x < bx_down + btn_w then
-        toggle_split(node, "down")
-        node.hovered_split = nil
-        core.redraw = true
+        if button == "left" and (is_split_down or not at_limit) then
+          toggle_split(node, "down")
+          node.hovered_split = nil
+          core.redraw = true
+        end
         return true
       elseif x >= bx_right and x < bx_right + btn_w then
-        toggle_split(node, "right")
-        node.hovered_split = nil
-        core.redraw = true
+        if button == "left" and (is_split_right or not at_limit) then
+          toggle_split(node, "right")
+          node.hovered_split = nil
+          core.redraw = true
+        end
         return true
       end
     end
-  end
-  if button == "left" and node and node.hovered_split then
-    toggle_split(node, node.hovered_split)
-    node.hovered_split = nil
-    core.redraw = true
-    return true
   end
   return old_on_mouse_pressed(self, button, x, y, clicks)
 end

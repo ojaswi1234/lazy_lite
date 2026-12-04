@@ -948,13 +948,23 @@ end
 -- ============================================================================
 
 function TerraformVisualizerView:on_mouse_wheel(y, x)
+  local mx = self.mouse_x or (self.position.x + self.size.x / 2)
+  local my = self.mouse_y or (self.position.y + HEADER_H + (self.size.y - HEADER_H) / 2)
+
+  if my <= self.position.y + HEADER_H then
+    return true
+  end
+
   if self.mode == "canvas" then
+    for _, ov in ipairs(self.canvas_overlay_rects or {}) do
+      if mx >= ov.x and mx <= ov.x + ov.w and my >= ov.y and my <= ov.y + ov.h then
+        return true
+      end
+    end
     local old_zoom = self.zoom
     local factor = y > 0 and 1.15 or 0.87
     local new_zoom = math.max(0.3, math.min(2.5, old_zoom * factor))
 
-    local mx = self.mouse_x or (self.position.x + self.size.x / 2)
-    local my = self.mouse_y or (self.position.y + HEADER_H + (self.size.y - HEADER_H) / 2)
     local wx, wy = self:screen_to_world(mx, my)
 
     self.zoom = new_zoom
@@ -976,12 +986,29 @@ function TerraformVisualizerView:on_mouse_moved(x, y, dx, dy)
   self.mouse_x = x
   self.mouse_y = y
 
+  if y <= self.position.y + HEADER_H then
+    if self.hovered_node_id or self.hovered_idx then
+      self.hovered_node_id = nil
+      self.hovered_idx = nil
+      core.redraw = true
+    end
+    local over_btn = false
+    for _, btn in ipairs(self.canvas_buttons or {}) do
+      if x >= btn.x and x <= btn.x + btn.w and y >= btn.y and y <= btn.y + btn.h then
+        over_btn = true
+        break
+      end
+    end
+    system.set_cursor(over_btn and "hand" or "arrow")
+    return true
+  end
+
   if self.mode == "canvas" then
     if self.is_panning then
       self.pan.x = self.pan.x + dx / self.zoom
       self.pan.y = self.pan.y + dy / self.zoom
       core.redraw = true
-      return
+      return true
     end
 
     local all_nodes = self:get_all_drawable_nodes()
@@ -997,11 +1024,30 @@ function TerraformVisualizerView:on_mouse_moved(x, y, dx, dy)
           break
         end
       end
-      return
+      return true
+    end
+
+    for _, ov in ipairs(self.canvas_overlay_rects or {}) do
+      if x >= ov.x and x <= ov.x + ov.w and y >= ov.y and y <= ov.y + ov.h then
+        if self.hovered_node_id then
+          self.hovered_node_id = nil
+          core.redraw = true
+        end
+        local over_btn = false
+        for _, btn in ipairs(self.canvas_buttons or {}) do
+          if x >= btn.x and x <= btn.x + btn.w and y >= btn.y and y <= btn.y + btn.h then
+            over_btn = true
+            break
+          end
+        end
+        system.set_cursor(over_btn and "hand" or "arrow")
+        return true
+      end
     end
 
     local found_node = nil
-    for _, r in ipairs(all_nodes) do
+    for i = #all_nodes, 1, -1 do
+      local r = all_nodes[i]
       if r.x and r.y then
         local sx, sy = self:world_to_screen(r.x, r.y)
         local sw, sh = (r.w or (210 * SCALE)) * self.zoom, (r.h or (68 * SCALE)) * self.zoom
@@ -1017,10 +1063,10 @@ function TerraformVisualizerView:on_mouse_moved(x, y, dx, dy)
       core.redraw = true
     end
 
-    if found_node then system.set_cursor("hand") else system.set_cursor("arrow") end
+    system.set_cursor(found_node and "hand" or "arrow")
   else
     local found_hover = nil
-    for idx, item in ipairs(self.items) do
+    for idx, item in ipairs(self.items or {}) do
       if x >= item.x and x <= item.x + item.w and y >= item.y and y <= item.y + item.h then
         found_hover = idx
         break
@@ -1030,56 +1076,81 @@ function TerraformVisualizerView:on_mouse_moved(x, y, dx, dy)
       self.hovered_idx = found_hover
       core.redraw = true
     end
-    if found_hover then system.set_cursor("hand") else system.set_cursor("arrow") end
+    system.set_cursor(found_hover and "hand" or "arrow")
+  end
+  return true
+end
+
+function TerraformVisualizerView:on_mouse_left()
+  if TerraformVisualizerView.super.on_mouse_left then
+    TerraformVisualizerView.super.on_mouse_left(self)
+  end
+  if self.hovered_node_id or self.hovered_idx then
+    self.hovered_node_id = nil
+    self.hovered_idx = nil
+    core.redraw = true
   end
 end
 
 function TerraformVisualizerView:on_mouse_pressed(button, x, y, clicks)
-  for _, btn in ipairs(self.canvas_buttons) do
+  -- 1. Top Header & Floating Overlays (checked BEFORE canvas/super and gated on left click for actions)
+  for _, btn in ipairs(self.canvas_buttons or {}) do
     if x >= btn.x and x <= btn.x + btn.w and y >= btn.y and y <= btn.y + btn.h then
-      if btn.action == "set_mode" then
-        self.mode = btn.mode
-        if self.mode == "canvas" then
-          local node = core.root_view.root_node:get_node_for_view(self)
-          if node and node.size.x < 560 * SCALE then
-            node.size.x = 560 * SCALE
-            self.size.x = 560 * SCALE
-            self.target_size = 560 * SCALE
+      if button == "left" then
+        if btn.action == "set_mode" then
+          self.mode = btn.mode
+          if self.mode == "canvas" then
+            local node = core.root_view.root_node:get_node_for_view(self)
+            if node and node.size.x < 560 * SCALE then
+              node.size.x = 560 * SCALE
+              self.size.x = 560 * SCALE
+              self.target_size = 560 * SCALE
+            end
+            self:fit_to_view()
+          else
+            local node = core.root_view.root_node:get_node_for_view(self)
+            if node and node.size.x > 380 * SCALE then
+              node.size.x = 380 * SCALE
+              self.size.x = 380 * SCALE
+              self.target_size = 380 * SCALE
+            end
           end
+          core.redraw = true
+        elseif btn.action == "refresh" then
+          self:scan_project()
+        elseif btn.action == "reset_canvas" or btn.action == "fit_view" then
           self:fit_to_view()
-        else
-          local node = core.root_view.root_node:get_node_for_view(self)
-          if node and node.size.x > 380 * SCALE then
-            node.size.x = 380 * SCALE
-            self.size.x = 380 * SCALE
-            self.target_size = 380 * SCALE
-          end
+          self.selected_node_id = nil
+          self.blast_radius_ids = {}
+          core.redraw = true
+        elseif btn.action == "zoom_in" then
+          self:on_mouse_wheel(1, 0)
+        elseif btn.action == "zoom_out" then
+          self:on_mouse_wheel(-1, 0)
+        elseif btn.action == "export_mermaid" then
+          command.perform("terraform_visualizer:export_mermaid")
+        elseif btn.action == "ai_explain" then
+          command.perform("terraform_visualizer:explain_ai")
         end
-        core.redraw = true
-        return true
-      elseif btn.action == "refresh" then
-        self:scan_project()
-        return true
-      elseif btn.action == "reset_canvas" or btn.action == "fit_view" then
-        self:fit_to_view()
-        self.selected_node_id = nil
-        self.blast_radius_ids = {}
-        core.redraw = true
-        return true
-      elseif btn.action == "zoom_in" then
-        self:on_mouse_wheel(1, 0)
-        return true
-      elseif btn.action == "zoom_out" then
-        self:on_mouse_wheel(-1, 0)
-        return true
-      elseif btn.action == "export_mermaid" then
-        command.perform("terraform_visualizer:export_mermaid")
-        return true
-      elseif btn.action == "ai_explain" then
-        command.perform("terraform_visualizer:explain_ai")
+      end
+      return true
+    end
+  end
+
+  if y <= self.position.y + HEADER_H then
+    return true
+  end
+
+  if self.mode == "canvas" then
+    for _, ov in ipairs(self.canvas_overlay_rects or {}) do
+      if x >= ov.x and x <= ov.x + ov.w and y >= ov.y and y <= ov.y + ov.h then
         return true
       end
     end
+  end
+
+  if TerraformVisualizerView.super.on_mouse_pressed(self, button, x, y, clicks) then
+    return true
   end
 
   if self.mode == "canvas" then
@@ -1090,7 +1161,8 @@ function TerraformVisualizerView:on_mouse_pressed(button, x, y, clicks)
 
     if button == "left" then
       local all_nodes = self:get_all_drawable_nodes()
-      for _, r in ipairs(all_nodes) do
+      for i = #all_nodes, 1, -1 do
+        local r = all_nodes[i]
         if r.x and r.y then
           local sx, sy = self:world_to_screen(r.x, r.y)
           local sw, sh = (r.w or (210 * SCALE)) * self.zoom, (r.h or (68 * SCALE)) * self.zoom
@@ -1125,9 +1197,10 @@ function TerraformVisualizerView:on_mouse_pressed(button, x, y, clicks)
       core.redraw = true
       return true
     end
+    return false
   else
     if button == "left" then
-      for _, item in ipairs(self.items) do
+      for _, item in ipairs(self.items or {}) do
         if x >= item.x and x <= item.x + item.w and y >= item.y and y <= item.y + item.h then
           if item.action == "toggle_section" then
             self.collapsed[item.section] = not self.collapsed[item.section]
@@ -1146,10 +1219,11 @@ function TerraformVisualizerView:on_mouse_pressed(button, x, y, clicks)
           end
         end
       end
+      return true
     end
   end
 
-  return TerraformVisualizerView.super.on_mouse_pressed(self, button, x, y, clicks)
+  return false
 end
 
 function TerraformVisualizerView:on_mouse_released(button, x, y)
@@ -1173,10 +1247,11 @@ function TerraformVisualizerView:draw()
   local fh = font:get_height()
   local pad = 10 * SCALE
 
+  self.canvas_buttons = {}
+  self.canvas_overlay_rects = {}
+  self.items = {}
   local x, y, w, h = self.position.x, self.position.y, self.size.x, self.size.y
   if w <= 0 or h <= 0 then return end
-
-  self.canvas_buttons = {}
 
   -- ── 1. Top Master Control Header (Always Visible) ──────────────────────────
   local header_h = 36 * SCALE
@@ -1432,6 +1507,7 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
   renderer.draw_rect(ctl_x, ctl_y, ctl_w, ctl_h, COLOR_BG_PANEL)
   renderer.draw_rect(ctl_x, ctl_y, ctl_w, 1, COLOR_BORDER)
   renderer.draw_rect(ctl_x, ctl_y, 1, ctl_h, COLOR_BORDER)
+  table.insert(self.canvas_overlay_rects, { x = ctl_x, y = ctl_y, w = ctl_w, h = ctl_h })
 
   local function add_ctl_btn(btn_label, bx, bw, action)
     renderer.draw_rect(bx, ctl_y + 4 * SCALE, bw, ctl_h - 8 * SCALE, COLOR_BG_CARD)
@@ -1466,6 +1542,7 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
       renderer.draw_rect(hud_x, hud_y, hud_w, hud_h, COLOR_BG_PANEL)
       renderer.draw_rect(hud_x, hud_y, 4 * SCALE, hud_h, down_count > 0 and COLOR_DIFF_DELETE or COLOR_ACCENT)
       renderer.draw_rect(hud_x, hud_y, hud_w, 1, COLOR_BORDER)
+      table.insert(self.canvas_overlay_rects, { x = hud_x, y = hud_y, w = hud_w, h = hud_h })
 
       local h_title = string.format("Blast Radius: %s", sel_res.id)
       renderer.draw_text(font, h_title, hud_x + 12 * SCALE, hud_y + 8 * SCALE, style.text)
@@ -1486,6 +1563,7 @@ end
 -- ============================================================================
 
 function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
+  self.items = {}
   if tw <= 0 or th <= 0 then return end
   local font = style.font
   local bfont = style.big_font or font
@@ -1493,9 +1571,19 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
   local fh = font:get_height()
   local pad = 12 * SCALE
 
+  core.push_clip_rect(tx, ty, tw, th)
   local cy = ty + pad - self.scroll.y
   local inner_w = tw - pad * 2
-  self.items = {}
+
+  local function add_tree_item(itm)
+    local iy1 = math.max(ty, itm.y)
+    local iy2 = math.min(ty + th, itm.y + itm.h)
+    if iy2 > iy1 then
+      itm.y = iy1
+      itm.h = iy2 - iy1
+      table.insert(self.items, itm)
+    end
+  end
 
   -- ── Stats Summary Bar ─────────────────────────────────────────────────────
   local total_res = #self.resources + #self.data_sources
@@ -1535,6 +1623,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
     renderer.draw_text(font, msg1, tx + pad + 14 * SCALE, cy + 18 * SCALE, style.text)
     renderer.draw_text(font, msg2, tx + pad + 14 * SCALE, cy + 42 * SCALE, style.dim)
     self.content_height = cy + empty_card_h - ty
+    core.pop_clip_rect()
     return
   end
 
@@ -1549,7 +1638,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
     local full_title = string.format("%s%s (%d)", arrow, title_str, count)
     renderer.draw_text(font, full_title, tx + pad + 8 * SCALE, cy + (sh_h - fh) / 2, tag_color)
 
-    table.insert(self.items, {
+    add_tree_item({
       action = "toggle_section",
       section = sec_id,
       x = tx + pad,
@@ -1597,7 +1686,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
       renderer.draw_text(cfont, pact, px + 4 * SCALE, cy + 8 * SCALE, style.background)
     end
 
-    table.insert(self.items, {
+    add_tree_item({
       action = "jump",
       abs_file = item.abs_file,
       line = item.line,
@@ -1625,7 +1714,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
         local sdesc = string.format("%s:%d — %s", sf.file or "", sf.finding.line or 1, sf.res_id)
         renderer.draw_text(cfont, sdesc, item_x + 8 * SCALE, cy + 20 * SCALE, style.dim)
 
-        table.insert(self.items, {
+        add_tree_item({
           action = "jump",
           abs_file = sf.abs_file,
           line = sf.finding.line,
@@ -1712,6 +1801,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
   end
 
   self.content_height = cy + self.scroll.y - ty + 20 * SCALE
+  core.pop_clip_rect()
 end
 
 -- ============================================================================

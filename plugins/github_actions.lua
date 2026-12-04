@@ -661,6 +661,7 @@ core.add_thread(function()
       -- Draw the terminal normally first (handles its own header with session tabs)
       orig_class_draw(self)
 
+      self._gh_extra_tab_rects = {}
       if self.size.y < 2 then return end
 
       -- Inject extra tabs into the header strip
@@ -690,8 +691,6 @@ core.add_thread(function()
                          math.ceil(SCALE), math.ceil(hdr_h - 8*SCALE),
                          _COLOR_CACHE_3)
       local cur_x = sep_x + 4*SCALE
-
-      self._gh_extra_tab_rects = {}
 
       local extra_tabs = {
         {id=PANEL_INSIGHTS, label="Insights", icon=""},
@@ -776,7 +775,8 @@ core.add_thread(function()
             return true
           end
         end
-        -- If a session tab is clicked while extra panel is active, close panel
+        -- If a top header tab (TERMINAL / PORT MANAGER) is clicked while extra panel is active, close panel
+        -- (Never check occluded content-area sess.tab_rect pills here!)
         if gh_state.active_panel then
           local clicked_tab = false
           if self.terminal_tab_rect and mx >= self.terminal_tab_rect.x and mx < self.terminal_tab_rect.x + self.terminal_tab_rect.w and my >= self.terminal_tab_rect.y and my < self.terminal_tab_rect.y + self.terminal_tab_rect.h then
@@ -784,12 +784,6 @@ core.add_thread(function()
           end
           if self.ports_tab_rect and mx >= self.ports_tab_rect.x and mx < self.ports_tab_rect.x + self.ports_tab_rect.w and my >= self.ports_tab_rect.y and my < self.ports_tab_rect.y + self.ports_tab_rect.h then
             clicked_tab = true
-          end
-          for _, sess in ipairs(self.sessions or {}) do
-            if sess.tab_rect and mx >= sess.tab_rect.x and mx < sess.tab_rect.x + sess.tab_rect.w and my >= sess.tab_rect.y and my < sess.tab_rect.y + sess.tab_rect.h then
-              clicked_tab = true
-              break
-            end
           end
           if clicked_tab then
             gh_state.active_panel = nil
@@ -803,22 +797,27 @@ core.add_thread(function()
         local hdr_h  = 26 * SCALE
         local out_top= self.position.y + hdr_h + 3*SCALE
         
-        if button == "left" and gh_state.active_panel == PANEL_ACTIONS and my >= out_top then
-          if gh_state.run_details_id then
-             local sf = get_sf()
-             local hdr_h = math.floor(sf:get_height()) + 20 * SCALE
-             if my >= out_top and my < out_top + hdr_h then
-               gh_state.run_details_id = nil
-               core.redraw = true
-             end
-             return true
-          end
+        if my >= out_top then
+          if button ~= "left" then return true end
+          if gh_state.active_panel == PANEL_ACTIONS then
+            if gh_state.run_details_id then
+               local sf = get_sf()
+               local det_hdr_h = math.floor(sf:get_height()) + 20 * SCALE
+               if my >= out_top and my < out_top + det_hdr_h then
+                 gh_state.run_details_id = nil
+                 core.redraw = true
+               end
+               return true
+            end
+            if gh_state.actions_loading or gh_state.actions_error then
+              return true
+            end
 
-          local sf = get_sf()
-          local fh = math.floor(sf:get_height())
-          local row_h = math.floor(fh * 2.4 + 6*SCALE)
-          local run_idx = math.floor((my + gh_state.actions_scroll - out_top) / row_h) + 1
-          if run_idx >= 1 and run_idx <= #gh_state.actions_items then
+            local sf = get_sf()
+            local fh = math.floor(sf:get_height())
+            local row_h = math.floor(fh * 1.8 + 4*SCALE)
+            local run_idx = math.floor((my + gh_state.actions_scroll - out_top) / row_h) + 1
+            if run_idx >= 1 and run_idx <= #gh_state.actions_items then
             local run = gh_state.actions_items[run_idx]
             if run and run.databaseId then
               gh_state.run_details_id = run.databaseId
@@ -915,14 +914,64 @@ core.add_thread(function()
               end)
             end
           end
+          end
           return true
-        end
-
-        if my >= out_top then
-          return true  -- don't let terminal handle it
         end
       end
       return orig_mouse_press and orig_mouse_press(self, button, mx, my, clicks)
+    end
+
+    -- Patch on_mouse_moved to block occluded terminal cursor/URL bleed and update actions_hover
+    local orig_mouse_moved = TermClass.on_mouse_moved
+    TermClass.on_mouse_moved = function(self, mx, my, dx, dy)
+      if gh_state.active_panel then
+        local hdr_h = 26 * SCALE
+        local out_top = self.position.y + hdr_h + 3 * SCALE
+        for _, tr in ipairs(self._gh_extra_tab_rects or {}) do
+          if mx >= tr.x and mx < tr.x + tr.w and my >= tr.y and my < tr.y + tr.h then
+            self.cursor = "hand"
+            core.request_cursor("hand")
+            return true
+          end
+        end
+        if my >= out_top then
+          local prev_hov = gh_state.actions_hover
+          gh_state.actions_hover = nil
+          local hand = false
+          if gh_state.active_panel == PANEL_ACTIONS and not gh_state.actions_loading and not gh_state.actions_error then
+            if gh_state.run_details_id then
+              local sf = get_sf()
+              local det_hdr_h = math.floor(sf:get_height()) + 20 * SCALE
+              if my >= out_top and my < out_top + det_hdr_h then hand = true end
+            else
+              local sf = get_sf()
+              local fh = math.floor(sf:get_height())
+              local row_h = math.floor(fh * 1.8 + 4*SCALE)
+              local run_idx = math.floor((my + gh_state.actions_scroll - out_top) / row_h) + 1
+              if run_idx >= 1 and run_idx <= #gh_state.actions_items then
+                gh_state.actions_hover = run_idx
+                hand = true
+              end
+            end
+          end
+          if gh_state.actions_hover ~= prev_hov then core.redraw = true end
+          self.cursor = hand and "hand" or "arrow"
+          core.request_cursor(self.cursor)
+          return true
+        end
+      elseif gh_state.actions_hover then
+        gh_state.actions_hover = nil
+      end
+      return orig_mouse_moved and orig_mouse_moved(self, mx, my, dx, dy)
+    end
+
+    local orig_mouse_left = TermClass.on_mouse_left
+    TermClass.on_mouse_left = function(self)
+      if gh_state.actions_hover then
+        gh_state.actions_hover = nil
+        core.redraw = true
+      end
+      if orig_mouse_left then return orig_mouse_left(self) end
     end
 
     -- Patch on_mouse_wheel

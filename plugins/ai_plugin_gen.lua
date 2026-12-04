@@ -1012,8 +1012,13 @@ function AIPluginGen:draw_plan()
       local rdw, rdh = sp(100), fh+sp(6)
       local rdx = sx + cw_c - rdw
       if not m then
-        draw_btn(rdx, sy - rdh - sp(10), rdw, rdh, "\u{f021} Redesign", self.hovered == "redesign")
-        table.insert(self.buttons, {x=rdx, y=sy - rdh - sp(10), w=rdw, h=rdh, id="redesign"})
+        local rby = sy - rdh - sp(10)
+        draw_btn(rdx, rby, rdw, rdh, "\u{f021} Redesign", self.hovered == "redesign")
+        local rby1 = math.max(y, rby)
+        local rby2 = math.min(y + content_h, rby + rdh)
+        if rby2 > rby1 then
+          table.insert(self.buttons, {x=rdx, y=rby1, w=rdw, h=rby2 - rby1, id="redesign"})
+        end
       end
       
       local design_lines = {}
@@ -1174,8 +1179,13 @@ function AIPluginGen:draw_plan()
         end
         if url and not m then
           local btn_w = math.min(cw_c - sp(24), font:get_width(url) + sp(30))
-          draw_btn(sx + sp(24), sy, btn_w, fh + sp(8), "\u{f08e} Open Link", self.hovered == ("repo_btn_"..i))
-          table.insert(self.buttons, {x=sx + sp(24), y=sy, w=btn_w, h=fh + sp(8), id="repo_btn_"..i, url=url})
+          local bh_repo = fh + sp(8)
+          draw_btn(sx + sp(24), sy, btn_w, bh_repo, "\u{f08e} Open Link", self.hovered == ("repo_btn_"..i))
+          local ry1 = math.max(y, sy)
+          local ry2 = math.min(y + content_h, sy + bh_repo)
+          if ry2 > ry1 then
+            table.insert(self.buttons, {x=sx + sp(24), y=ry1, w=btn_w, h=ry2 - ry1, id="repo_btn_"..i, url=url})
+          end
           sy = sy + fh + sp(12)
         elseif url and m then
           sy = sy + fh + sp(12)
@@ -1313,8 +1323,15 @@ function AIPluginGen:draw()
   elseif self.state == STATE.ERROR     then self:draw_error()
   end
 
+  if self.state ~= STATE.DESCRIBE then
+    self.show_model_picker = false
+  end
   if self.show_model_picker then
     self:draw_model_picker()
+  else
+    self._mpicker_rect = nil
+    self._mpicker_items = nil
+    self._mpicker_tabs = nil
   end
   return true
 end
@@ -1444,7 +1461,11 @@ function AIPluginGen:draw_model_picker()
         renderer.draw_text(font, cstr, cx + inner_w - cw - sp(8), iy + math.floor((item_h - fh)/2), ccol)
       end
 
-      table.insert(self._mpicker_items, { x = cx, y = iy, w = inner_w, h = item_h, model = m })
+      local iy1 = math.max(cur_y, iy)
+      local iy2 = math.min(cur_y + list_area_h, iy + item_h)
+      if iy2 > iy1 then
+        table.insert(self._mpicker_items, { x = cx, y = iy1, w = inner_w, h = iy2 - iy1, model = m })
+      end
     end
     iy = iy + item_h
   end
@@ -1458,22 +1479,31 @@ end
 
 -- ── Input handling ────────────────────────────────────────────────────────────
 function AIPluginGen:on_mouse_moved(mx, my, dx, dy)
-  if self.state == STATE.DESCRIBE then self.doc_view:on_mouse_moved(mx, my, dx, dy) end
-
-  if self.show_model_picker and self._mpicker_items then
+  if self.state ~= STATE.DESCRIBE then
+    self.show_model_picker = false
+  end
+  if self.show_model_picker then
     local prev_m = self.hovered_model
     self.hovered_model = nil
-    for _, item in ipairs(self._mpicker_items) do
-      if mx >= item.x and mx <= item.x + item.w and my >= item.y and my <= item.y + item.h then
-        self.hovered_model = item.model
-        break
+    self.hovered = nil
+    if self._mpicker_items then
+      for _, item in ipairs(self._mpicker_items) do
+        if mx >= item.x and mx <= item.x + item.w and my >= item.y and my <= item.y + item.h then
+          self.hovered_model = item.model
+          break
+        end
       end
     end
+    core.request_cursor("arrow")
     if prev_m ~= self.hovered_model then core.redraw = true end
+    return true
   end
 
+  if self.state == STATE.DESCRIBE then self.doc_view:on_mouse_moved(mx, my, dx, dy) end
+
   local prev = self.hovered; self.hovered = nil
-  for _, btn in ipairs(self.buttons) do
+  for i = #self.buttons, 1, -1 do
+    local btn = self.buttons[i]
     if mx>=btn.x and mx<=btn.x+btn.w and my>=btn.y and my<=btn.y+btn.h then
       self.hovered = btn.id; break
     end
@@ -1483,27 +1513,13 @@ function AIPluginGen:on_mouse_moved(mx, my, dx, dy)
 end
 
 function AIPluginGen:on_mouse_pressed(button, mx, my, clicks)
-  if button == "right" then
-    if self.state == STATE.DESCRIBE and self.input_rect then
-      local r = self.input_rect
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        local text = system.get_clipboard()
-        if text and text ~= "" then
-          self.doc:text_input(text)
-          core.set_active_view(self.doc_view)
-          core.redraw = true
-          return true
-        end
-      end
-    end
-    return false
+  -- Handle model picker popover FIRST (before right-click paste & background controls)
+  if self.state ~= STATE.DESCRIBE then
+    self.show_model_picker = false
   end
-
-  if button ~= "left" then return false end
-
-  -- Handle model picker popover interactions
   if self.show_model_picker then
-    -- Check provider tabs
+    if button ~= "left" then return true end
+
     if self._mpicker_tabs then
       for _, tab in ipairs(self._mpicker_tabs) do
         if mx >= tab.x and mx <= tab.x + tab.w and my >= tab.y and my <= tab.y + tab.h then
@@ -1519,7 +1535,6 @@ function AIPluginGen:on_mouse_pressed(button, mx, my, clicks)
       end
     end
 
-    -- Check model item selection
     if self._mpicker_items then
       for _, item in ipairs(self._mpicker_items) do
         if mx >= item.x and mx <= item.x + item.w and my >= item.y and my <= item.y + item.h then
@@ -1538,7 +1553,6 @@ function AIPluginGen:on_mouse_pressed(button, mx, my, clicks)
       end
     end
 
-    -- Check if clicked outside popover
     if self._mpicker_rect then
       local pr = self._mpicker_rect
       if mx < pr.x or mx > pr.x + pr.w or my < pr.y or my > pr.y + pr.h then
@@ -1547,7 +1561,26 @@ function AIPluginGen:on_mouse_pressed(button, mx, my, clicks)
         return true
       end
     end
+    return true
   end
+
+  if button == "right" then
+    if self.state == STATE.DESCRIBE and self.input_rect then
+      local r = self.input_rect
+      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+        local text = system.get_clipboard()
+        if text and text ~= "" then
+          self.doc:text_input(text)
+          core.set_active_view(self.doc_view)
+          core.redraw = true
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  if button ~= "left" then return false end
 
   -- Route to doc_view if clicked inside input box
   if self.state == STATE.DESCRIBE and self.input_rect then
@@ -1559,29 +1592,52 @@ function AIPluginGen:on_mouse_pressed(button, mx, my, clicks)
     end
   end
 
-  for _, btn in ipairs(self.buttons) do
+  for i = #self.buttons, 1, -1 do
+    local btn = self.buttons[i]
     if mx>=btn.x and mx<=btn.x+btn.w and my>=btn.y and my<=btn.y+btn.h then
       self:handle_click(btn.id); return true
     end
   end
-  return false
+  return true
 end
 
 function AIPluginGen:on_mouse_released(button, mx, my)
+  if self.state ~= STATE.DESCRIBE then
+    self.show_model_picker = false
+  end
+  if self.show_model_picker then return true end
   if self.state == STATE.DESCRIBE then self.doc_view:on_mouse_released(button, mx, my) end
+  return true
 end
 
 function AIPluginGen:on_mouse_left()
+  if AIPluginGen.super.on_mouse_left then
+    AIPluginGen.super.on_mouse_left(self)
+  end
+  self.hovered = nil
+  self.hovered_model = nil
   if self.state == STATE.DESCRIBE then self.doc_view:on_mouse_left() end
+  core.redraw = true
 end
 
 function AIPluginGen:on_mouse_wheel(dy, dx)
+  if self.state ~= STATE.DESCRIBE then
+    self.show_model_picker = false
+  end
   if self.show_model_picker then
     self.model_picker_scroll = math.max(0, math.min(self.model_picker_max_scroll or 1000, (self.model_picker_scroll or 0) - dy * sp(20)))
     core.redraw = true
     return true
   end
-  if self.state == STATE.DESCRIBE then self.doc_view:on_mouse_wheel(dy, dx) end
+  if self.state == STATE.DESCRIBE and self.input_rect then
+    local mx = core.root_view and core.root_view.mouse and core.root_view.mouse.x or 0
+    local my = core.root_view and core.root_view.mouse and core.root_view.mouse.y or 0
+    local r = self.input_rect
+    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+      self.doc_view:on_mouse_wheel(dy, dx)
+    end
+    return true
+  end
   if self.state == STATE.PLAN then
     local ch = self.size.y - sp(50)
     self.plan_scroll = math.max(0, math.min(
@@ -1590,10 +1646,13 @@ function AIPluginGen:on_mouse_wheel(dy, dx)
     ))
     core.redraw = true; return true
   end
-  return false
+  return true
 end
 
 function AIPluginGen:on_text_input(text)
+  if self.state ~= STATE.DESCRIBE then
+    self.show_model_picker = false
+  end
   if self.show_model_picker then
     self.model_filter = (self.model_filter or "") .. text
     self.model_picker_scroll = 0
@@ -1604,6 +1663,9 @@ function AIPluginGen:on_text_input(text)
 end
 
 function AIPluginGen:on_key_pressed(key)
+  if self.state ~= STATE.DESCRIBE then
+    self.show_model_picker = false
+  end
   if self.show_model_picker then
     if key == "escape" then
       self.show_model_picker = false

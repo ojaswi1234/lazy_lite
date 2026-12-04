@@ -1380,15 +1380,19 @@ function PptxView:draw_thumbnails(x, y, w, h)
       core.pop_clip_rect()
     end
 
-    table.insert(self.thumbnail_buttons, {
-      id = "thumb_" .. idx,
-      slide = idx,
-      x = card_x,
-      y = cur_y,
-      w = card_w,
-      h = card_h,
-      tooltip = string.format("Slide %d: %s", idx, title)
-    })
+    local ty1 = math.max(y + header_h, cur_y)
+    local ty2 = math.min(y + h, cur_y + card_h)
+    if ty2 > ty1 then
+      table.insert(self.thumbnail_buttons, {
+        id = "thumb_" .. idx,
+        slide = idx,
+        x = card_x,
+        y = ty1,
+        w = card_w,
+        h = ty2 - ty1,
+        tooltip = string.format("Slide %d: %s", idx, title)
+      })
+    end
 
     cur_y = cur_y + card_h + card_gap
   end
@@ -2128,7 +2132,8 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
     core.redraw = true
 
     self.hovered_btn = nil
-    for _, btn in ipairs(self.hud_buttons) do
+    for i = #self.hud_buttons, 1, -1 do
+      local btn = self.hud_buttons[i]
       if px >= btn.x - 2 and px <= btn.x + btn.w + 2 and py >= btn.y - 2 and py <= btn.y + btn.h + 2 then
         self.hovered_btn = btn.id
         break
@@ -2173,33 +2178,10 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
   self.hovered_tooltip = nil
   self.hovered_tooltip_rect = nil
 
-  -- Check divider hover
-  self.hovered_divider = false
-  if self.show_thumbnails and not self.slideshow_mode then
-    local div_x = self.position.x + self.thumbnail_w
-    if math.abs(px - div_x) <= 4 * SCALE and py >= self.position.y + self.toolbar_h then
-      self.hovered_divider = true
-      core.request_cursor("sizeh")
-      if old_hover ~= nil then core.redraw = true end
-      return true
-    end
-  end
-
-  -- Check toolbar buttons
-  for _, btn in ipairs(self.toolbar_buttons) do
-    if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
-      self.hovered_btn = btn.id
-      if btn.tooltip then
-        self.hovered_tooltip = btn.tooltip
-        self.hovered_tooltip_rect = { x = btn.x, y = btn.y, w = btn.w, h = btn.h }
-      end
-      break
-    end
-  end
-
-  -- Check thumbnail buttons
-  if not self.hovered_btn and self.show_thumbnails then
-    for _, btn in ipairs(self.thumbnail_buttons) do
+  -- Check toolbar buttons first (reverse iterate so right-aligned/top buttons win)
+  if py <= self.position.y + self.toolbar_h then
+    for i = #self.toolbar_buttons, 1, -1 do
+      local btn = self.toolbar_buttons[i]
       if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
         self.hovered_btn = btn.id
         if btn.tooltip then
@@ -2211,11 +2193,39 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
     end
   end
 
+  -- Check divider hover (only below toolbar)
+  self.hovered_divider = false
+  if not self.hovered_btn and self.show_thumbnails and not self.slideshow_mode then
+    local div_x = self.position.x + self.thumbnail_w
+    if math.abs(px - div_x) <= 4 * SCALE and py >= self.position.y + self.toolbar_h then
+      self.hovered_divider = true
+      core.request_cursor("sizeh")
+      if old_hover ~= nil then core.redraw = true end
+      return true
+    end
+  end
+
+  -- Check thumbnail buttons (only below toolbar and inside pane)
+  if not self.hovered_btn and self.show_thumbnails and py >= self.position.y + self.toolbar_h and px <= self.position.x + self.thumbnail_w then
+    for i = #self.thumbnail_buttons, 1, -1 do
+      local btn = self.thumbnail_buttons[i]
+      if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
+        self.hovered_btn = btn.id
+        if btn.tooltip then
+          self.hovered_tooltip = btn.tooltip
+          self.hovered_tooltip_rect = { x = btn.x, y = btn.y, w = btn.w, h = btn.h }
+        end
+        break
+      end
+    end
+  end
+
+  local in_notes_drawer = self.show_notes and (py >= self.position.y + self.size.y - self.notes_h)
   if self.hovered_divider then
     core.request_cursor("sizeh")
   elseif self.hovered_btn then
     core.request_cursor("hand")
-  elseif math.abs((self.zoom or 1.0) - 1.0) > 0.01 and py > self.position.y + self.toolbar_h then
+  elseif math.abs((self.zoom or 1.0) - 1.0) > 0.01 and py > self.position.y + self.toolbar_h and not in_notes_drawer then
     core.request_cursor("hand")
   else
     core.request_cursor("arrow")
@@ -2227,72 +2237,89 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
   return true
 end
 
+function PptxView:on_mouse_left()
+  if PptxView.super.on_mouse_left then
+    PptxView.super.on_mouse_left(self)
+  end
+  if self.hovered_btn or self.hovered_tooltip or self.hovered_divider then
+    self.hovered_btn = nil
+    self.hovered_tooltip = nil
+    self.hovered_tooltip_rect = nil
+    self.hovered_divider = false
+    core.redraw = true
+  end
+end
+
 function PptxView:on_mouse_pressed(button, px, py, clicks)
   if self.slideshow_mode then
     -- 1. Check if click is inside floating HUD capsule
     if self.hud_visible and self.hud_rect then
       local hr = self.hud_rect
       if px >= hr.x - 4 and px <= hr.x + hr.w + 4 and py >= hr.y - 4 and py <= hr.y + hr.h + 4 then
-        for _, btn in ipairs(self.hud_buttons) do
-          if px >= btn.x - 3 and px <= btn.x + btn.w + 3 and py >= btn.y - 3 and py <= btn.y + btn.h + 3 then
-            if btn.id == "hud_first" then self:goto_slide(1)
-            elseif btn.id == "hud_prev" then self:previous_slide()
-            elseif btn.id == "hud_indicator" then command.perform("pptx:goto-slide")
-            elseif btn.id == "hud_next" then self:next_slide()
-            elseif btn.id == "hud_last" then self:goto_slide(self.slide_count)
-            elseif btn.id == "hud_zoom_out" then self:set_zoom((self.zoom or 1.0) - 0.15)
-            elseif btn.id == "hud_zoom_reset" then
-              self.pan_x = 0
-              self.pan_y = 0
-              self:set_zoom(1.0)
-            elseif btn.id == "hud_zoom_in" then self:set_zoom((self.zoom or 1.0) + 0.15)
-            elseif btn.id == "hud_notes" then self:toggle_notes()
-            elseif btn.id == "hud_blank" then self:toggle_blank_screen("black")
-            elseif btn.id == "hud_snap" then self:toggle_snap_control()
-            elseif btn.id == "hud_exit" then self:exit_slideshow()
+        if button == "left" then
+          for i = #self.hud_buttons, 1, -1 do
+            local btn = self.hud_buttons[i]
+            if btn.id:match("^hud_") and px >= btn.x - 3 and px <= btn.x + btn.w + 3 and py >= btn.y - 3 and py <= btn.y + btn.h + 3 then
+              if btn.id == "hud_first" then self:goto_slide(1)
+              elseif btn.id == "hud_prev" then self:previous_slide()
+              elseif btn.id == "hud_indicator" then command.perform("pptx:goto-slide")
+              elseif btn.id == "hud_next" then self:next_slide()
+              elseif btn.id == "hud_last" then self:goto_slide(self.slide_count)
+              elseif btn.id == "hud_zoom_out" then self:set_zoom((self.zoom or 1.0) - 0.15)
+              elseif btn.id == "hud_zoom_reset" then
+                self.pan_x = 0
+                self.pan_y = 0
+                self:set_zoom(1.0)
+              elseif btn.id == "hud_zoom_in" then self:set_zoom((self.zoom or 1.0) + 0.15)
+              elseif btn.id == "hud_notes" then self:toggle_notes()
+              elseif btn.id == "hud_blank" then self:toggle_blank_screen("black")
+              elseif btn.id == "hud_snap" then self:toggle_snap_control()
+              elseif btn.id == "hud_exit" then self:exit_slideshow()
+              end
+              return true
             end
-            return true
           end
         end
-        -- Clicked inside HUD capsule boundary (e.g. padding/gap): ALWAYS consume!
-        -- Never fall through to slide advance!
         return true
       end
     end
 
-    -- 2. Check on-screen side arrows (< and >) and notes overlay close button
-    if self.hud_visible then
-      for _, btn in ipairs(self.hud_buttons) do
-        if (btn.id == "side_prev" or btn.id == "side_next" or btn.id == "notes_close") and
-           px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
+    -- 2. Blank screen suppresses notes & side nav (matches draw_fullscreen early return)
+    if self.blank_screen then
+      if button == "left" or button == "right" then
+        self.blank_screen = nil
+        core.redraw = true
+      end
+      return true
+    end
+
+    -- 3. Check notes overlay close button (even when hud auto-hides) & side arrows
+    for i = #self.hud_buttons, 1, -1 do
+      local btn = self.hud_buttons[i]
+      if ((btn.id == "notes_close") or (self.hud_visible and (btn.id == "side_prev" or btn.id == "side_next"))) and
+         px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
+        if button == "left" then
           if btn.id == "side_prev" then self:previous_slide()
           elseif btn.id == "side_next" then self:next_slide()
           elseif btn.id == "notes_close" then
             self.show_slideshow_notes = false
             core.redraw = true
           end
-          return true
         end
-      end
-    end
-
-    -- 3. If notes overlay is shown and click is inside its body, consume click
-    if self.show_slideshow_notes then
-      local tw, th = system.get_window_size()
-      local card_w = math.min(tw - 60 * SCALE, 740 * SCALE)
-      local card_h = 170 * SCALE
-      local card_x = (tw - card_w) / 2
-      local card_y = th - card_h - 80 * SCALE
-      if px >= card_x and px <= card_x + card_w and py >= card_y and py <= card_y + card_h then
         return true
       end
     end
 
-    -- 4. If blank screen, click resumes
-    if self.blank_screen then
-      self.blank_screen = nil
-      core.redraw = true
-      return true
+    -- 4. If notes overlay is shown and click is inside its body, consume click (exact draw_slideshow_notes_overlay card_y)
+    if self.show_slideshow_notes then
+      local tw = system.get_window_size()
+      local card_w = math.min(tw - 60 * SCALE, 740 * SCALE)
+      local card_h = 170 * SCALE
+      local card_x = (tw - card_w) / 2
+      local card_y = 30 * SCALE
+      if px >= card_x and px <= card_x + card_w and py >= card_y and py <= card_y + card_h then
+        return true
+      end
     end
 
     -- 5. Left/middle press supports drag-panning; short left click (<4px) advances slide, short right click goes back
@@ -2313,8 +2340,57 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
     return true
   end
 
+  -- Toolbar Buttons Click (always consume within toolbar band)
+  if py <= self.position.y + self.toolbar_h then
+    if button == "left" then
+      for i = #self.toolbar_buttons, 1, -1 do
+        local btn = self.toolbar_buttons[i]
+        if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
+          if btn.id == "slideshow_start" then self:start_slideshow()
+          elseif btn.id == "prev_slide" then self:previous_slide()
+          elseif btn.id == "next_slide" then self:next_slide()
+          elseif btn.id == "goto_slide" then
+            command.perform("pptx:goto-slide")
+          elseif btn.id == "toggle_thumbnails" then self:toggle_thumbnails()
+          elseif btn.id == "toggle_notes" then self:toggle_notes()
+          elseif btn.id == "zoom_in" then
+            self:set_zoom((self.zoom or 1.0) + 0.15)
+          elseif btn.id == "zoom_out" then
+            self:set_zoom((self.zoom or 1.0) - 0.15)
+          elseif btn.id == "zoom_reset" then
+            self.pan_x = 0
+            self.pan_y = 0
+            self:set_zoom(1.0)
+            core.redraw = true
+          elseif btn.id == "zoom_fit" then
+            self.pan_x = 0
+            self.pan_y = 0
+            self:set_zoom(1.0)
+            core.redraw = true
+          elseif btn.id == "mode_hd" then
+            self.mode = "hd"
+            self:request_slide(self.slide)
+          elseif btn.id == "mode_browsh" then
+            self.mode = "browsh"
+            self:request_slide(self.slide)
+          elseif btn.id == "mode_text" then
+            self.mode = "text"
+            self:request_slide(self.slide)
+          elseif btn.id == "toggle_invert" then
+            self.inverted = not self.inverted
+            core.redraw = true
+          elseif btn.id == "search" then
+            command.perform("pptx:find")
+          end
+          return true
+        end
+      end
+    end
+    return true
+  end
+
   -- Divider click for resizing slide deck
-  if button == "left" and self.hovered_divider then
+  if button == "left" and self.show_thumbnails and math.abs(px - (self.position.x + self.thumbnail_w)) <= 4 * SCALE then
     if clicks == 2 then
       self.thumbnail_w = (self.thumbnail_w == 220 * SCALE) and (90 * SCALE) or (220 * SCALE)
       if config.plugins and config.plugins.pptx then
@@ -2327,64 +2403,30 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
     return true
   end
 
-  -- Toolbar Buttons Click
-  if py <= self.position.y + self.toolbar_h then
-    for _, btn in ipairs(self.toolbar_buttons) do
-      if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
-        if btn.id == "slideshow_start" then self:start_slideshow()
-        elseif btn.id == "prev_slide" then self:previous_slide()
-        elseif btn.id == "next_slide" then self:next_slide()
-        elseif btn.id == "goto_slide" then
-          command.perform("pptx:goto-slide")
-        elseif btn.id == "toggle_thumbnails" then self:toggle_thumbnails()
-        elseif btn.id == "toggle_notes" then self:toggle_notes()
-        elseif btn.id == "zoom_in" then
-          self:set_zoom((self.zoom or 1.0) + 0.15)
-        elseif btn.id == "zoom_out" then
-          self:set_zoom((self.zoom or 1.0) - 0.15)
-        elseif btn.id == "zoom_reset" then
-          self.pan_x = 0
-          self.pan_y = 0
-          self:set_zoom(1.0)
-          core.redraw = true
-        elseif btn.id == "zoom_fit" then
-          self.pan_x = 0
-          self.pan_y = 0
-          self:set_zoom(1.0)
-          core.redraw = true
-        elseif btn.id == "mode_hd" then
-          self.mode = "hd"
-          self:request_slide(self.slide)
-        elseif btn.id == "mode_browsh" then
-          self.mode = "browsh"
-          self:request_slide(self.slide)
-        elseif btn.id == "mode_text" then
-          self.mode = "text"
-          self:request_slide(self.slide)
-        elseif btn.id == "toggle_invert" then
-          self.inverted = not self.inverted
-          core.redraw = true
-        elseif btn.id == "search" then
-          command.perform("pptx:find")
+  -- Thumbnails Click
+  if self.show_thumbnails and px <= self.position.x + self.thumbnail_w then
+    if button == "left" then
+      for i = #self.thumbnail_buttons, 1, -1 do
+        local btn = self.thumbnail_buttons[i]
+        if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
+          if btn.id == "deck_close" then
+            self:toggle_thumbnails()
+          else
+            self:goto_slide(btn.slide)
+          end
+          return true
         end
-        return true
       end
     end
     return true
   end
 
-  -- Thumbnails Click
-  if self.show_thumbnails and px <= self.position.x + self.thumbnail_w then
-    for _, btn in ipairs(self.thumbnail_buttons) do
-      if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
-        if btn.id == "deck_close" then
-          self:toggle_thumbnails()
-        else
-          self:goto_slide(btn.slide)
-        end
-        return true
-      end
-    end
+  -- Notes drawer consumes clicks instead of panning stage behind it
+  if self.show_notes and py >= self.position.y + self.size.y - self.notes_h then
+    return true
+  end
+
+  if PptxView.super.on_mouse_pressed(self, button, px, py, clicks) then
     return true
   end
 
@@ -2401,16 +2443,16 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
     return true
   end
 
-  return PptxView.super.on_mouse_pressed(self, button, px, py, clicks)
+  return true
 end
 
 function PptxView:on_mouse_released(button, px, py)
-  if self.resizing_thumbnails then
+  if self.resizing_thumbnails and button == "left" then
     self.resizing_thumbnails = false
     core.redraw = true
     return true
   end
-  if self.dragging_canvas then
+  if self.dragging_canvas and (button == self.drag_button or not self.drag_button) then
     local was_drag = self.drag_moved
     local btn = self.drag_button
     self.dragging_canvas = false
@@ -2587,7 +2629,7 @@ local function is_active_pptx_slideshow()
 end
 
 local function hook_rootview_for_slideshow()
-  -- 1. Hook RootView:draw
+  -- Hook RootView class methods cleanly (avoid overwriting core.root_view instance slots)
   local old_rootview_draw = RootView.draw
   RootView.draw = function(self)
     if is_active_pptx_slideshow() then
@@ -2598,38 +2640,22 @@ local function hook_rootview_for_slideshow()
     return old_rootview_draw(self)
   end
 
-  if core.root_view and core.root_view.draw then
-    local old_inst_draw = core.root_view.draw
-    core.root_view.draw = function(self)
-      if is_active_pptx_slideshow() then
-        local win_w, win_h = system.get_window_size()
-        core.active_view:draw_fullscreen(0, 0, win_w, win_h)
-        return
-      end
-      return old_inst_draw(self)
-    end
-  end
-
-  -- 2. Hook RootView:on_mouse_pressed
   local old_rootview_mouse_pressed = RootView.on_mouse_pressed
-  RootView.on_mouse_pressed = function(self, button, x, y, clicks)
+  RootView.on_mouse_pressed = function(self, button, x, y, clicks, ...)
     if is_active_pptx_slideshow() then
       return core.active_view:on_mouse_pressed(button, x, y, clicks)
     end
-    return old_rootview_mouse_pressed(self, button, x, y, clicks)
+    return old_rootview_mouse_pressed(self, button, x, y, clicks, ...)
   end
 
-  if core.root_view and core.root_view.on_mouse_pressed then
-    local old_inst_mouse_pressed = core.root_view.on_mouse_pressed
-    core.root_view.on_mouse_pressed = function(self, button, x, y, clicks)
-      if is_active_pptx_slideshow() then
-        return core.active_view:on_mouse_pressed(button, x, y, clicks)
-      end
-      return old_inst_mouse_pressed(self, button, x, y, clicks)
+  local old_rootview_mouse_released = RootView.on_mouse_released
+  RootView.on_mouse_released = function(self, button, x, y, ...)
+    if is_active_pptx_slideshow() then
+      return core.active_view:on_mouse_released(button, x, y)
     end
+    return old_rootview_mouse_released and old_rootview_mouse_released(self, button, x, y, ...)
   end
 
-  -- 3. Hook RootView:on_mouse_moved
   local old_rootview_mouse_moved = RootView.on_mouse_moved
   RootView.on_mouse_moved = function(self, x, y, dx, dy)
     if is_active_pptx_slideshow() then
@@ -2638,33 +2664,12 @@ local function hook_rootview_for_slideshow()
     return old_rootview_mouse_moved and old_rootview_mouse_moved(self, x, y, dx, dy)
   end
 
-  if core.root_view and core.root_view.on_mouse_moved then
-    local old_inst_mouse_moved = core.root_view.on_mouse_moved
-    core.root_view.on_mouse_moved = function(self, x, y, dx, dy)
-      if is_active_pptx_slideshow() then
-        return core.active_view:on_mouse_moved(x, y, dx, dy)
-      end
-      return old_inst_mouse_moved and old_inst_mouse_moved(self, x, y, dx, dy)
-    end
-  end
-
-  -- 4. Hook RootView:on_mouse_wheel
   local old_rootview_mouse_wheel = RootView.on_mouse_wheel
-  RootView.on_mouse_wheel = function(self, y, x)
+  RootView.on_mouse_wheel = function(self, y, x, ...)
     if is_active_pptx_slideshow() then
       return core.active_view:on_mouse_wheel(y, x)
     end
-    return old_rootview_mouse_wheel and old_rootview_mouse_wheel(self, y, x)
-  end
-
-  if core.root_view and core.root_view.on_mouse_wheel then
-    local old_inst_mouse_wheel = core.root_view.on_mouse_wheel
-    core.root_view.on_mouse_wheel = function(self, y, x)
-      if is_active_pptx_slideshow() then
-        return core.active_view:on_mouse_wheel(y, x)
-      end
-      return old_inst_mouse_wheel and old_inst_mouse_wheel(self, y, x)
-    end
+    return old_rootview_mouse_wheel and old_rootview_mouse_wheel(self, y, x, ...)
   end
 end
 

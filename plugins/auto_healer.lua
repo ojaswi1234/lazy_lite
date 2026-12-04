@@ -42,25 +42,47 @@ local function show_healer_toast(msg)
   _G.auto_healer_toast.error_msg = clean:sub(1, 60) .. (#clean > 60 and "..." or "")
 end
 
--- Intercept mouse clicks on the toast to prevent transparent click-through
+-- Intercept mouse clicks, hover, and scroll on the toast to prevent transparent bleed-through
 local RootView = require "core.rootview"
-local old_on_view_mouse_pressed = RootView.on_view_mouse_pressed
-function RootView.on_view_mouse_pressed(button, px, py, clicks)
-  if _G.auto_healer_toast and _G.auto_healer_toast.active then
-    local w = 550 * SCALE
-    local h = 80 * SCALE
-    local x = (core.root_view.size.x - w) / 2
-    local y = core.root_view.size.y - h - 50 * SCALE
-    if px >= x and px <= x + w and py >= y and py <= y + h then
-      -- Click inside toast dismisses it cleanly and consumes the click event
+local function point_in_healer_toast(px, py)
+  if not (_G.auto_healer_toast and _G.auto_healer_toast.active and core.root_view and core.root_view.size) then
+    return false
+  end
+  local w = 550 * SCALE
+  local h = 80 * SCALE
+  local x = (core.root_view.size.x - w) / 2
+  local y = core.root_view.size.y - h - 50 * SCALE
+  return px >= x and px <= x + w and py >= y and py <= y + h
+end
+
+local old_root_on_mouse_pressed = RootView.on_mouse_pressed
+function RootView:on_mouse_pressed(button, px, py, clicks)
+  if point_in_healer_toast(px, py) then
+    if button == "left" then
       _G.auto_healer_toast.active = false
       core.redraw = true
-      return true
     end
+    return true
   end
-  if old_on_view_mouse_pressed then
-    return old_on_view_mouse_pressed(button, px, py, clicks)
+  return old_root_on_mouse_pressed(self, button, px, py, clicks)
+end
+
+local old_root_on_mouse_moved = RootView.on_mouse_moved
+function RootView:on_mouse_moved(px, py, dx, dy)
+  if point_in_healer_toast(px, py) then
+    self.mouse.x, self.mouse.y = px, py
+    core.request_cursor("hand")
+    return true
   end
+  return old_root_on_mouse_moved(self, px, py, dx, dy)
+end
+
+local old_root_on_mouse_wheel = RootView.on_mouse_wheel
+function RootView:on_mouse_wheel(...)
+  if point_in_healer_toast(self.mouse.x, self.mouse.y) then
+    return true
+  end
+  return old_root_on_mouse_wheel(self, ...)
 end
 
 local old_root_draw = RootView.draw

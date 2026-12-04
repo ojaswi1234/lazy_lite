@@ -12,35 +12,48 @@ local system = require "system"
 
 -- 1. Precision hit-testing for window control buttons (no dead-zones, zero boundary theft)
 function TitleView:on_mouse_moved(px, py, ...)
-  if self.size.y == 0 then return end
+  if not self.visible or self.size.y == 0 then
+    self.hovered_item = nil
+    return
+  end
   TitleView.super.on_mouse_moved(self, px, py, ...)
+  local prev = self.hovered_item
   self.hovered_item = nil
   for item, x, y, w, h in self:each_control_item() do
     -- Accurately partition spacing so each button owns [x - w*0.5, x + w*1.5)
-    if px >= x - w * 0.5 and px < x + w * 1.5 and py >= 0 and py <= self.size.y then
+    if px >= x - w * 0.5 and px < x + w * 1.5 and py >= self.position.y and py <= self.position.y + self.size.y then
       self.hovered_item = item
-      return
+      core.request_cursor("arrow")
+      break
     end
+  end
+  if self.hovered_item ~= prev then
+    core.redraw = true
   end
 end
 
 function TitleView:on_mouse_pressed(button, x, y, clicks)
+  if not self.visible or self.size.y == 0 then return false end
   local caught = TitleView.super.on_mouse_pressed(self, button, x, y, clicks)
-  if caught then return end
-  if core.last_active_view then core.set_active_view(core.last_active_view) end
-  if self.hovered_item then
-    self.hovered_item.action()
-    return true
-  end
-  if clicks == 2 and button == "left" then
-    local mode = system.get_window_mode()
-    if mode == "maximized" then
-      system.set_window_mode("normal")
-    else
-      system.set_window_mode("maximized")
+  if caught then return true end
+  if button == "left" then
+    for item, bx, by, bw, bh in self:each_control_item() do
+      if x >= bx - bw * 0.5 and x < bx + bw * 1.5 and y >= self.position.y and y <= self.position.y + self.size.y then
+        item.action()
+        return true
+      end
     end
-    return true
+    if clicks == 2 then
+      local mode = system.get_window_mode()
+      if mode == "maximized" then
+        system.set_window_mode("normal")
+      else
+        system.set_window_mode("maximized")
+      end
+      return true
+    end
   end
+  return true
 end
 
 -- Clear hover state immediately when mouse exits title view to prevent stuck hover or accidental clicks

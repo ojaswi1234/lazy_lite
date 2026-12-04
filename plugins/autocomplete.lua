@@ -48,6 +48,11 @@ local suggestions_idx = 1
 local suggestions = {}
 local last_line, last_col
 local box_rect = { x = 0, y = 0, w = 0, h = 0 }
+local desc_rect = { x = 0, y = 0, w = 0, h = 0 }
+
+local function point_in_rect(x, y, r)
+  return r and r.w > 0 and r.h > 0 and x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h
+end
 
 local mt = { __tostring = function(t) return t.text or "" end }
 
@@ -580,7 +585,11 @@ local function draw_description_box(text, av, sx, sy, sw, sh)
   local bg_color = style.background2 or style.background3 or _COLOR_CACHE_3
   local border_color = style.divider or _COLOR_CACHE_11
 
-  renderer.draw_rect(x - 1, desc_y - 1, width + (style.padding.x * 2) + 2, desc_box_h + 2, border_color)
+  desc_rect.x = x - 1
+  desc_rect.y = desc_y - 1
+  desc_rect.w = width + (style.padding.x * 2) + 2
+  desc_rect.h = desc_box_h + 2
+  renderer.draw_rect(desc_rect.x, desc_rect.y, desc_rect.w, desc_rect.h, border_color)
   renderer.draw_rect(x, desc_y, width + (style.padding.x * 2), desc_box_h, bg_color)
 
   for _, line in pairs(lines) do
@@ -593,6 +602,7 @@ local function draw_suggestions_box(av)
   if #suggestions <= 0 then return end
 
   -- Direct unclipped overlay rendering
+  desc_rect.x, desc_rect.y, desc_rect.w, desc_rect.h = 0, 0, 0, 0
   core.push_clip_rect(0, 0, core.root_view.size.x, core.root_view.size.y)
 
   local ok, err = pcall(function()
@@ -731,11 +741,11 @@ RootView.on_text_input = function(self, text)
   end
 end
 
--- Intercept mouse pressed on RootView to select suggestions or prevent click-through
-local old_on_view_mouse_pressed = RootView.on_view_mouse_pressed
-RootView.on_view_mouse_pressed = function(button, x, y, clicks)
+-- Intercept mouse pressed on RootView to select suggestions or prevent click-through (including over tabs/dividers)
+local old_root_view_on_mouse_pressed = RootView.on_mouse_pressed
+RootView.on_mouse_pressed = function(self, button, x, y, clicks)
   if #suggestions > 0 and box_rect.w > 0 and box_rect.h > 0 then
-    if x >= box_rect.x and x <= box_rect.x + box_rect.w and y >= box_rect.y and y <= box_rect.y + box_rect.h then
+    if point_in_rect(x, y, box_rect) then
       if button == "left" then
         local av = get_active_view()
         local font = av and av:get_font() or style.font
@@ -751,16 +761,18 @@ RootView.on_view_mouse_pressed = function(button, x, y, clicks)
           return true
         end
       end
-      -- Intercept all other mouse clicks inside box_rect (right/middle/header/footer) to prevent clicking through to editor
+      -- Intercept all other mouse clicks inside box_rect (right/middle/header/footer) to prevent clicking through
+      return true
+    elseif point_in_rect(x, y, desc_rect) then
+      -- Consume clicks inside description popup instead of clicking background view/tabs
       return true
     else
-      -- Click was outside autocomplete popup: dismiss cleanly
+      -- Click was outside autocomplete & description popups: dismiss cleanly
       reset_suggestions()
+      desc_rect.x, desc_rect.y, desc_rect.w, desc_rect.h = 0, 0, 0, 0
     end
   end
-  if old_on_view_mouse_pressed then
-    return old_on_view_mouse_pressed(button, x, y, clicks)
-  end
+  return old_root_view_on_mouse_pressed(self, button, x, y, clicks)
 end
 
 -- Intercept mouse wheel on RootView to scroll autocomplete list without scrolling underlying document
@@ -768,7 +780,10 @@ local old_root_view_on_mouse_wheel = RootView.on_mouse_wheel
 RootView.on_mouse_wheel = function(self, y_delta, x_delta, ...)
   if #suggestions > 0 and box_rect.w > 0 and box_rect.h > 0 then
     local mx, my = self.mouse.x, self.mouse.y
-    if mx >= box_rect.x and mx <= box_rect.x + box_rect.w and my >= box_rect.y and my <= box_rect.y + box_rect.h then
+    if point_in_rect(mx, my, desc_rect) then
+      return true
+    end
+    if point_in_rect(mx, my, box_rect) then
       local ah = config.plugins.autocomplete.max_height or 9
       if y_delta > 0 then
         -- Scroll up
@@ -795,11 +810,12 @@ RootView.on_mouse_wheel = function(self, y_delta, x_delta, ...)
   return old_root_view_on_mouse_wheel(self, y_delta, x_delta, ...)
 end
 
--- Intercept mouse move on RootView to highlight hovered suggestion
+-- Intercept mouse move on RootView to highlight hovered suggestion without hover bleed-through
 local old_root_view_on_mouse_moved = RootView.on_mouse_moved
 RootView.on_mouse_moved = function(self, x, y, dx, dy)
   if #suggestions > 0 and box_rect.w > 0 and box_rect.h > 0 then
-    if x >= box_rect.x and x <= box_rect.x + box_rect.w and y >= box_rect.y and y <= box_rect.y + box_rect.h then
+    if point_in_rect(x, y, box_rect) then
+      self.mouse.x, self.mouse.y = x, y
       local av = get_active_view()
       local font = av and av:get_font() or style.font
       local lh = font:get_height() + style.padding.y
@@ -815,6 +831,11 @@ RootView.on_mouse_moved = function(self, x, y, dx, dy)
         end
       end
       core.request_cursor("arrow")
+      return true
+    elseif point_in_rect(x, y, desc_rect) then
+      self.mouse.x, self.mouse.y = x, y
+      core.request_cursor("arrow")
+      return true
     end
   end
   return old_root_view_on_mouse_moved(self, x, y, dx, dy)
@@ -846,9 +867,10 @@ local root_view_update = RootView.update
 RootView.update = function(self, ...)
   root_view_update(self, ...)
   local av = get_active_view()
-  if not av or is_command_view_active() then
+  if not av or is_command_view_active() or is_assessment_active() then
     if #suggestions > 0 then
       reset_suggestions()
+      desc_rect.x, desc_rect.y, desc_rect.w, desc_rect.h = 0, 0, 0, 0
     end
     return
   end
@@ -857,6 +879,7 @@ RootView.update = function(self, ...)
     if last_line and last_col then
       if line ~= last_line or col < last_col - #partial - 1 or col > last_col + 20 then
         reset_suggestions()
+        desc_rect.x, desc_rect.y, desc_rect.w, desc_rect.h = 0, 0, 0, 0
       end
     end
   end
@@ -867,10 +890,11 @@ local root_view_draw = RootView.draw
 RootView.draw = function(self, ...)
   root_view_draw(self, ...)
   local av = get_active_view()
-  if av and #suggestions > 0 and not is_command_view_active() then
+  if av and #suggestions > 0 and not is_command_view_active() and not is_assessment_active() then
     draw_suggestions_box(av)
-  elseif #suggestions > 0 and is_command_view_active() then
+  elseif #suggestions > 0 and (is_command_view_active() or is_assessment_active()) then
     reset_suggestions()
+    desc_rect.x, desc_rect.y, desc_rect.w, desc_rect.h = 0, 0, 0, 0
   end
 end
 

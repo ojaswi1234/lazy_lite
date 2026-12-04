@@ -773,31 +773,43 @@ function PdfView:draw_toolbar()
   local y = self.position.y
   local w = self.size.x
   local h = self.toolbar_h
-  
+
   -- Toolbar background
   local bg = style.background3 or _COLOR_CACHE_5
   local border = style.divider or _COLOR_CACHE_18
   renderer.draw_rect(x, y, w, h, bg)
   renderer.draw_rect(x, y + h - 1, w, 1, border)
-  
+
+  core.push_clip_rect(x, y, w, h)
   self.toolbar_buttons = {}
   local bx = x + 10 * SCALE
   local by = y + 4 * SCALE
   local bh = h - 8 * SCALE
-  
+
+  local search_lbl = self.search_query and ("Find: '" .. self.search_query .. "'") or "Find"
+  local sw = style.font:get_width(search_lbl) + 18 * SCALE
+  local sx = x + w - sw - 12 * SCALE
+
   local function draw_btn(id, label, active, bw)
     bw = bw or (style.font:get_width(label) + 16 * SCALE)
+    if bx >= sx - 6 * SCALE then
+      bx = bx + bw + 6 * SCALE
+      return
+    end
     local is_hover = self.hovered_btn == id
     local btn_bg = active and (style.accent or _COLOR_CACHE_3)
                     or (is_hover and (style.background2 or _COLOR_CACHE_13) or bg)
     local btn_fg = active and (style.background or _COLOR_CACHE_16)
                     or (is_hover and (style.text or _COLOR_CACHE_11) or (style.dim or _COLOR_CACHE_12))
-    
+
     renderer.draw_rect(bx, by, bw, bh, btn_bg)
     renderer.draw_rect(bx, by, bw, bh, border)
     common.draw_text(style.font, btn_fg, label, "center", bx, by, bw, bh)
-    
-    table.insert(self.toolbar_buttons, { id = id, x = bx, y = by, w = bw, h = bh })
+
+    local rw = math.min(bx + bw, sx - 6 * SCALE) - bx
+    if rw > 0 then
+      table.insert(self.toolbar_buttons, { id = id, x = bx, y = by, w = rw, h = bh })
+    end
     bx = bx + bw + 6 * SCALE
   end
   
@@ -829,15 +841,13 @@ function PdfView:draw_toolbar()
   draw_btn("zoom_in", "+", false, 28 * SCALE)
   draw_btn("fit_width", "Fit Width", false)
   
-  -- 4. Search Button (Right aligned)
-  local search_lbl = self.search_query and ("Find: '" .. self.search_query .. "'") or "Find"
-  local sw = style.font:get_width(search_lbl) + 18 * SCALE
-  local sx = x + w - sw - 12 * SCALE
+  -- 4. Search Button (Right aligned, inserted last so reverse loop prioritizes it)
   local s_hover = self.hovered_btn == "search"
   renderer.draw_rect(sx, by, sw, bh, s_hover and (style.background2 or _COLOR_CACHE_13) or bg)
   renderer.draw_rect(sx, by, sw, bh, border)
   common.draw_text(style.font, self.search_query and (style.accent or _COLOR_CACHE_3) or style.dim, search_lbl, "center", sx, by, sw, bh)
   table.insert(self.toolbar_buttons, { id = "search", x = sx, y = by, w = sw, h = bh })
+  core.pop_clip_rect()
 end
 
 function PdfView:draw_browsh_page(page_data, cx, cy)
@@ -1031,9 +1041,13 @@ function PdfView:draw_hd_page(page_data, cx, cy)
     local ly = cy + link.y * ph
     local lw = math.max(10, link.w * pw)
     local lh = math.max(10, link.h * ph)
-    table.insert(self.active_links, { x = lx, y = ly, w = lw, h = lh, url = link.url })
-    
+
     if ly + lh >= view_top and ly <= view_bot then
+      local ly1 = math.max(view_top, ly)
+      local ly2 = math.min(view_bot, ly + lh)
+      if ly2 > ly1 then
+        table.insert(self.active_links, { x = lx, y = ly1, w = lw, h = ly2 - ly1, url = link.url })
+      end
       local is_hover = self.hovered_link and self.hovered_link.url == link.url
       if is_hover then
         renderer.draw_rect(lx - 2, ly - 1, lw + 4, lh + 2, _COLOR_CACHE_7)
@@ -1120,6 +1134,7 @@ end
 
 function PdfView:draw()
   self:draw_background(style.background or _COLOR_CACHE_16)
+  self.active_links = {}
   
   local tx = self.position.x
   local ty = self.position.y
@@ -1199,10 +1214,10 @@ function PdfView:on_mouse_moved(px, py, dx, dy)
 
   PdfView.super.on_mouse_moved(self, px, py, dx, dy)
   
-  -- Check link hover in HD and Browsh modes
+  -- Check link hover in HD mode (only below toolbar)
   local old_hover_link = self.hovered_link
   self.hovered_link = nil
-  if (self.mode == "hd" or self.mode == "browsh") and self.active_links then
+  if self.mode == "hd" and not self.loading and not self.error_msg and py > self.position.y + self.toolbar_h and self.active_links then
     for _, link in ipairs(self.active_links) do
       if px >= link.x and px <= link.x + link.w and py >= link.y and py <= link.y + link.h then
         self.hovered_link = link
@@ -1213,10 +1228,13 @@ function PdfView:on_mouse_moved(px, py, dx, dy)
 
   local old_hover = self.hovered_btn
   self.hovered_btn = nil
-  for _, btn in ipairs(self.toolbar_buttons or {}) do
-    if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
-      self.hovered_btn = btn.id
-      break
+  if py <= self.position.y + self.toolbar_h then
+    for i = #(self.toolbar_buttons or {}), 1, -1 do
+      local btn = self.toolbar_buttons[i]
+      if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
+        self.hovered_btn = btn.id
+        break
+      end
     end
   end
 
@@ -1234,20 +1252,33 @@ function PdfView:on_mouse_moved(px, py, dx, dy)
   if old_hover ~= self.hovered_btn or old_hover_link ~= self.hovered_link then
     core.redraw = true
   end
+  return true
+end
+
+function PdfView:on_mouse_left()
+  if PdfView.super.on_mouse_left then
+    PdfView.super.on_mouse_left(self)
+  end
+  if self.hovered_btn or self.hovered_link then
+    self.hovered_btn = nil
+    self.hovered_link = nil
+    core.redraw = true
+  end
 end
 
 function PdfView:on_mouse_pressed(button, px, py, clicks)
   if py <= self.position.y + self.toolbar_h then
-    local target_btn = nil
-    for _, btn in ipairs(self.toolbar_buttons or {}) do
-      if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
-        target_btn = btn.id
-        break
+    if button == "left" then
+      local target_btn = nil
+      for i = #(self.toolbar_buttons or {}), 1, -1 do
+        local btn = self.toolbar_buttons[i]
+        if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
+          target_btn = btn.id
+          break
+        end
       end
-    end
-    target_btn = target_btn or self.hovered_btn
 
-    if target_btn == "prev_page" then
+      if target_btn == "prev_page" then
       self:prev_page()
     elseif target_btn == "next_page" then
       self:next_page()
@@ -1308,12 +1339,17 @@ function PdfView:on_mouse_pressed(button, px, py, clicks)
           self:search(text)
         end
       })
+      end
     end
     return true
   end
 
-  -- 1. Check clickable hyperlink in HD and Browsh modes
-  if button == "left" and (self.mode == "hd" or self.mode == "browsh") and self.active_links then
+  if PdfView.super.on_mouse_pressed(self, button, px, py, clicks) then
+    return true
+  end
+
+  -- 1. Check clickable hyperlink in HD mode (below toolbar)
+  if button == "left" and self.mode == "hd" and not self.loading and not self.error_msg and self.active_links then
     for _, link in ipairs(self.active_links) do
       if px >= link.x and px <= link.x + link.w and py >= link.y and py <= link.y + link.h then
         open_external_url(link.url)
@@ -1381,6 +1417,8 @@ end
 function PdfView:on_mouse_released(button, px, py)
   if self.dragging_canvas then
     self.dragging_canvas = false
+    self.cursor = (self.mode == "hd") and "ibeam" or "arrow"
+    core.request_cursor(self.cursor)
     return true
   end
 

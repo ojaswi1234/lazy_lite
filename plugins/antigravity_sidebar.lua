@@ -4552,7 +4552,8 @@ function AGView:draw()
   renderer.draw_rect(seg_x, seg_y, total_pill_w, seg_h, P.bg_input)
   draw_rect_outline(seg_x, seg_y, total_pill_w, seg_h, P.border)
   
-  -- Draw segments
+  -- Draw segments (clamped inside max_pills_w so clipped segments never collide with guardrail badge)
+  local clip_right = seg_x + max_pills_w
   for i=1, num_segs do
     local t = det_list[i] or { id="agy", name="Aether", short="AET" }
     local sx = seg_x + (i-1) * seg_w
@@ -4586,7 +4587,10 @@ function AGView:draw()
     
     renderer.draw_text(sf, lbl, sx + math.floor((seg_w - lbl_w)/2), seg_y + math.floor((seg_h - fh2)/2), lbl_col)
     
-    table.insert(self._tool_picker_rects, { x=sx, y=seg_y, w=seg_w, h=seg_h, idx=i })
+    local rw_clipped = math.min(sx + seg_w, clip_right) - sx
+    if rw_clipped > 0 then
+      table.insert(self._tool_picker_rects, { x=sx, y=seg_y, w=rw_clipped, h=seg_h, idx=i })
+    end
   end
   
   -- Draw "+" add custom tool button
@@ -4594,7 +4598,10 @@ function AGView:draw()
   local add_hov = (self.hover_tool_idx == #det_list + 1)
   local add_col = add_hov and P.fg_accent or P.fg_muted
   renderer.draw_text(sf, "+", add_x + 8 * SCALE, seg_y + math.floor((seg_h - fh2)/2), add_col)
-  table.insert(self._tool_picker_rects, { x=add_x, y=seg_y, w=add_w, h=seg_h, idx=#det_list + 1, is_add=true })
+  local add_w_clipped = math.min(add_x + add_w, clip_right) - add_x
+  if add_w_clipped > 0 then
+    table.insert(self._tool_picker_rects, { x=add_x, y=seg_y, w=add_w_clipped, h=seg_h, idx=#det_list + 1, is_add=true })
+  end
   core.pop_clip_rect()
 
   -- ── ROW 1 right: status text ─────────────────────────────────────────
@@ -5074,6 +5081,12 @@ function AGView:draw()
   self._insert_rects = {}
   self._starter_card_rects = {}
   self._link_rects = {}
+  self._form_rects = nil
+  self._hist_prune_rect = nil
+  self._mpicker_popup_rect = nil
+  self._mention_popup_rect = nil
+  self._mention_item_rects = nil
+  self._chat_clip_rect = { x = x, y = chat_top, w = w, h = chat_h }
   self._frame_reflow_start = nil
 
   if #self:state().sessions == 0 then
@@ -5132,9 +5145,13 @@ function AGView:draw()
       local desc_y = title_y + sf:get_height() + 1 * SCALE
       renderer.draw_text(desc_font, st.desc, title_x + 16 * SCALE, desc_y, P.fg_muted)
 
-      table.insert(self._starter_card_rects, {
-        x = card_x, y = cy, w = card_w, h = card_h, prompt = st.prompt, idx = c_i
-      })
+      local cy_top = math.max(chat_top, cy)
+      local cy_bot = math.min(chat_bot, cy + card_h)
+      if cy_bot > cy_top then
+        table.insert(self._starter_card_rects, {
+          x = card_x, y = cy_top, w = card_w, h = cy_bot - cy_top, prompt = st.prompt, idx = c_i
+        })
+      end
     end
 
     -- Bottom hint with concise @ instruction
@@ -5279,10 +5296,14 @@ function AGView:draw()
               draw_rect_outline(ix, iy + 3 * SCALE, 7 * SCALE, 7 * SCALE, P.fg_muted)
             end
 
-            table.insert(self._copy_rects, {
-              x = c_x - 4 * SCALE, y = line_y, w = cw + 8 * SCALE, h = hdr_h,
-              text = table.concat(blk.raw_lines, "\n"), idx = c_id
-            })
+            local hdr_top = math.max(chat_top, line_y)
+            local hdr_bot = math.min(chat_bot, line_y + hdr_h)
+            if hdr_bot > hdr_top then
+              table.insert(self._copy_rects, {
+                x = c_x - 4 * SCALE, y = hdr_top, w = cw + 8 * SCALE, h = hdr_bot - hdr_top,
+                text = table.concat(blk.raw_lines, "\n"), idx = c_id
+              })
+            end
 
             -- Apply / Insert button directly into open editor
             local ins_id = tostring(_) .. "_ins_" .. tostring(_b)
@@ -5301,10 +5322,12 @@ function AGView:draw()
               renderer.draw_text(style.font, "Apply", i_x + 3 * SCALE, line_y + math.floor((hdr_h - style.font:get_height())/2), is_hov_ins and P.fg_accent or P.fg_muted)
             end
 
-            table.insert(self._insert_rects, {
-              x = i_x - 4 * SCALE, y = line_y, w = iw + 8 * SCALE, h = hdr_h,
-              text = table.concat(blk.raw_lines, "\n"), idx = ins_id
-            })
+            if hdr_bot > hdr_top then
+              table.insert(self._insert_rects, {
+                x = i_x - 4 * SCALE, y = hdr_top, w = iw + 8 * SCALE, h = hdr_bot - hdr_top,
+                text = table.concat(blk.raw_lines, "\n"), idx = ins_id
+              })
+            end
           end
           line_y = line_y + hdr_h
           
@@ -5375,10 +5398,14 @@ function AGView:draw()
             renderer.draw_rect(ix, iy + 2 * SCALE, 6 * SCALE, 6 * SCALE, P.bg_darker)
             draw_rect_outline(ix, iy + 2 * SCALE, 6 * SCALE, 6 * SCALE, P.fg_muted)
           end
-          table.insert(self._copy_rects, {
-            x = c_x - 4 * SCALE, y = line_y, w = cw + 8 * SCALE, h = hdr_h,
-            text = blk.raw_text, idx = t_id
-          })
+          local th_top = math.max(chat_top, line_y)
+          local th_bot = math.min(chat_bot, line_y + hdr_h)
+          if th_bot > th_top then
+            table.insert(self._copy_rects, {
+              x = c_x - 4 * SCALE, y = th_top, w = cw + 8 * SCALE, h = th_bot - th_top,
+              text = blk.raw_text, idx = t_id
+            })
+          end
 
           -- Header columns
           local cur_cx = tbl_x
@@ -5559,7 +5586,10 @@ function AGView:draw()
                 ccol = style.syntax["keyword"] or P.fg_accent
                 draw_text_emoji(cfont, seg.text, lx + pill_pad, draw_py, ccol)
                 if seg.url and self._link_rects then
-                  table.insert(self._link_rects, { x = lx, y = draw_py, w = pill_w, h = pill_h, url = seg.url })
+                  local lt, lb = math.max(chat_top, draw_py), math.min(chat_bot, draw_py + pill_h)
+                  if lb > lt then
+                    table.insert(self._link_rects, { x = lx, y = lt, w = pill_w, h = lb - lt, url = seg.url })
+                  end
                   if self.hover_link_url == seg.url then
                     renderer.draw_rect(lx + pill_pad, draw_py + cfont:get_height() - 1, pill_w - 2 * pill_pad, 1, ccol)
                   end
@@ -5573,7 +5603,10 @@ function AGView:draw()
                 elseif seg.type == "link" then
                   ccol = style.syntax["function"] or P.fg_accent
                   if seg.url and self._link_rects then
-                    table.insert(self._link_rects, { x = lx, y = draw_py, w = seg.width, h = lh, url = seg.url })
+                    local lt, lb = math.max(chat_top, draw_py), math.min(chat_bot, draw_py + lh)
+                    if lb > lt then
+                      table.insert(self._link_rects, { x = lx, y = lt, w = seg.width, h = lb - lt, url = seg.url })
+                    end
                     if self.hover_link_url == seg.url then
                       renderer.draw_rect(lx, draw_py + cfont:get_height() - 1, seg.width, 1, ccol)
                     end
@@ -5636,9 +5669,13 @@ function AGView:draw()
     -- Save bounds for hover/click detection
     local bubble_x, bubble_y = x + pad, ty
     local bubble_w, bubble_h = msg_w, msg_h
-    table.insert(self._copy_rects, {
-      x = bubble_x, y = bubble_y, w = bubble_w, h = bubble_h, text = sess.text, idx = _
-    })
+    local b_top = math.max(chat_top, bubble_y)
+    local b_bot = math.min(chat_bot, bubble_y + bubble_h)
+    if b_bot > b_top then
+      table.insert(self._copy_rects, {
+        x = bubble_x, y = b_top, w = bubble_w, h = b_bot - b_top, text = sess.text, idx = _
+      })
+    end
 
     -- Draw copy button if hovered
     if self.hover_copy_idx == _ then
@@ -5963,12 +6000,15 @@ function AGView:draw()
     local pop_h = #self:state().mention_suggestions * item_h
     local pop_x = x + pad
     local pop_y = inp_y - pop_h - 4 * SCALE
+    self._mention_popup_rect = { x = pop_x, y = pop_y, w = pop_w, h = pop_h }
+    self._mention_item_rects = {}
     
     renderer.draw_rect(pop_x, pop_y, pop_w, pop_h, P.bg_darker)
     draw_rect_outline(pop_x, pop_y, pop_w, pop_h, P.border)
     
     for i, item in ipairs(self:state().mention_suggestions) do
       local iy = pop_y + (i - 1) * item_h
+      table.insert(self._mention_item_rects, { x = pop_x, y = iy, w = pop_w, h = item_h, idx = i, item = item })
       local is_sel = (i == self:state().mention_idx)
       renderer.draw_rect(pop_x, iy, pop_w, item_h, is_sel and P.bg_btn_hl or P.bg_darker)
 
@@ -6023,6 +6063,7 @@ function AGView:draw()
     if self._model_rect then
       pop_y = self._model_rect.y - pop_h - 4 * SCALE
     end
+    self._mpicker_popup_rect = { x = x, y = pop_y, w = w, h = pop_h }
     renderer.draw_rect(x, pop_y, w, pop_h, P.bg_dark)
     draw_rect_outline(x, pop_y, w, pop_h, P.border)
 
@@ -6192,7 +6233,11 @@ function AGView:draw()
           
           renderer.draw_text(active_font, post, lx, ty, P.fg)
           
-          table.insert(self._usage_links, { x = ux, y = ty, w = lx - ux, h = lh, url = url })
+          local uy1 = math.max(text_y, ty)
+          local uy2 = math.min(text_y + text_h, ty + lh)
+          if uy2 > uy1 then
+            table.insert(self._usage_links, { x = ux, y = uy1, w = lx - ux, h = uy2 - uy1, url = url })
+          end
         else
           renderer.draw_text(active_font, line, mx + pad, ty, P.fg)
           if is_bold then
@@ -6292,8 +6337,10 @@ function AGView:draw()
         renderer.draw_rect(btn_x, ty, btn_w, lh, btn_bg)
         renderer.draw_text(style.font, btn_text, btn_x + (btn_w - style.font:get_width(btn_text))/2, ty, P.fg)
         
-        if ty + lh >= text_y and ty <= text_y + text_h then
-          table.insert(self._api_btns, { p = p, text = btn_text, action = btn_text, x = btn_x, y = ty, w = btn_w, h = lh })
+        local by1 = math.max(text_y, ty)
+        local by2 = math.min(text_y + text_h, ty + lh)
+        if by2 > by1 then
+          table.insert(self._api_btns, { p = p, text = btn_text, action = btn_text, x = btn_x, y = by1, w = btn_w, h = by2 - by1 })
         end
         
         if stat == "valid" then
@@ -6302,8 +6349,8 @@ function AGView:draw()
           local is_edit_hover = self._api_hover_btn and self._api_hover_btn == p and self._api_hover_action == "Edit"
           renderer.draw_rect(edit_x, ty, edit_w, lh, is_edit_hover and P.bg_btn_hl or P.bg_btn)
           renderer.draw_text(style.font, "Edit", edit_x + (edit_w - style.font:get_width("Edit"))/2, ty, P.fg)
-          if ty + lh >= text_y and ty <= text_y + text_h then
-            table.insert(self._api_btns, { p = p, text = "Edit", action = "Edit", x = edit_x, y = ty, w = edit_w, h = lh })
+          if by2 > by1 then
+            table.insert(self._api_btns, { p = p, text = "Edit", action = "Edit", x = edit_x, y = by1, w = edit_w, h = by2 - by1 })
           end
 
           local use_w = 38 * SCALE
@@ -6311,8 +6358,8 @@ function AGView:draw()
           local is_use_hover = self._api_hover_btn and self._api_hover_btn == p and self._api_hover_action == "Use"
           renderer.draw_rect(use_x, ty, use_w, lh, is_use_hover and P.bg_btn_hl or P.bg_btn)
           renderer.draw_text(style.font, "Use", use_x + (use_w - style.font:get_width("Use"))/2, ty, P.fg)
-          if ty + lh >= text_y and ty <= text_y + text_h then
-            table.insert(self._api_btns, { p = p, text = "Use", action = "Use", x = use_x, y = ty, w = use_w, h = lh })
+          if by2 > by1 then
+            table.insert(self._api_btns, { p = p, text = "Use", action = "Use", x = use_x, y = by1, w = use_w, h = by2 - by1 })
           end
         end
         
@@ -6735,33 +6782,55 @@ function AGView:on_key_pressed(key, ...)
 end
 
 -- ── Mouse ──────────────────────────────────────────────────────────────────────
+local function ag_point_in(r, px, py)
+  return r and px >= r.x and px <= r.x + r.w and py >= r.y and py <= r.y + r.h
+end
+
 function AGView:on_mouse_moved(mx, my, ...)
   AGView.super.on_mouse_moved(self, mx, my, ...)
-  
+  if not self.visible or not self.size or self.size.x <= 1 then return end
+
   self.hover_cloud_skill = false
   self.hover_cloud_tools = false
   self.hover_cloud_team = false
   self.hover_market_skill = nil
-  
+  self.hover_btn = nil
+  self.hover_send = false
+  self.hover_attach = false
+  self.hover_copy_idx = nil
+  self.hover_insert_idx = nil
+  self.hover_starter_idx = nil
+  self.hover_link_url = nil
+  self.hover_queue_run_idx = nil
+  self.hover_queue_del_idx = nil
+  self.hover_ed_auto_btn = false
+  self.hover_auto_btn = false
+  self.hover_ro_btn = false
+  self.hover_voice_btn = false
+  self.hover_model_btn = false
+  self.hover_model_idx = nil
+  self.hover_hitl = nil
+  self._tool_hdr_rect_hov = false
+  self.hover_tool_idx = nil
+  self.hover_hist_btn = false
+  self.hover_prune_btn = false
+  self._usage_links_hover = nil
+  self._api_hover_btn = nil
+  self._api_hover_action = nil
+  self._api_hover_close = false
+
   -- 1. Full isolation for API Management View (prevent any background click-through or hovers)
   if self.show_api_view then
-    self._api_hover_btn = nil
-    self._api_hover_action = nil
-    self._api_hover_close = false
-    
-    if self._api_close_rect then
-      local c = self._api_close_rect
-      if mx >= c.x and mx <= c.x + c.w and my >= c.y and my <= c.y + c.h then
-        self._api_hover_close = true
-        system.set_cursor("hand")
-        core.redraw = true
-        return
-      end
+    if ag_point_in(self._api_close_rect, mx, my) then
+      self._api_hover_close = true
+      system.set_cursor("hand")
+      core.redraw = true
+      return
     end
-    
+
     if self._api_btns then
       for _, btn in ipairs(self._api_btns) do
-        if mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h then
+        if ag_point_in(btn, mx, my) then
           self._api_hover_btn = btn.p
           self._api_hover_action = btn.action
           system.set_cursor("hand")
@@ -6770,7 +6839,7 @@ function AGView:on_mouse_moved(mx, my, ...)
         end
       end
     end
-    
+
     system.set_cursor("arrow")
     core.redraw = true
     return
@@ -6791,6 +6860,8 @@ function AGView:on_mouse_moved(mx, my, ...)
     self.hover_market_prev = nil
     self.hover_market_next = nil
     self.hover_market_clr_filters = nil
+    self.hover_market_add_repo = nil
+    self.hover_market_source = nil
     self.hover_preview_close = nil
     self.hover_preview_cancel = nil
     self.hover_preview_config = nil
@@ -6802,7 +6873,7 @@ function AGView:on_mouse_moved(mx, my, ...)
 
     if self.active_tool_config then
       local function check_btn(btn)
-        return btn and (mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h)
+        return ag_point_in(btn, mx, my)
       end
       self.hover_cfg_close = nil
       self.hover_cfg_cancel = nil
@@ -6849,7 +6920,7 @@ function AGView:on_mouse_moved(mx, my, ...)
 
     if self.active_skill_preview then
       local function check_btn(btn)
-        return btn and (mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h)
+        return ag_point_in(btn, mx, my)
       end
       if check_btn(self._preview_close_btn) then self.hover_preview_close = true; is_hand = true
       elseif check_btn(self._preview_cancel_btn) then self.hover_preview_cancel = true; is_hand = true
@@ -6860,8 +6931,10 @@ function AGView:on_mouse_moved(mx, my, ...)
       end
     else
       local function check_btn(btn)
-        return btn and (mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h)
+        return ag_point_in(btn, mx, my)
       end
+      local in_clip = ag_point_in(self._market_clip_rect, mx, my)
+
       if check_btn(self._market_close_btn) then self.hover_market_close = true; is_hand = true
       elseif check_btn(self._market_tab_skills_btn) then self.hover_market_tab = "skills"; is_hand = true
       elseif check_btn(self._market_tab_tools_btn) then self.hover_market_tab = "tools"; is_hand = true
@@ -6872,13 +6945,12 @@ function AGView:on_mouse_moved(mx, my, ...)
       elseif check_btn(self._market_add_btn) then self.hover_market_add = true; is_hand = true
       elseif check_btn(self._market_search_clear_btn) then self.hover_market_search_clear = true; is_hand = true
       elseif check_btn(self._market_search_btn) then self.hover_market_search = true; is_hand = true
-      elseif check_btn(self._market_prev_btn) then self.hover_market_prev = true; is_hand = true
-      elseif check_btn(self._market_next_btn) then self.hover_market_next = true; is_hand = true
-      elseif check_btn(self._market_clear_filters_btn) then self.hover_market_clr_filters = true; is_hand = true
       elseif check_btn(self._market_add_repo_btn) then self.hover_market_add_repo = true; is_hand = true
+      elseif in_clip and check_btn(self._market_prev_btn) then self.hover_market_prev = true; is_hand = true
+      elseif in_clip and check_btn(self._market_next_btn) then self.hover_market_next = true; is_hand = true
+      elseif in_clip and check_btn(self._market_clear_filters_btn) then self.hover_market_clr_filters = true; is_hand = true
       end
 
-      self.hover_market_source = nil
       if not is_hand and self._market_source_chips then
         for _, chip in ipairs(self._market_source_chips) do
           if check_btn(chip) then
@@ -6891,7 +6963,7 @@ function AGView:on_mouse_moved(mx, my, ...)
 
       if not is_hand and self._market_cat_chips then
         for _, chip in ipairs(self._market_cat_chips) do
-          if mx >= chip.x and mx <= chip.x + chip.w and my >= chip.y and my <= chip.y + chip.h then
+          if check_btn(chip) then
             self.hover_market_cat = chip.id
             is_hand = true
             break
@@ -6899,9 +6971,9 @@ function AGView:on_mouse_moved(mx, my, ...)
         end
       end
 
-      if not is_hand and self._market_action_btns then
+      if not is_hand and in_clip and self._market_action_btns then
         for _, btn in ipairs(self._market_action_btns) do
-          if mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h then
+          if check_btn(btn) then
             self.hover_market_action = btn.key
             self.hover_market_skill = btn.item and btn.item.id
             is_hand = true
@@ -6910,9 +6982,9 @@ function AGView:on_mouse_moved(mx, my, ...)
         end
       end
 
-      if not is_hand and self._market_rects then
+      if not is_hand and in_clip and self._market_rects then
         for _, r in ipairs(self._market_rects) do
-          if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+          if check_btn(r) then
             self.hover_market_skill = r.id
             is_hand = true
             break
@@ -6927,12 +6999,13 @@ function AGView:on_mouse_moved(mx, my, ...)
   end
 
   -- 3. Full isolation for Usage View
-  self._usage_links_hover = nil
   if self.show_usage_view then
-    local hovering = false
-    if self._usage_links then
+    local hovering = ag_point_in(self._usage_close_rect, mx, my)
+    if hovering then
+      system.set_cursor("hand")
+    elseif self._usage_links then
       for _, link in ipairs(self._usage_links) do
-        if mx >= link.x and mx <= link.x + link.w and my >= link.y and my <= link.y + link.h then
+        if ag_point_in(link, mx, my) then
           self._usage_links_hover = link.url
           system.set_cursor("hand")
           hovering = true
@@ -6944,23 +7017,109 @@ function AGView:on_mouse_moved(mx, my, ...)
     if not hovering then system.set_cursor("arrow") end
     return
   end
-  
-  for _, r in ipairs(self._cloud_ctrl_rects or {}) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-          if r.id == "skill" then self.hover_cloud_skill = true
-          elseif r.id == "tools" then self.hover_cloud_tools = true
-          elseif r.id == "team" then self.hover_cloud_team = true end
-          system.set_cursor("hand")
-          core.redraw = true
-          return
+
+  -- 4. Full isolation for Chat Memory Tree View (must precede background chat/chrome checks!)
+  if self.show_history_tree then
+    self.hover_hist_btn = ag_point_in(self._hist_toggle_rect, mx, my)
+    self.hover_prune_btn = ag_point_in(self._hist_prune_rect, mx, my)
+
+    self.hover_hist_action    = nil
+    self.hover_hist_bough     = nil
+    self.hover_hist_leaf      = nil
+    self.hover_hist_leaf_rect = nil
+    self.hover_hist_node      = nil
+
+    if self._hist_action_rects then
+      for _, r in ipairs(self._hist_action_rects) do
+        if ag_point_in(r, mx, my) then
+          self.hover_hist_action = r.action .. "_" .. r.thread
+          break
+        end
       end
+    end
+
+    local in_tree_canvas = (not self._hist_tree_bottom) or (my < self._hist_tree_bottom)
+    if in_tree_canvas then
+      if self._hist_bough_rects then
+        for _, r in ipairs(self._hist_bough_rects) do
+          if ag_point_in(r, mx, my) then
+            self.hover_hist_bough = r.group
+            break
+          end
+        end
+      end
+
+      if not self.hover_hist_bough and self._hist_leaf_rects then
+        for _, r in ipairs(self._hist_leaf_rects) do
+          if ag_point_in(r, mx, my) then
+            self.hover_hist_leaf      = r.thread
+            self.hover_hist_leaf_rect = r
+            if not self.pinned_hist_item then
+              self._hover_inspector_item = r.conv
+            end
+            break
+          end
+        end
+      end
+
+      if not self.hover_hist_bough and not self.hover_hist_leaf and self._hist_node_rects then
+        for _, r in ipairs(self._hist_node_rects) do
+          if ag_point_in(r, mx, my) then
+            self.hover_hist_node = r.thread or r.id
+            if not self.pinned_hist_item then
+              self._hover_inspector_item = r.conv
+            end
+            break
+          end
+        end
+      end
+    end
+
+    if self.hover_hist_btn or self.hover_prune_btn or self.hover_hist_action
+       or self.hover_hist_bough or self.hover_hist_leaf or self.hover_hist_node then
+      system.set_cursor("hand")
+    else
+      system.set_cursor("arrow")
+    end
+    core.redraw = true
+    return
   end
 
-  self.hover_btn  = nil
-  self.hover_send = false
-  self.hover_attach = false
+  -- 5. Floating popups above chat/composer (Mention Popup & Model Picker)
+  if self:state().mention_suggestions and #self:state().mention_suggestions > 0 and ag_point_in(self._mention_popup_rect, mx, my) then
+    local hand = false
+    for _, r in ipairs(self._mention_item_rects or {}) do
+      if ag_point_in(r, mx, my) then
+        self:state().mention_idx = r.idx
+        hand = true
+        break
+      end
+    end
+    system.set_cursor(hand and "hand" or "arrow")
+    core.redraw = true
+    return
+  end
 
-  -- Mouse drag selection in input
+  if self.show_model_picker and ag_point_in(self._mpicker_popup_rect, mx, my) then
+    local hand = false
+    if self._mpicker_rects then
+      for _, r in ipairs(self._mpicker_rects) do
+        if ag_point_in(r, mx, my) then
+          local m = r.model or (self.model_list and self.model_list[r.idx])
+          if m and not m.limited then
+            self.hover_model_idx = r.idx
+            hand = true
+          end
+          break
+        end
+      end
+    end
+    system.set_cursor(hand and "hand" or "arrow")
+    core.redraw = true
+    return
+  end
+
+  -- 6. Mouse drag selection in input
   if self._dragging_input and self._input_rect then
     local r = self._input_rect
     local raw_input = self:state().input or ""
@@ -6990,293 +7149,158 @@ function AGView:on_mouse_moved(mx, my, ...)
     core.redraw = true
   end
 
-  self.hover_btn = nil
+  local any_hand = false
+
+  for _, r in ipairs(self._cloud_ctrl_rects or {}) do
+    if ag_point_in(r, mx, my) then
+      if r.id == "skill" then self.hover_cloud_skill = true
+      elseif r.id == "tools" then self.hover_cloud_tools = true
+      elseif r.id == "team" then self.hover_cloud_team = true end
+      any_hand = true
+      break
+    end
+  end
+
+  if ag_point_in(self._guardrail_badge_rect, mx, my) then
+    any_hand = true
+  end
+
   if self._quick_action_rects then
     for _, r in ipairs(self._quick_action_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+      if ag_point_in(r, mx, my) then
         self.hover_btn = r.idx
-        system.set_cursor("hand")
+        any_hand = true
         break
       end
     end
   end
 
-  if self._send_rect then
-    local r = self._send_rect
-    self.hover_send = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
+  if ag_point_in(self._send_rect, mx, my) then
+    self.hover_send = true
+    any_hand = true
   end
-  self.hover_queue_run_idx = nil
   if self._queue_run_rects then
     for _, r in ipairs(self._queue_run_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+      if ag_point_in(r, mx, my) then
         self.hover_queue_run_idx = r.idx
-        system.set_cursor("hand")
+        any_hand = true
         break
       end
     end
   end
-  self.hover_queue_del_idx = nil
   if self._queue_del_rects then
     for _, r in ipairs(self._queue_del_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+      if ag_point_in(r, mx, my) then
         self.hover_queue_del_idx = r.idx
-        system.set_cursor("hand")
+        any_hand = true
         break
       end
     end
   end
-  self.hover_attach = false
-  if self._attach_rect then
-    local r = self._attach_rect
-    self.hover_attach = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
+  if ag_point_in(self._attach_rect, mx, my) then
+    self.hover_attach = true
+    any_hand = true
   end
 
-  self.hover_copy_idx = nil
-  if self._copy_rects then
-    for _, r in ipairs(self._copy_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        self.hover_copy_idx = r.idx
-        break
-      end
-    end
-  end
-
-  self.hover_insert_idx = nil
-  if self._insert_rects then
-    for _, r in ipairs(self._insert_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        self.hover_insert_idx = r.idx
-        system.set_cursor("hand")
-        break
-      end
-    end
-  end
-
-  self.hover_starter_idx = nil
-  if self._starter_card_rects then
-    for _, r in ipairs(self._starter_card_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        self.hover_starter_idx = r.idx
-        system.set_cursor("hand")
-        break
-      end
-    end
-  end
-
-  self.hover_link_url = nil
-  if self._link_rects then
-    for _, r in ipairs(self._link_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        self.hover_link_url = r.url
-        system.set_cursor("hand")
-        break
-      end
-    end
-  end
-
-  -- Full isolation for Chat Memory Tree View
-  if self.show_history_tree then
-    self.hover_auto_btn = false
-    self.hover_ro_btn = false
-    self.hover_voice_btn = false
-    self.hover_model_btn = false
-    self.hover_model_idx = nil
-    self.hover_hitl = nil
-    self.hover_link_url = nil
-
-    self.hover_hist_btn = false
-    if self._hist_toggle_rect then
-      local r = self._hist_toggle_rect
-      self.hover_hist_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-    end
-
-    self.hover_prune_btn = false
-    if self._hist_prune_rect then
-      local r = self._hist_prune_rect
-      self.hover_prune_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-    end
-
-    self.hover_hist_action    = nil
-    self.hover_hist_bough     = nil
-    self.hover_hist_leaf      = nil
-    self.hover_hist_leaf_rect = nil
-    self.hover_hist_node      = nil
-
-    if self._hist_action_rects then
-      for _, r in ipairs(self._hist_action_rects) do
-        if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-          self.hover_hist_action = r.action .. "_" .. r.thread
+  local in_chat = (not self._chat_clip_rect) or ag_point_in(self._chat_clip_rect, mx, my)
+  if in_chat then
+    if self._copy_rects then
+      for _, r in ipairs(self._copy_rects) do
+        if ag_point_in(r, mx, my) then
+          self.hover_copy_idx = r.idx
+          any_hand = true
           break
         end
       end
     end
 
-    local in_tree_canvas = (not self._hist_tree_bottom) or (my < self._hist_tree_bottom)
-    if in_tree_canvas then
-      if self._hist_bough_rects then
-        for _, r in ipairs(self._hist_bough_rects) do
-          if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-            self.hover_hist_bough = r.group
-            break
-          end
-        end
-      end
-
-      if not self.hover_hist_bough and self._hist_leaf_rects then
-        for _, r in ipairs(self._hist_leaf_rects) do
-          if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-            self.hover_hist_leaf      = r.thread
-            self.hover_hist_leaf_rect = r
-            if not self.pinned_hist_item then
-              self._hover_inspector_item = r.conv
-            end
-            break
-          end
-        end
-      end
-
-      if not self.hover_hist_bough and not self.hover_hist_leaf and self._hist_node_rects then
-        for _, r in ipairs(self._hist_node_rects) do
-          if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-            self.hover_hist_node = r.thread or r.id
-            if not self.pinned_hist_item then
-              self._hover_inspector_item = r.conv
-            end
-            break
-          end
+    if self._insert_rects then
+      for _, r in ipairs(self._insert_rects) do
+        if ag_point_in(r, mx, my) then
+          self.hover_insert_idx = r.idx
+          any_hand = true
+          break
         end
       end
     end
 
-    if self.hover_hist_btn or self.hover_prune_btn or self.hover_hist_action
-       or self.hover_hist_bough or self.hover_hist_leaf or self.hover_hist_node then
+    if self._starter_card_rects then
+      for _, r in ipairs(self._starter_card_rects) do
+        if ag_point_in(r, mx, my) then
+          self.hover_starter_idx = r.idx
+          any_hand = true
+          break
+        end
+      end
+    end
+
+    if self._link_rects then
+      for _, r in ipairs(self._link_rects) do
+        if ag_point_in(r, mx, my) then
+          self.hover_link_url = r.url
+          any_hand = true
+          break
+        end
+      end
+    end
+
+    if self._hitl_rects then
+      for _, r in ipairs(self._hitl_rects) do
+        if ag_point_in(r, mx, my) then
+          self.hover_hitl = r.val
+          any_hand = true
+          break
+        end
+      end
+    end
+  end
+
+  if ag_point_in(self._ed_auto_rect, mx, my) then self.hover_ed_auto_btn = true; any_hand = true end
+  if ag_point_in(self._auto_rect, mx, my) then self.hover_auto_btn = true; any_hand = true end
+  if ag_point_in(self._ro_rect, mx, my) then self.hover_ro_btn = true; any_hand = true end
+  if ag_point_in(self._voice_rect, mx, my) then self.hover_voice_btn = true; any_hand = true end
+  if ag_point_in(self._model_rect, mx, my) then self.hover_model_btn = true; any_hand = true end
+  if ag_point_in(self._tool_hdr_rect, mx, my) then self._tool_hdr_rect_hov = true; any_hand = true end
+
+  if self._tool_picker_rects then
+    for _, r in ipairs(self._tool_picker_rects) do
+      if ag_point_in(r, mx, my) then
+        self.hover_tool_idx = r.idx
+        any_hand = true
+        break
+      end
+    end
+  end
+
+  if ag_point_in(self._hist_toggle_rect, mx, my) then
+    self.hover_hist_btn = true
+    any_hand = true
+  end
+  if ag_point_in(self._hist_prune_rect, mx, my) then
+    self.hover_prune_btn = true
+    any_hand = true
+  end
+
+  if mx >= self.position.x and mx <= self.position.x + self.size.x
+     and my >= self.position.y and my <= self.position.y + self.size.y then
+    if any_hand then
       system.set_cursor("hand")
+    elseif ag_point_in(self._input_rect, mx, my) then
+      system.set_cursor("ibeam")
     else
       system.set_cursor("arrow")
     end
-    core.redraw = true
-    return
-  end
-
-  -- Model button hover
-  self.hover_model_btn = false
-  self.hover_model_idx = nil
-  self.hover_ed_auto_btn = false
-  self.hover_auto_btn = false
-  self.hover_ro_btn = false
-  self.hover_voice_btn = false
-
-  if self._ed_auto_rect then
-    local r = self._ed_auto_rect
-    self.hover_ed_auto_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-    if self.hover_ed_auto_btn then system.set_cursor("hand") end
-  end
-  if self._auto_rect then
-    local r = self._auto_rect
-    self.hover_auto_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-    if self.hover_auto_btn then system.set_cursor("hand") end
-  end
-  if self._ro_rect then
-    local r = self._ro_rect
-    self.hover_ro_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-    if self.hover_ro_btn then system.set_cursor("hand") end
-  end
-  if self._voice_rect then
-    local r = self._voice_rect
-    self.hover_voice_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-    if self.hover_voice_btn then system.set_cursor("hand") end
-  end
-
-  self.hover_hitl = nil
-  if self._hitl_rects then
-    for _, r in ipairs(self._hitl_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        self.hover_hitl = r.val
-        system.set_cursor("hand")
-        break
-      end
-    end
-  end
-
-  if self._model_rect then
-    local r = self._model_rect
-    self.hover_model_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-  end
-  if self.show_model_picker and self._mpicker_rects then
-    for _, r in ipairs(self._mpicker_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        local m = self.model_list[r.idx]
-        if m and not m.limited then
-          self.hover_model_idx = r.idx
-        end
-        break
-      end
-    end
-  end
-
-  -- Tool header button hover
-  self._tool_hdr_rect_hov = false
-  if self._tool_hdr_rect then
-    local r = self._tool_hdr_rect
-    self._tool_hdr_rect_hov = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-  end
-  -- Tool picker row hover
-  self.hover_tool_idx = nil
-  if self._tool_picker_rects then
-    for _, r in ipairs(self._tool_picker_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        self.hover_tool_idx = r.idx
-        break
-      end
-    end
-  end
-
-  self.hover_hist_btn = false
-  if self._hist_toggle_rect then
-    local r = self._hist_toggle_rect
-    self.hover_hist_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-  end
-
-  self.hover_prune_btn = false
-  if self._hist_prune_rect then
-    local r = self._hist_prune_rect
-    self.hover_prune_btn = (mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h)
-  end
-
-  self.hover_hist_node = nil
-  self.hover_hist_action = nil
-  if self.show_history_tree then
-    if self._hist_action_rects then
-      for _, r in ipairs(self._hist_action_rects) do
-        if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-          self.hover_hist_action = r.action .. "_" .. r.thread
-          system.set_cursor("hand")
-          break
-        end
-      end
-    end
-    if self._hist_node_rects then
-      for _, r in ipairs(self._hist_node_rects) do
-        if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-          self.hover_hist_node = r.id
-          system.set_cursor("hand")
-          break
-        end
-      end
-    end
-  end
-
-  if self.hover_hist_btn or self.hover_prune_btn then
-    system.set_cursor("hand")
   end
 
   -- Only trigger redraw when hover state actually changed (prevents 60fps forced redraws on every mouse move)
   local new_sig = tostring(self.hover_btn) .. tostring(self.hover_send) .. tostring(self.hover_attach)
                   .. tostring(self.hover_hist_node) .. tostring(self.hover_hist_action) .. tostring(self.hover_hist_btn) .. tostring(self.hover_prune_btn)
                   .. tostring(self.hover_model_btn) .. tostring(self.hover_model_idx)
-                  .. tostring(self.hover_copy_idx) .. tostring(self.hover_hitl)
+                  .. tostring(self.hover_copy_idx) .. tostring(self.hover_insert_idx) .. tostring(self.hover_starter_idx) .. tostring(self.hover_hitl)
                   .. tostring(self.hover_link_url)
-                  .. tostring(self.hover_auto_btn) .. tostring(self.hover_ro_btn)
+                  .. tostring(self.hover_ed_auto_btn) .. tostring(self.hover_auto_btn) .. tostring(self.hover_ro_btn) .. tostring(self.hover_voice_btn)
+                  .. tostring(self.hover_queue_run_idx) .. tostring(self.hover_queue_del_idx) .. tostring(self.hover_tool_idx) .. tostring(self._tool_hdr_rect_hov)
+                  .. tostring(self.hover_cloud_skill) .. tostring(self.hover_cloud_tools) .. tostring(self.hover_cloud_team)
                   .. tostring(self._usage_links_hover) .. tostring(self._api_hover_btn)
   if new_sig ~= self._last_hover_sig then
     self._last_hover_sig = new_sig
@@ -8370,6 +8394,7 @@ end
 
 function AGView:on_mouse_pressed(button, mx, my, clicks)
   AGView.super.on_mouse_pressed(self, button, mx, my, clicks)
+  if not self.visible or not self.size or self.size.x <= 1 then return false end
   core.set_active_view(self)
 
   -- Full isolation for Chat Memory Tree View (prevents any background click-through)
@@ -8600,40 +8625,29 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
         core.redraw = true
         return true
       end
-    end
-    return true
-  end
-  
-  if button == "left" then
-    if self._form_rects then
-      for _, r in ipairs(self._form_rects) do
-        if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-          if r.type == "toggle" then
-            self.skill_state[r.id] = not self.skill_state[r.id]
-            core.redraw = true
-            return
-          elseif r.type == "file" then
-            core.command_view:enter("File Path for " .. r.id, {
-              submit = function(path)
-                self.skill_state[r.id] = path
-                core.redraw = true
-              end
-            })
-            return
-          elseif r.type == "text" then
-            core.command_view:enter("Value for " .. r.id, {
-              submit = function(text)
-                self.skill_state[r.id] = text
-                core.redraw = true
-              end
-            })
-            return
+      if self._usage_links then
+        for _, link in ipairs(self._usage_links) do
+          if ag_point_in(link, mx, my) then
+            if system.open_url then
+              system.open_url(link.url)
+            elseif PLATFORM == "Windows" then
+              system.exec("start \"\" \"" .. link.url .. "\"")
+            elseif PLATFORM == "Mac OS X" then
+              system.exec("open \"" .. link.url .. "\"")
+            else
+              system.exec("xdg-open \"" .. link.url .. "\"")
+            end
+            return true
           end
         end
       end
     end
+    return true
+  end
 
-    if self.show_skills_modal then
+  -- 3. Full isolation for Skills Modal (must precede _form_rects and block all mouse buttons)
+  if self.show_skills_modal then
+    if button ~= "left" then return true end
       -- 0. Active Tool Configuration Sheet clicks
       if self.active_tool_config then
         local function check_btn(btn)
@@ -9059,45 +9073,62 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
       return true
     end
 
-    -- Guardrail badge click toggle (only when no modal/tree overlay is open)
-    if self._guardrail_badge_rect then
-      local r = self._guardrail_badge_rect
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        if core.guardrails and core.guardrails.circuit_tripped then
-          core.guardrails.reset_circuit_breaker()
-        else
-          command.perform("guardrails:toggle-plugin-dev-mode")
+    -- 4. Mention popup overlay (above chat & composer)
+    if self:state().mention_suggestions and #self:state().mention_suggestions > 0 and ag_point_in(self._mention_popup_rect, mx, my) then
+      if button == "left" then
+        for _, r in ipairs(self._mention_item_rects or {}) do
+          if ag_point_in(r, mx, my) then
+            local choice = r.item
+            if type(choice) == "table" and choice.type == "dir" then
+              self:state().input = (self:state().input or ""):gsub("@[^%s]*$", "@" .. choice.full_path)
+              self:_update_mentions()
+            else
+              local path = type(choice) == "table" and choice.full_path or choice
+              self:state().input = (self:state().input or ""):gsub("@[^%s]*$", "@" .. path .. " ")
+              self:state().mention_suggestions = nil
+            end
+            self:state().cursor = #(self:state().input or "")
+            self:state().select_anchor = nil
+            core.redraw = true
+            return true
+          end
         end
-        core.redraw = true
+      end
+      return true
+    end
+
+    -- 5. Model picker overlay (drawn last on top of chat & composer)
+    if self.show_model_picker then
+      if ag_point_in(self._mpicker_popup_rect, mx, my) then
+        if button == "left" and self._mpicker_rects then
+          for _, r in ipairs(self._mpicker_rects) do
+            if ag_point_in(r, mx, my) then
+              local m = r.model or (self.model_list and self.model_list[r.idx])
+              if m and not m.limited then
+                self:_set_active_model(m.name)
+                if (config.ai_sidebar.active_tool or "agy") == "cloud_api" then
+                  local prov = m.name:match("^([^/]+)/")
+                  if prov then
+                    local tc = self:_tool_cfg("cloud_api")
+                    tc.active_provider = prov
+                    self:_sync_model_list()
+                  end
+                end
+                self.show_model_picker = false
+                self:state().has_session = false  -- reset session so next prompt doesn't inherit old model's -c
+                core.log("AI Sidebar: switched to model '" .. m.name .. "'")
+              end
+              core.redraw = true
+              return true
+            end
+          end
+        end
         return true
       end
-    end
-
-    if self.hover_cloud_tools then
-      self.enable_tools = not self.enable_tools
+      self.show_model_picker = false
       core.redraw = true
-      return
+      return true
     end
-    
-    if self.hover_cloud_skill then
-      self.show_skills_modal = true
-      self:fetch_marketplace()
-      core.redraw = true
-      return
-    end
-    
-    if self.hover_cloud_team then
-      self:_launch_team_builder()
-      return
-    end
-
-    if self.hover_hist_btn then
-      self.show_history_tree = not self.show_history_tree
-      if self.show_history_tree then self:fetch_history() end
-      core.redraw = true
-      return
-    end
-  end
 
 
   -- Right-click: Linux shell style instant paste into input box
@@ -9149,119 +9180,38 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
 
   if button ~= "left" then return false end
 
-  -- Starter card clicks in empty state
-  if self._starter_card_rects then
-    for _, r in ipairs(self._starter_card_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        self:submit(r.prompt)
-        return true
-      end
+  -- Header / Chrome controls (hit-tested directly by rect)
+  if ag_point_in(self._guardrail_badge_rect, mx, my) then
+    if core.guardrails and core.guardrails.circuit_tripped then
+      core.guardrails.reset_circuit_breaker()
+    else
+      command.perform("guardrails:toggle-plugin-dev-mode")
     end
+    core.redraw = true
+    return true
   end
 
-  -- Apply / Insert button clicks on code blocks
-  if self._insert_rects then
-    for _, r in ipairs(self._insert_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        local doc = nil
-        if core.active_view and core.active_view.doc then
-          doc = core.active_view.doc
-        elseif core.root_view and core.root_view.root_node then
-          local function find_doc(n)
-            if not n then return nil end
-            if n.type == "leaf" and n.active_view and n.active_view.doc then
-              return n.active_view.doc
-            end
-            if n.a then local d = find_doc(n.a); if d then return d end end
-            if n.b then local d = find_doc(n.b); if d then return d end end
-            return nil
-          end
-          doc = find_doc(core.root_view.root_node)
-        end
-
-        if doc then
-          doc:insert(doc:get_selection(), r.text)
-          self.copy_flash_idx = r.idx
-          core.log("Applied code snippet directly into editor document.")
-          core.redraw = true
-        else
-          system.set_clipboard(r.text)
-          self.copy_flash_idx = r.idx
-          core.log("No open document found — snippet copied to clipboard.")
-          core.redraw = true
-        end
-        return true
+  for _, r in ipairs(self._cloud_ctrl_rects or {}) do
+    if ag_point_in(r, mx, my) then
+      if r.id == "tools" then
+        self.enable_tools = not self.enable_tools
+        core.redraw = true
+      elseif r.id == "skill" then
+        self.show_skills_modal = true
+        self:fetch_marketplace()
+        core.redraw = true
+      elseif r.id == "team" then
+        self:_launch_team_builder()
       end
-    end
-  end
-
-  -- Model picker button
-  if self._model_rect then
-    local r = self._model_rect
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      self.show_model_picker = not self.show_model_picker
-      if self.show_model_picker and #self.model_list == 0 then
-        self:fetch_models()
-      end
-      core.redraw = true
       return true
     end
   end
 
-  if self._ed_auto_rect then
-    local r = self._ed_auto_rect
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      config.ai_sidebar.no_editor_auto = not config.ai_sidebar.no_editor_auto
-      if config.ai_sidebar.no_editor_auto then
-        core.log("AI Sidebar: Editor Agentic Automation STOPPED (tools & MCP remain active).")
-      else
-        core.log("AI Sidebar: Editor Agentic Automation ENABLED.")
-      end
-      core.redraw = true
-      return true
-    end
-  end
-
-  if self._auto_rect then
-    local r = self._auto_rect
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      config.ai_sidebar.autopilot = not config.ai_sidebar.autopilot
-      core.redraw = true
-      return true
-    end
-  end
-
-  if self._ro_rect then
-    local r = self._ro_rect
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      config.ai_sidebar.read_only = not config.ai_sidebar.read_only
-      core.redraw = true
-      return true
-    end
-  end
-
-  if self._voice_rect then
-    local r = self._voice_rect
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      self:toggle_voice()
-      core.redraw = true
-      return true
-    end
-  end
-
-  if self._hitl_rects and self:state().status == "running" then
-    for _, r in ipairs(self._hitl_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        if self:state().process then
-          pcall(function() self:state().process:write(r.val .. "\r\n") end)
-          -- Append the user's choice to the chat so they see what they did
-          self:_add_session("user", r.val)
-          self:state().scroll_to_bottom = true
-          core.redraw = true
-        end
-        return true
-      end
-    end
+  if ag_point_in(self._hist_toggle_rect, mx, my) then
+    self.show_history_tree = not self.show_history_tree
+    if self.show_history_tree then self:fetch_history() end
+    core.redraw = true
+    return true
   end
 
   if self.add_btn_rect then
@@ -9274,17 +9224,17 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
   end
 
   -- Message Queue buttons (Run Instantly / Remove) — hit-test bounds directly
-  if button == "left" and self._queue_run_rects then
+  if self._queue_run_rects then
     for _, r in ipairs(self._queue_run_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+      if ag_point_in(r, mx, my) then
         self:_run_queued_now(self:state(), r.idx)
         return true
       end
     end
   end
-  if button == "left" and self._queue_del_rects then
+  if self._queue_del_rects then
     for _, r in ipairs(self._queue_del_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+      if ag_point_in(r, mx, my) then
         self:_remove_queued_message(self:state(), r.idx)
         return true
       end
@@ -9292,69 +9242,64 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
   end
 
   -- Check if clicked inside input
-  if self._input_rect then
+  if ag_point_in(self._input_rect, mx, my) then
     local r = self._input_rect
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      local raw_input = self:state().input or ""
-      local visual_lines = self._visual_lines or wrap_input_lines(raw_input, style.font, r.w - 16 * SCALE)
-      local lh = r.lh or (style.font:get_height() + 3 * SCALE)
-      local scroll_offset = self._input_scroll_offset or 0
-      local line_idx = math.floor((my - (r.y + 8 * SCALE) + scroll_offset) / lh) + 1
-      line_idx = math.max(1, math.min(#visual_lines, line_idx))
+    local raw_input = self:state().input or ""
+    local visual_lines = self._visual_lines or wrap_input_lines(raw_input, style.font, r.w - 16 * SCALE)
+    local lh = r.lh or (style.font:get_height() + 3 * SCALE)
+    local scroll_offset = self._input_scroll_offset or 0
+    local line_idx = math.floor((my - (r.y + 8 * SCALE) + scroll_offset) / lh) + 1
+    line_idx = math.max(1, math.min(#visual_lines, line_idx))
 
-      local target_line_info = visual_lines[line_idx]
-      local target_line_str = target_line_info and target_line_info.text or ""
-      local click_x = mx - (r.x + 8 * SCALE)
-      local best_col = 0
-      local min_dist = math.abs(click_x)
-      local i = 0
-      while i < #target_line_str do
-        local next_i = utf8_next(target_line_str, i)
-        local char_w = style.font:get_width(target_line_str:sub(1, next_i))
-        local dist = math.abs(char_w - click_x)
-        if dist < min_dist then
-          min_dist = dist
-          best_col = next_i
-        end
-        i = next_i
+    local target_line_info = visual_lines[line_idx]
+    local target_line_str = target_line_info and target_line_info.text or ""
+    local click_x = mx - (r.x + 8 * SCALE)
+    local best_col = 0
+    local min_dist = math.abs(click_x)
+    local i = 0
+    while i < #target_line_str do
+      local next_i = utf8_next(target_line_str, i)
+      local char_w = style.font:get_width(target_line_str:sub(1, next_i))
+      local dist = math.abs(char_w - click_x)
+      if dist < min_dist then
+        min_dist = dist
+        best_col = next_i
       end
-      local clicked_byte = get_cursor_byte_from_visual(visual_lines, line_idx, best_col)
-
-      if clicks == 2 then
-        -- Double click: select word
-        local w_from, w_to = find_word_boundaries(raw_input, clicked_byte)
-        self:state().select_anchor = w_from
-        self:state().cursor = w_to
-        self._dragging_input = false
-      elseif clicks == 3 then
-        -- Triple click: select all
-        self:state().select_anchor = 0
-        self:state().cursor = #raw_input
-        self._dragging_input = false
-      else
-        -- Single click
-        self:state().cursor = clicked_byte
-        self:state().select_anchor = clicked_byte
-        self._dragging_input = true
-      end
-
-      core.redraw = true
-      return true
+      i = next_i
     end
+    local clicked_byte = get_cursor_byte_from_visual(visual_lines, line_idx, best_col)
+
+    if clicks == 2 then
+      -- Double click: select word
+      local w_from, w_to = find_word_boundaries(raw_input, clicked_byte)
+      self:state().select_anchor = w_from
+      self:state().cursor = w_to
+      self._dragging_input = false
+    elseif clicks == 3 then
+      -- Triple click: select all
+      self:state().select_anchor = 0
+      self:state().cursor = #raw_input
+      self._dragging_input = false
+    else
+      -- Single click
+      self:state().cursor = clicked_byte
+      self:state().select_anchor = clicked_byte
+      self._dragging_input = true
+    end
+
+    core.redraw = true
+    return true
   end
-  if self.close_btn_rect then
-    local r = self.close_btn_rect
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      if self:state().process then pcall(function() graceful_kill(self:state().process) end) end
-      if self:state().tmpfile then pcall(os.remove, self:state().tmpfile) end
-      table.remove(self.chats, self.active_idx)
-      if self.active_idx > #self.chats then self.active_idx = #self.chats end
-      core.redraw = true
-      return true
-    end
+  if ag_point_in(self.close_btn_rect, mx, my) then
+    if self:state().process then pcall(function() graceful_kill(self:state().process) end) end
+    if self:state().tmpfile then pcall(os.remove, self:state().tmpfile) end
+    table.remove(self.chats, self.active_idx)
+    if self.active_idx > #self.chats then self.active_idx = #self.chats end
+    core.redraw = true
+    return true
   end
   for _, r in ipairs(self.tab_stop_rects or {}) do
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+    if ag_point_in(r, mx, my) then
       local c = self.chats[r.idx]
       if c and c.process then
         self:_stop_tab(c, "\n\n[Stopped by user]")
@@ -9365,15 +9310,15 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
   end
 
   for _, r in ipairs(self.tab_rects or {}) do
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+    if ag_point_in(r, mx, my) then
       self.active_idx = r.idx
-      
+
       -- Restore the tool method used by this specific tab
       if self:state().tool_id then
         config.ai_sidebar.active_tool = self:state().tool_id
         self:_sync_model_list()
       end
-      
+
       core.redraw = true
       return true
     end
@@ -9382,7 +9327,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
   -- Tool picker row selection
   if self._tool_picker_rects then
     for _, r in ipairs(self._tool_picker_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+      if ag_point_in(r, mx, my) then
         if r.is_add then
           -- "+" custom tool: prompt for binary path
           core.command_view:enter("Enter custom tool binary path (e.g. C:\\path\\to\\tool.exe)", {
@@ -9396,7 +9341,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
                 table.insert(config.ai_sidebar.detected_list, entry)
                 table.insert(config.ai_sidebar.custom_tools or {}, entry)
                 config.ai_sidebar.active_tool = id
-                
+
                 -- Force model list for custom tool
                 self.tool_model_lists[id] = { { name = "Default", limited = false } }
                 self.model_list = self.tool_model_lists[id]
@@ -9409,10 +9354,9 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
           local det = config.ai_sidebar.detected_list
           local selected = det[r.idx]
           if selected then
-            local prev_id = config.ai_sidebar.active_tool
             config.ai_sidebar.active_tool = selected.id
-              self:state().tool_id = selected.id
-            
+            self:state().tool_id = selected.id
+
             -- Sync model list from cache (or trigger fetch)
             local id = selected.id
             if self.tool_model_lists[id] and #self.tool_model_lists[id] > 0 then
@@ -9430,88 +9374,53 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     end
   end
 
-  -- Model picker row selection
-  if self.show_model_picker and self._mpicker_rects then
-    for _, r in ipairs(self._mpicker_rects) do
-      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-        local m = r.model or (self.model_list and self.model_list[r.idx])
-        if m and not m.limited then
-          self:_set_active_model(m.name)
-          if (config.ai_sidebar.active_tool or "agy") == "cloud_api" then
-            local prov = m.name:match("^([^/]+)/")
-            if prov then
-              local tc = self:_tool_cfg("cloud_api")
-              tc.active_provider = prov
-              self:_sync_model_list()
-            end
-          end
-          self.show_model_picker = false
-          self:state().has_session = false  -- reset session so next prompt doesn't inherit old model's -c
-          core.log("AI Sidebar: switched to model '" .. m.name .. "'")
-        end
-        core.redraw = true
-        return true
-      end
+  -- Composer / footer controls
+  if ag_point_in(self._model_rect, mx, my) then
+    self.show_model_picker = not self.show_model_picker
+    if self.show_model_picker and #self.model_list == 0 then
+      self:fetch_models()
     end
-  end
-
-  -- Close picker if clicking elsewhere
-  if self.show_model_picker then
-    self.show_model_picker = false
     core.redraw = true
+    return true
   end
 
-  -- Quick action pill
-  if self.hover_btn then
-    local act = config.antigravity.actions[self.hover_btn]
-    if act then self:submit(act.prompt) return true end
-  end
-
-  -- Copy button click
-  if self.hover_copy_idx and self._copy_rects then
-    for _, r in ipairs(self._copy_rects) do
-      if r.idx == self.hover_copy_idx then
-        system.set_clipboard(r.text)
-        self.copy_flash_idx = r.idx
-        core.add_thread(function()
-          coroutine.yield(1)
-          if self.copy_flash_idx == r.idx then self.copy_flash_idx = nil; core.redraw = true end
-        end)
-        core.redraw = true
-        return true
-      end
+  if ag_point_in(self._ed_auto_rect, mx, my) then
+    config.ai_sidebar.no_editor_auto = not config.ai_sidebar.no_editor_auto
+    if config.ai_sidebar.no_editor_auto then
+      core.log("AI Sidebar: Editor Agentic Automation STOPPED (tools & MCP remain active).")
+    else
+      core.log("AI Sidebar: Editor Agentic Automation ENABLED.")
     end
+    core.redraw = true
+    return true
   end
 
-  -- Markdown link click
-  if button == "left" and self.hover_link_url then
-    local url = self.hover_link_url
-    if url:match("^file:///(.+)") then
-      local path = url:match("^file:///(.+)")
-      path = path:gsub("/", PATHSEP)
-      local info = system.get_file_info(path)
-      if info then
-        core.root_view:open_doc(core.open_doc(path))
-        return true
-      end
-    elseif url:match("^https?://") then
-      if system.open_url then
-        system.open_url(url)
-      elseif PLATFORM == "Windows" then
-        system.exec("start \"\" \"" .. url .. "\"")
-      end
-      return true
-    end
+  if ag_point_in(self._auto_rect, mx, my) then
+    config.ai_sidebar.autopilot = not config.ai_sidebar.autopilot
+    core.redraw = true
+    return true
+  end
+
+  if ag_point_in(self._ro_rect, mx, my) then
+    config.ai_sidebar.read_only = not config.ai_sidebar.read_only
+    core.redraw = true
+    return true
+  end
+
+  if ag_point_in(self._voice_rect, mx, my) then
+    self:toggle_voice()
+    core.redraw = true
+    return true
   end
 
   -- Attachment button
-  if self.hover_attach then
+  if ag_point_in(self._attach_rect, mx, my) then
     self:open_artifacts_popup()
     return true
   end
 
   -- Send/Stop button
-  if self.hover_send then
+  if ag_point_in(self._send_rect, mx, my) then
     if self:state().process or self:state().status == "running" then
       self:_stop_tab(self:state(), "\n\n[Stopped by user]")
     else
@@ -9525,111 +9434,158 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     return true
   end
 
+  -- Quick action pill
+  if self._quick_action_rects then
+    for _, r in ipairs(self._quick_action_rects) do
+      if ag_point_in(r, mx, my) then
+        local act = config.antigravity.actions[r.idx]
+        if act then self:submit(act.prompt) end
+        return true
+      end
+    end
+  end
+
+  -- Dynamic skill form controls
+  if self._form_rects then
+    for _, r in ipairs(self._form_rects) do
+      if ag_point_in(r, mx, my) then
+        if r.type == "toggle" then
+          self.skill_state[r.id] = not self.skill_state[r.id]
+          core.redraw = true
+          return true
+        elseif r.type == "file" then
+          core.command_view:enter("File Path for " .. r.id, {
+            submit = function(path)
+              self.skill_state[r.id] = path
+              core.redraw = true
+            end
+          })
+          return true
+        elseif r.type == "text" then
+          core.command_view:enter("Value for " .. r.id, {
+            submit = function(text)
+              self.skill_state[r.id] = text
+              core.redraw = true
+            end
+          })
+          return true
+        end
+      end
+    end
+  end
+
+  -- Scrolled chat body items (gated inside _chat_clip_rect)
+  local in_chat = (not self._chat_clip_rect) or ag_point_in(self._chat_clip_rect, mx, my)
+  if in_chat then
+    if self._hitl_rects and self:state().status == "running" then
+      for _, r in ipairs(self._hitl_rects) do
+        if ag_point_in(r, mx, my) then
+          if self:state().process then
+            pcall(function() self:state().process:write(r.val .. "\r\n") end)
+            self:_add_session("user", r.val)
+            self:state().scroll_to_bottom = true
+            core.redraw = true
+          end
+          return true
+        end
+      end
+    end
+
+    -- Starter card clicks in empty state
+    if self._starter_card_rects then
+      for _, r in ipairs(self._starter_card_rects) do
+        if ag_point_in(r, mx, my) then
+          self:submit(r.prompt)
+          return true
+        end
+      end
+    end
+
+    -- Apply / Insert button clicks on code blocks
+    if self._insert_rects then
+      for _, r in ipairs(self._insert_rects) do
+        if ag_point_in(r, mx, my) then
+          local doc = nil
+          if core.active_view and core.active_view.doc then
+            doc = core.active_view.doc
+          elseif core.root_view and core.root_view.root_node then
+            local function find_doc(n)
+              if not n then return nil end
+              if n.type == "leaf" and n.active_view and n.active_view.doc then
+                return n.active_view.doc
+              end
+              if n.a then local d = find_doc(n.a); if d then return d end end
+              if n.b then local d = find_doc(n.b); if d then return d end end
+              return nil
+            end
+            doc = find_doc(core.root_view.root_node)
+          end
+
+          if doc then
+            doc:insert(doc:get_selection(), r.text)
+            self.copy_flash_idx = r.idx
+            core.log("Applied code snippet directly into editor document.")
+            core.redraw = true
+          else
+            system.set_clipboard(r.text)
+            self.copy_flash_idx = r.idx
+            core.log("No open document found — snippet copied to clipboard.")
+            core.redraw = true
+          end
+          return true
+        end
+      end
+    end
+
+    -- Copy button click
+    if self._copy_rects then
+      for _, r in ipairs(self._copy_rects) do
+        if ag_point_in(r, mx, my) then
+          system.set_clipboard(r.text)
+          self.copy_flash_idx = r.idx
+          core.add_thread(function()
+            coroutine.yield(1)
+            if self.copy_flash_idx == r.idx then self.copy_flash_idx = nil; core.redraw = true end
+          end)
+          core.redraw = true
+          return true
+        end
+      end
+    end
+
+    -- Markdown link click
+    if self._link_rects then
+      for _, r in ipairs(self._link_rects) do
+        if ag_point_in(r, mx, my) then
+          local url = r.url
+          if url:match("^file:///(.+)") then
+            local path = url:match("^file:///(.+)")
+            path = path:gsub("/", PATHSEP)
+            local info = system.get_file_info(path)
+            if info then
+              core.root_view:open_doc(core.open_doc(path))
+              return true
+            end
+          elseif url:match("^https?://") then
+            if system.open_url then
+              system.open_url(url)
+            elseif PLATFORM == "Windows" then
+              system.exec("start \"\" \"" .. url .. "\"")
+            end
+            return true
+          end
+        end
+      end
+    end
+  end
+
   return false
 end
 
 function AGView:on_mouse_released(button, mx, my)
   AGView.super.on_mouse_released(self, button, mx, my)
-  
-  if self.show_api_view then
-    local cx, cy, cw, ch = 0, 0, 0, 0
-    if self._api_close_rect then
-      cx, cy, cw, ch = self._api_close_rect.x, self._api_close_rect.y, self._api_close_rect.w, self._api_close_rect.h
-    end
-    if mx >= cx and mx <= cx + cw and my >= cy and my <= cy + ch then
-      self.show_api_view = false
-      core.redraw = true
-      return true
-    end
-    if self._api_btns then
-      for _, btn in ipairs(self._api_btns) do
-        if mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h then
-          if btn.action == "Delete" then
-            -- run delete command
-            local bridge = USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py"
-            core.add_thread(function()
-              local p = process.start({ resolve_python_bin(), bridge, "--provider", btn.p, "--delete-key" })
-              if p then
-                while p:running() do coroutine.yield(0.1) end
-              end
-              if btn.p and btn.p:match("^MCP::") then
-                local srv_name = btn.p:match("^MCP::([^:]+)")
-                if srv_name and self.tool_health_map then self.tool_health_map[srv_name] = nil end
-                self:reload_tools_and_skills(true)
-              end
-              self:submit("/api") -- refresh
-            end)
-          elseif btn.action == "URL/Key" or btn.action == "Edit" or btn.action == "Set Key" then
-              self:_prompt_for_api_key(btn.p)
-          elseif btn.action == "Use" then
-            -- Set provider as active by picking its first model
-            local chosen_model = nil
-            if self.tool_model_lists and self.tool_model_lists["cloud_api"] then
-              for _, m in ipairs(self.tool_model_lists["cloud_api"]) do
-                if m.name:match("^" .. btn.p .. "[/\\]") then
-                  chosen_model = m.name
-                  break
-                end
-              end
-            end
-            if not chosen_model then
-              local defaults = {
-                groq      = "groq/qwen/qwen3.8-27b",
-                gemini    = "gemini/gemini-2.5-flash",
-                nvidia    = "nvidia/nvidia/nemotron-3.5-bolt-e4b",
-                openai    = "openai/gpt-4o",
-                anthropic = "anthropic/claude-3-7-sonnet-20250219",
-                ollama    = "ollama/mistral-large-3:675b",
-                omniroute = "omniroute/default",
-              }
-              chosen_model = defaults[btn.p] or (btn.p .. "/default")
-            end
-            config.ai_sidebar.active_tool = "cloud_api"
-            local tc = self:_tool_cfg("cloud_api")
-            tc.active_provider = btn.p
-            tc.selected_model = chosen_model
-            config.antigravity.selected_model = chosen_model
-            self:_sync_model_list()
-            self:state().has_session = false
-            self.show_api_view = false
-            core.log("AI Sidebar: Switched to " .. btn.p:upper() .. " (" .. chosen_model .. ")")
-            core.redraw = true
-          else
-            -- set key
-            self:_prompt_for_api_key(btn.p)
-          end
-          return true
-        end
-      end
-    end
-    return true
-  end
 
-  if self.show_usage_view then
-    local cx, cy, cw, ch = 0, 0, 0, 0
-    if self._usage_close_rect then
-      cx, cy, cw, ch = self._usage_close_rect.x, self._usage_close_rect.y, self._usage_close_rect.w, self._usage_close_rect.h
-    end
-    if mx >= cx and mx <= cx + cw and my >= cy and my <= cy + ch then
-      self.show_usage_view = false
-      core.redraw = true
-      return true
-    end
-    if self._usage_links then
-      for _, link in ipairs(self._usage_links) do
-        if mx >= link.x and mx <= link.x + link.w and my >= link.y and my <= link.y + link.h then
-          if PLATFORM == "Windows" then
-            system.exec("start \"\" \"" .. link.url .. "\"")
-          elseif PLATFORM == "Mac OS X" then
-            system.exec("open \"" .. link.url .. "\"")
-          else
-            system.exec("xdg-open \"" .. link.url .. "\"")
-          end
-          return true
-        end
-      end
-    end
-    -- Prevent clicks from bleeding through to chat if usage view is open
+  if self.show_history_tree or self.show_api_view or self.show_usage_view or self.show_skills_modal then
     return true
   end
 
@@ -9639,29 +9595,34 @@ function AGView:on_mouse_released(button, mx, my)
       self:state().select_anchor = nil
     end
     core.redraw = true
+    return true
   end
+  return false
 end
 
 function AGView:on_mouse_wheel(dy)
+  if not self.visible or not self.size or self.size.x <= 1 then return false end
   if self.show_skills_modal then
-      if self.active_skill_preview then
-        self.preview_scroll_y = math.max(0, math.min(self.preview_max_scroll or 0, (self.preview_scroll_y or 0) - dy * 45 * SCALE))
-      else
-        self.market_scroll_y = math.max(0, math.min(self.market_max_scroll or 0, (self.market_scroll_y or 0) - dy * 45 * SCALE))
-      end
+    if self.active_tool_config then
+      return true
+    elseif self.active_skill_preview then
+      self.preview_scroll_y = math.max(0, math.min(self.preview_max_scroll or 0, (self.preview_scroll_y or 0) - dy * 45 * SCALE))
+    else
+      self.market_scroll_y = math.max(0, math.min(self.market_max_scroll or 0, (self.market_scroll_y or 0) - dy * 45 * SCALE))
+    end
   elseif self.show_api_view then
     local item_h = style.font:get_height() + 10 * SCALE
     self.api_scroll_y = math.max(0, math.min(self.api_max_scroll or 0, (self.api_scroll_y or 0) - dy * item_h * 2))
   elseif self.show_usage_view then
     local item_h = style.code_font:get_height()
     self.usage_scroll_y = math.max(0, math.min(self.usage_max_scroll or 0, (self.usage_scroll_y or 0) - dy * item_h * 3))
+  elseif self.show_history_tree then
+    local item_h = 36 * SCALE
+    self.history_scroll_y = math.max(0, math.min(self.history_max_scroll or 0, (self.history_scroll_y or 0) - dy * item_h))
   elseif self.show_model_picker then
     local mf = style.font
     local item_h = mf:get_height() + 4 * SCALE
     self.model_scroll_y = math.max(0, math.min(self.model_max_scroll or 0, (self.model_scroll_y or 0) - dy * item_h))
-  elseif self.show_history_tree then
-    local item_h = 36 * SCALE
-    self.history_scroll_y = math.max(0, math.min(self.history_max_scroll or 0, (self.history_scroll_y or 0) - dy * item_h))
   else
     self:state().scroll_y = math.max(0, math.min(self:state().max_scroll, self:state().scroll_y - dy * (style.font:get_height() + 2 * SCALE) * 3))
   end
@@ -9862,7 +9823,18 @@ command.add(nil, {
     local ai_is_active = node and (node.active_view == instance)
     
     if ai_is_active then
-      -- Toggle OFF: close everything in the sidebar
+      -- Toggle OFF: close everything in the sidebar and reset transient modals
+      instance.show_skills_modal = false
+      instance.show_api_view = false
+      instance.show_usage_view = false
+      instance.show_history_tree = false
+      instance.show_model_picker = false
+      instance.active_skill_preview = nil
+      instance.active_tool_config = nil
+      instance._dragging_input = false
+      if instance:state() then
+        instance:state().mention_suggestions = nil
+      end
       for i = #node.views, 1, -1 do
         node:close_view(core.root_view.root_node, node.views[i])
       end
@@ -10666,6 +10638,22 @@ end
   function AGView:draw_skills_modal(x, y, w, h)
     local P = get_palette()
     local pad = 12 * SCALE
+
+    -- Clear transient hitboxes each frame so early loading/error returns leave no stale rects
+    self._market_rects = {}
+    self._market_action_btns = {}
+    self._market_clip_rect = nil
+    self._market_clear_filters_btn = nil
+    self._market_prev_btn = nil
+    self._market_next_btn = nil
+    self._market_search_clear_btn = nil
+    self._preview_modal_rect = nil
+    self._preview_close_btn = nil
+    self._preview_cancel_btn = nil
+    self._preview_config_btn = nil
+    self._preview_install_btn = nil
+    self._preview_uninstall_btn = nil
+    self._preview_repo_btn = nil
     
     -- Backdrop overlay
     renderer.draw_rect(x, y, w, h, {0, 0, 0, 220})
@@ -11362,6 +11350,9 @@ end
         is_inst = self.installed_skills_map and self.installed_skills_map[skill.id]
       end
       
+      self._preview_install_btn = nil
+      self._preview_uninstall_btn = nil
+      self._preview_config_btn = nil
       if is_inst then
         if self.show_tools_tab then
           local cfg_txt = "⚙️ Configure"
@@ -11570,20 +11561,43 @@ end
 -- ============================================================================
 local RootView = require "core.rootview"
 
+local function active_ag_modal_at(x, y)
+  local ag = rawget(_G, "AG_INSTANCE")
+  if not ag or not ag.visible or not ag.size or ag.size.x <= 24 * SCALE then return nil end
+  if not (ag.show_skills_modal or ag.show_api_view or ag.show_usage_view) then return nil end
+  if core.active_view == core.command_view then return nil end
+  if x < ag.position.x or x > ag.position.x + ag.size.x or y < ag.position.y or y > ag.position.y + ag.size.y then
+    return nil
+  end
+  return ag
+end
+
 local old_root_pressed = RootView.on_mouse_pressed
 function RootView:on_mouse_pressed(button, x, y, clicks, ...)
-  local ag = rawget(_G, "AG_INSTANCE")
-  if ag and (ag.show_skills_modal or ag.show_api_view or ag.show_usage_view) then
+  local ag = active_ag_modal_at(x, y)
+  if ag then
     ag:on_mouse_pressed(button, x, y, clicks)
     return true -- intercept!
   end
   return old_root_pressed(self, button, x, y, clicks, ...)
 end
 
+local old_root_released = RootView.on_mouse_released
+function RootView:on_mouse_released(button, x, y, ...)
+  local ag = active_ag_modal_at(x, y)
+  if ag then
+    ag:on_mouse_released(button, x, y)
+    return true
+  end
+  if old_root_released then
+    return old_root_released(self, button, x, y, ...)
+  end
+end
+
 local old_root_moved = RootView.on_mouse_moved
 function RootView:on_mouse_moved(x, y, dx, dy)
-  local ag = rawget(_G, "AG_INSTANCE")
-  if ag and (ag.show_skills_modal or ag.show_api_view or ag.show_usage_view) then
+  local ag = active_ag_modal_at(x, y)
+  if ag then
     ag:on_mouse_moved(x, y, dx, dy)
     return true
   end
@@ -11592,8 +11606,8 @@ end
 
 local old_root_wheel = RootView.on_mouse_wheel
 function RootView:on_mouse_wheel(y, x, dx, dy, ...)
-  local ag = rawget(_G, "AG_INSTANCE")
-  if ag and (ag.show_skills_modal or ag.show_api_view or ag.show_usage_view) then
+  local ag = active_ag_modal_at(self.mouse.x, self.mouse.y)
+  if ag then
     ag:on_mouse_wheel(y)
     return true
   end

@@ -1763,29 +1763,56 @@ function MongoDBExplorerView:build_tree_rows()
   end
 end
 
+function MongoDBExplorerView:hit_test_button(px, py)
+  if not self.buttons then return nil end
+  for i = #self.buttons, 1, -1 do
+    local btn = self.buttons[i]
+    if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
+      return btn
+    end
+  end
+  return nil
+end
+
+function MongoDBExplorerView:hit_test_row(px, py)
+  local header_bottom = self.position.y + self:get_header_height()
+  local footer_top = self.position.y + self.size.y - self:get_footer_height()
+  if px < self.position.x or px > self.position.x + self.size.x or py < header_bottom or py > footer_top then
+    return nil
+  end
+  local item_h = self:get_item_height()
+  local start_y = header_bottom + math.floor(2 * SCALE) - self.scroll.y
+  for i, row in ipairs(self.tree_rows) do
+    local item_y = start_y + (i - 1) * item_h
+    if py >= item_y and py <= item_y + item_h then
+      return row
+    end
+  end
+  return nil
+end
+
 function MongoDBExplorerView:on_mouse_moved(px, py, dx, dy)
   MongoDBExplorerView.super.on_mouse_moved(self, px, py, dx, dy)
   self.hovered_item = nil
+  self.hovered_btn = self:hit_test_button(px, py)
+  if self.hovered_btn then
+    return
+  end
+  self.hovered_item = self:hit_test_row(px, py)
+end
+
+function MongoDBExplorerView:on_mouse_left()
+  if MongoDBExplorerView.super.on_mouse_left then
+    MongoDBExplorerView.super.on_mouse_left(self)
+  end
+  self.hovered_item = nil
   self.hovered_btn = nil
+end
 
-  for _, btn in ipairs(self.buttons) do
-    if px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
-      self.hovered_btn = btn
-      return
-    end
-  end
-
-  local item_h = self:get_item_height()
-  local header_h = self:get_header_height()
-  local start_y = self.position.y + header_h - self.scroll.y
-
-  for i, row in ipairs(self.tree_rows) do
-    local item_y = start_y + (i - 1) * item_h
-    if px >= self.position.x and px <= self.position.x + self.size.x and py >= item_y and py <= item_y + item_h then
-      self.hovered_item = row
-      return
-    end
-  end
+function MongoDBExplorerView:on_mouse_wheel(...)
+  self.hovered_item = nil
+  self.hovered_btn = nil
+  return MongoDBExplorerView.super.on_mouse_wheel(self, ...)
 end
 
 function MongoDBExplorerView:on_mouse_pressed(button, px, py, clicks)
@@ -1793,9 +1820,11 @@ function MongoDBExplorerView:on_mouse_pressed(button, px, py, clicks)
     return true
   end
 
+  local hit_row = self:hit_test_row(px, py)
+
   if button == "right" then
-    if self.hovered_item then
-      store.selected_node = self.hovered_item
+    if hit_row then
+      store.selected_node = hit_row
       core.redraw = true
       local ok, menu = pcall(require, "plugins.contextmenu")
       if ok and menu and menu.show then
@@ -1803,21 +1832,19 @@ function MongoDBExplorerView:on_mouse_pressed(button, px, py, clicks)
         return true
       end
     end
+    return true
   end
 
   if button == "left" then
-    if self.hovered_btn then
-      if self.hovered_btn.action then self.hovered_btn.action() end
+    local hit_btn = self:hit_test_button(px, py)
+    if hit_btn then
+      if hit_btn.action then hit_btn.action() end
       return true
     end
 
-    -- Check Search Box Click
-    local pad_x = math.floor(style.padding.x * 0.8)
-    local header_h = self:get_header_height()
-    local search_y = self.position.y + header_h - style.font:get_height() - math.floor(12 * SCALE)
-    local search_w = self.size.x - pad_x * 2
-
-    if px >= self.position.x + pad_x and px <= self.position.x + pad_x + search_w and py >= search_y and py <= search_y + style.font:get_height() + math.floor(8 * SCALE) then
+    -- Check Search Box Click (exact rendered rect)
+    local sr = self.search_box_rect
+    if sr and px >= sr.x and px <= sr.x + sr.w and py >= sr.y and py <= sr.y + sr.h then
       self.filter_active = true
       core.command_view:enter("Filter Explorer (Type query or press Enter)", {
         text = self.filter_text,
@@ -1838,8 +1865,14 @@ function MongoDBExplorerView:on_mouse_pressed(button, px, py, clicks)
       return true
     end
 
-    if self.hovered_item then
-      local row = self.hovered_item
+    local header_bottom = self.position.y + self:get_header_height()
+    local footer_top = self.position.y + self.size.y - self:get_footer_height()
+    if py < header_bottom or py > footer_top then
+      return true
+    end
+
+    if hit_row then
+      local row = hit_row
       store.selected_node = row
 
       if row.type == "connection" then
@@ -1955,6 +1988,7 @@ function MongoDBExplorerView:draw()
   local search_box_y = y + title_h + math.floor(2 * SCALE)
   local search_box_w = w - pad * 2
   local search_box_h = font:get_height() + math.floor(6 * SCALE)
+  self.search_box_rect = { x = x + pad, y = search_box_y, w = search_box_w, h = search_box_h }
 
   renderer.draw_rect(x + pad, search_box_y, search_box_w, search_box_h, pal.search_bg)
   renderer.draw_rect(x + pad, search_box_y, search_box_w, 1 * SCALE, self.filter_active and pal.accent or pal.search_border)
@@ -2030,7 +2064,18 @@ function MongoDBExplorerView:draw()
 
   -- 2. Scrollable Tree List
   local footer_h = self:get_footer_height()
-  core.push_clip_rect(x, y + header_h, w, h - header_h - footer_h)
+  local list_top = y + header_h
+  local list_bot = y + h - footer_h
+  local function add_clipped_row_btn(btn)
+    local by1 = math.max(list_top, btn.y)
+    local by2 = math.min(list_bot, btn.y + btn.h)
+    if by2 > by1 then
+      btn.y = by1
+      btn.h = by2 - by1
+      table.insert(self.buttons, btn)
+    end
+  end
+  core.push_clip_rect(x, list_top, w, h - header_h - footer_h)
   local row_y = y + header_h + math.floor(2 * SCALE) - self.scroll.y
   local step_x = math.floor(14 * SCALE)
 
@@ -2132,7 +2177,7 @@ function MongoDBExplorerView:draw()
           renderer.draw_rect(inline_x, by, 1 * SCALE, bh, is_b_hover and pal.accent or pal.btn_border)
           renderer.draw_rect(inline_x + bw - 1 * SCALE, by, 1 * SCALE, bh, is_b_hover and pal.accent or pal.btn_border)
           renderer.draw_text(font, btn_txt, inline_x + math.floor(3 * SCALE), text_y, is_b_hover and pal.btn_hover_text or pal.accent)
-          table.insert(self.buttons, {
+          add_clipped_row_btn({
             id = "row_add_col_" .. row.label,
             x = inline_x, y = by, w = bw, h = bh,
             action = function()
@@ -2190,7 +2235,7 @@ function MongoDBExplorerView:draw()
           renderer.draw_rect(inline_x, by, 1 * SCALE, bh, is_a_hover and pal.accent or pal.btn_border)
           renderer.draw_rect(inline_x + add_w - 1 * SCALE, by, 1 * SCALE, bh, is_a_hover and pal.accent or pal.btn_border)
           renderer.draw_text(font, add_txt, inline_x + math.floor(3 * SCALE), text_y, is_a_hover and pal.btn_hover_text or pal.accent)
-          table.insert(self.buttons, {
+          add_clipped_row_btn({
             id = "row_add_doc_" .. row.label,
             x = inline_x, y = by, w = add_w, h = bh,
             action = function()
@@ -2208,7 +2253,7 @@ function MongoDBExplorerView:draw()
           local is_v_hover = self.hovered_btn and self.hovered_btn.id == ("row_view_doc_" .. row.label)
           renderer.draw_rect(inline_x, by, view_w, bh, is_v_hover and pal.btn_hover or pal.btn_bg)
           renderer.draw_text(font, view_txt, inline_x + math.floor(3 * SCALE), text_y, is_v_hover and pal.btn_hover_text or pal.text)
-          table.insert(self.buttons, {
+          add_clipped_row_btn({
             id = "row_view_doc_" .. row.label,
             x = inline_x, y = by, w = view_w, h = bh,
             action = function()
@@ -2226,7 +2271,7 @@ function MongoDBExplorerView:draw()
           local is_d_hover = self.hovered_btn and self.hovered_btn.id == ("row_drop_col_" .. row.label)
           renderer.draw_rect(inline_x, by, drop_w, bh, is_d_hover and pal.status_error or pal.btn_bg)
           renderer.draw_text(font, drop_txt, inline_x + math.floor(3 * SCALE), text_y, is_d_hover and pal.btn_hover_text or pal.status_error)
-          table.insert(self.buttons, {
+          add_clipped_row_btn({
             id = "row_drop_col_" .. row.label,
             x = inline_x, y = by, w = drop_w, h = bh,
             action = function()
@@ -2268,7 +2313,7 @@ function MongoDBExplorerView:draw()
           renderer.draw_rect(inline_x, by, 1 * SCALE, bh, is_ed_hover and pal.accent or pal.btn_border)
           renderer.draw_rect(inline_x + edit_w - 1 * SCALE, by, 1 * SCALE, bh, is_ed_hover and pal.accent or pal.btn_border)
           renderer.draw_text(font, edit_txt, inline_x + math.floor(3 * SCALE), text_y, is_ed_hover and pal.btn_hover_text or pal.accent)
-          table.insert(self.buttons, {
+          add_clipped_row_btn({
             id = "row_ed_doc_" .. tostring(row.label),
             x = inline_x, y = by, w = edit_w, h = bh,
             action = function()
@@ -2285,7 +2330,7 @@ function MongoDBExplorerView:draw()
           local is_del_hover = self.hovered_btn and self.hovered_btn.id == ("row_del_doc_" .. tostring(row.label))
           renderer.draw_rect(inline_x, by, del_w, bh, is_del_hover and pal.status_error or pal.btn_bg)
           renderer.draw_text(font, del_txt, inline_x + math.floor(3 * SCALE), text_y, is_del_hover and pal.btn_hover_text or pal.status_error)
-          table.insert(self.buttons, {
+          add_clipped_row_btn({
             id = "row_del_doc_" .. tostring(row.label),
             x = inline_x, y = by, w = del_w, h = bh,
             action = function()
@@ -3293,15 +3338,17 @@ end
 
 local old_docview_on_mouse_moved = DocView.on_mouse_moved
 function DocView:on_mouse_moved(x, y, dx, dy)
-  if self.mongo_btn_rects then
+  if self.mongo_btn_rects and not self.mouse_selecting then
     local r = self.mongo_btn_rects
-    if x >= r.bx and x <= (r.bx + r.bw) and y >= r.by and y <= (r.by + r.bh) then
+    if x >= r.bx - 3 and x <= (r.bx + r.bw + 3) and y >= r.by - 3 and y <= (r.by + r.bh + 3) then
       self.cursor = "arrow"
       local prev_hover = self.mongo_hover_btn
-      if x <= (r.table_rect.x + r.table_rect.w) then
+      if x >= r.table_rect.x and x <= (r.table_rect.x + r.table_rect.w) and y >= r.table_rect.y and y <= (r.table_rect.y + r.table_rect.h) then
         self.mongo_hover_btn = "table"
-      else
+      elseif x >= r.json_rect.x and x <= (r.json_rect.x + r.json_rect.w) and y >= r.json_rect.y and y <= (r.json_rect.y + r.json_rect.h) then
         self.mongo_hover_btn = "json"
+      else
+        self.mongo_hover_btn = nil
       end
       if self.mongo_hover_btn ~= prev_hover then core.redraw = true end
       return
@@ -3317,16 +3364,19 @@ end
 
 local old_docview_on_mouse_pressed = DocView.on_mouse_pressed
 function DocView:on_mouse_pressed(button, x, y, clicks)
-  if button == "left" and self.mongo_btn_rects then
+  if self.mongo_btn_rects then
     local r = self.mongo_btn_rects
-    if x >= r.table_rect.x and x <= (r.table_rect.x + r.table_rect.w) and y >= r.table_rect.y and y <= (r.table_rect.y + r.table_rect.h) then
-      if self.doc and self.doc.mongo_view_mode ~= "table" then
-        command.perform("mongodb_explorer:toggle-table-json-view")
-      end
-      return true
-    elseif x >= r.json_rect.x and x <= (r.json_rect.x + r.json_rect.w) and y >= r.json_rect.y and y <= (r.json_rect.y + r.json_rect.h) then
-      if self.doc and self.doc.mongo_view_mode == "table" then
-        command.perform("mongodb_explorer:toggle-table-json-view")
+    if x >= r.bx - 3 and x <= (r.bx + r.bw + 3) and y >= r.by - 3 and y <= (r.by + r.bh + 3) then
+      if button == "left" then
+        if x >= r.table_rect.x and x <= (r.table_rect.x + r.table_rect.w) and y >= r.table_rect.y and y <= (r.table_rect.y + r.table_rect.h) then
+          if self.doc and self.doc.mongo_view_mode ~= "table" then
+            command.perform("mongodb_explorer:toggle-table-json-view")
+          end
+        elseif x >= r.json_rect.x and x <= (r.json_rect.x + r.json_rect.w) and y >= r.json_rect.y and y <= (r.json_rect.y + r.json_rect.h) then
+          if self.doc and self.doc.mongo_view_mode == "table" then
+            command.perform("mongodb_explorer:toggle-table-json-view")
+          end
+        end
       end
       return true
     end

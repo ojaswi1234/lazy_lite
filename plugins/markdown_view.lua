@@ -292,12 +292,20 @@ function MarkdownView:draw()
         local img_w = img_data.w * scale
         if img_w > current_max_content_w then current_max_content_w = img_w end
         
-        -- Make the image clickable so the user can see it in full resolution
-        table.insert(self.links, {
-          x = start_x, y = start_y, 
-          w = img_w, h = img_data.h * scale, 
-          url = img_url
-        })
+        -- Make the image clickable only within visible view bounds
+        local vx1, vy1 = self.position.x, self.position.y
+        local vx2, vy2 = vx1 + self.size.x, vy1 + self.size.y
+        local lx1 = math.max(vx1, start_x)
+        local ly1 = math.max(vy1, start_y)
+        local lx2 = math.min(vx2, start_x + img_w)
+        local ly2 = math.min(vy2, start_y + img_data.h * scale)
+        if lx2 > lx1 and ly2 > ly1 then
+          table.insert(self.links, {
+            x = lx1, y = ly1,
+            w = lx2 - lx1, h = ly2 - ly1,
+            url = img_url
+          })
+        end
         
         for _, r in ipairs(img_data.rects) do
           local color = {r[4], r[5], r[6], 255}
@@ -330,10 +338,17 @@ function MarkdownView:draw()
         }
         
         local cx = start_x
+        local vx1, vy1 = self.position.x, self.position.y
+        local vx2, vy2 = vx1 + self.size.x, vy1 + self.size.y
+        local ch = self.fonts.normal:get_height()
         for _, c in ipairs(controls) do
           local cw = self.fonts.normal:get_width(c.label)
           renderer.draw_text(self.fonts.normal, c.label, cx, y, style.accent)
-          table.insert(self.buttons, { x = cx, y = y, w = cw, h = self.fonts.normal:get_height(), action = c.action })
+          local bx1, by1 = math.max(vx1, cx), math.max(vy1, y)
+          local bx2, by2 = math.min(vx2, cx + cw), math.min(vy2, y + ch)
+          if bx2 > bx1 and by2 > by1 then
+            table.insert(self.buttons, { x = bx1, y = by1, w = bx2 - bx1, h = by2 - by1, action = c.action })
+          end
           cx = cx + cw + 15
         end
         y = y + self.fonts.normal:get_height() + 10
@@ -410,6 +425,14 @@ function MarkdownView:draw()
 end
 
 function MarkdownView:on_mouse_pressed(button, x, y, clicks)
+  if x < self.position.x or x > self.position.x + self.size.x
+     or y < self.position.y or y > self.position.y + self.size.y then
+    return false
+  end
+  if MarkdownView.super.on_mouse_pressed(self, button, x, y, clicks) then
+    return true
+  end
+
   if button == "left" and self.buttons then
     for _, btn in ipairs(self.buttons) do
       if x >= btn.x and x < btn.x + btn.w and y >= btn.y and y < btn.y + btn.h then
@@ -441,7 +464,7 @@ function MarkdownView:on_mouse_pressed(button, x, y, clicks)
       end
     end
   end
-  return MarkdownView.super.on_mouse_pressed(self, button, x, y, clicks)
+  return true
 end
 
 function MarkdownView:on_mouse_wheel(dy, x, y)
@@ -465,18 +488,20 @@ function MarkdownView:on_mouse_wheel(dy, x, y)
 end
 
 function MarkdownView:on_mouse_moved(x, y, dx, dy)
+  if x < self.position.x or x > self.position.x + self.size.x
+     or y < self.position.y or y > self.position.y + self.size.y then
+    self.mouse_x = nil
+    self.mouse_y = nil
+    self.cursor = "arrow"
+    return
+  end
   self.mouse_x = x
   self.mouse_y = y
-  return MarkdownView.super.on_mouse_moved(self, x, y, dx, dy)
-end
-
-function MarkdownView:update()
-  MarkdownView.super.update(self)
-  if not self.mouse_x then return end
-  
-  local x, y = self.mouse_x, self.mouse_y
+  if MarkdownView.super.on_mouse_moved(self, x, y, dx, dy) then
+    self.cursor = "arrow"
+    return true
+  end
   local hovering_link = false
-  
   if self.buttons then
     for _, btn in ipairs(self.buttons) do
       if x >= btn.x and x < btn.x + btn.w and y >= btn.y and y < btn.y + btn.h then
@@ -485,7 +510,6 @@ function MarkdownView:update()
       end
     end
   end
-  
   if not hovering_link and self.links then
     for _, link in ipairs(self.links) do
       if x >= link.x and x < link.x + link.w and y >= link.y and y < link.y + link.h then
@@ -494,13 +518,24 @@ function MarkdownView:update()
       end
     end
   end
-  
   if hovering_link then
     self.cursor = "hand"
     core.request_cursor("hand")
   else
     self.cursor = "arrow"
+    core.request_cursor("arrow")
   end
+  return true
+end
+
+function MarkdownView:on_mouse_left()
+  self.mouse_x = nil
+  self.mouse_y = nil
+  self.cursor = "arrow"
+end
+
+function MarkdownView:update()
+  MarkdownView.super.update(self)
 end
 
 command.add("core.docview", {

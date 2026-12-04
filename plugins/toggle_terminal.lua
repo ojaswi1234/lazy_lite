@@ -863,6 +863,7 @@ function TermView:draw()
   local is_pm_active = self:state() and self:state().shell.is_port_manager
   
   -- TERMINAL Tab
+  local clip_right = x + max_tabs_w
   local term_txt = "TERMINAL"
   local term_w = style.font:get_width(term_txt) + 20 * SCALE
   local fg_text = (style.mossy and style.mossy.terminal_text) or style.text
@@ -871,9 +872,10 @@ function TermView:draw()
   if not is_pm_active then
     renderer.draw_rect(tx, y + hdr_h - 2 * SCALE, term_w, 2 * SCALE, style.accent or {common.color("#A9DC76")})
   end
-  self.terminal_tab_rect = { x = tx, y = y, w = term_w, h = hdr_h }
+  local term_rw = math.min(tx + term_w, clip_right) - tx
+  self.terminal_tab_rect = (term_rw > 0) and { x = tx, y = y, w = term_rw, h = hdr_h } or nil
   tx = tx + term_w
-  
+
   -- PORTS Tab
   local ports_txt = "PORT MANAGER"
   local ports_w = style.font:get_width(ports_txt) + 20 * SCALE
@@ -882,7 +884,8 @@ function TermView:draw()
   if is_pm_active then
     renderer.draw_rect(tx, y + hdr_h - 2 * SCALE, ports_w, 2 * SCALE, style.accent or {common.color("#A9DC76")})
   end
-  self.ports_tab_rect = { x = tx, y = y, w = ports_w, h = hdr_h }
+  local ports_rw = math.min(tx + ports_w, clip_right) - tx
+  self.ports_tab_rect = (ports_rw > 0) and { x = tx, y = y, w = ports_rw, h = hdr_h } or nil
   tx = tx + ports_w + 10 * SCALE
 
   -- Draw vertical separator
@@ -918,6 +921,7 @@ function TermView:draw()
   local out_h   = out_bot - out_top
   
   if self:state() and self:state().shell.is_port_manager then
+    for _, sess in ipairs(self.sessions) do sess.tab_rect = nil end
     self:draw_port_manager(x, out_top, w, out_h)
     core.pop_clip_rect()
     return
@@ -1225,6 +1229,9 @@ end
 
 function TermView:draw_port_manager(x, y, w, h)
   local s = self:state()
+  s.port_buttons = {}
+  s.checkbox_rects = {}
+  s.select_all_btn_rect = nil
   local cx, cy = x + 20 * SCALE, y + 20 * SCALE
   
   -- Header
@@ -1328,37 +1335,45 @@ function TermView:draw_port_manager(x, y, w, h)
   
   s.port_buttons = {}
   s.checkbox_rects = {}
-  
+
   local lh = 30 * SCALE
-  local max_scroll = math.max(0, #s.filtered_ports * lh - (h - cy - 20*SCALE))
+  local list_top = cy
+  local list_bot = y + h
+  local max_scroll = math.max(0, #s.filtered_ports * lh - math.max(0, list_bot - list_top - 20 * SCALE))
   s.scroll_y = math.min(math.max(0, s.scroll_y or 0), max_scroll)
-  
-  core.push_clip_rect(x, cy, w, h - (cy - y))
-  local item_y = cy - s.scroll_y
-  
+
+  core.push_clip_rect(x, list_top, w, math.max(0, list_bot - list_top))
+  local item_y = list_top - s.scroll_y
+
   for i, p in ipairs(s.filtered_ports) do
-    if item_y + lh > cy and item_y < y + h then
+    if item_y + lh > list_top and item_y < list_bot then
       -- Checkbox
       local cb_size = 14*SCALE
       local cb_y = item_y + math.floor((lh - cb_size)/2)
-      table.insert(s.checkbox_rects, { x = c_check, y = cb_y, w = cb_size, h = cb_size, pid = p.pid })
+      local cby1, cby2 = math.max(list_top, cb_y), math.min(list_bot, cb_y + cb_size)
+      if cby2 > cby1 then
+        table.insert(s.checkbox_rects, { x = c_check, y = cby1, w = cb_size, h = cby2 - cby1, pid = p.pid })
+      end
       renderer.draw_rect(c_check, cb_y, cb_size, cb_size, style.dim)
       if s.selected_ports and s.selected_ports[p.pid] then
         renderer.draw_rect(c_check + 2*SCALE, cb_y + 2*SCALE, cb_size - 4*SCALE, cb_size - 4*SCALE, style.accent or {common.color "#E67E80"})
       end
-      
+
       renderer.draw_text(style.font, tostring(p.port), c_port, item_y, style.text)
       renderer.draw_text(style.font, tostring(p.name), c_name, item_y, style.text)
       renderer.draw_text(style.font, tostring(p.pid), c_pid, item_y, style.dim)
-      
+
       -- Kill button
       local btn_w = style.font:get_width("KILL") + 16*SCALE
       local btn_h = 20*SCALE
       local btn_x = c_act
       local btn_y = item_y + math.floor((lh - btn_h)/2)
-      
-      table.insert(s.port_buttons, { x = btn_x, y = btn_y, w = btn_w, h = btn_h, pid = p.pid, pids = p.pids, port = p.port })
-      
+
+      local bty1, bty2 = math.max(list_top, btn_y), math.min(list_bot, btn_y + btn_h)
+      if bty2 > bty1 then
+        table.insert(s.port_buttons, { x = btn_x, y = bty1, w = btn_w, h = bty2 - bty1, pid = p.pid, pids = p.pids, port = p.port })
+      end
+
       renderer.draw_rect(btn_x, btn_y, btn_w, btn_h, {common.color "#FB4934"})
       renderer.draw_text(style.font, "KILL", btn_x + 8*SCALE, btn_y + math.floor((btn_h - style.font:get_height())/2), _COLOR_CACHE_2)
     end
@@ -1587,9 +1602,125 @@ end
 
 
 function TermView:on_mouse_pressed(button, x, y, clicks)
-  if button == "left" then
-    local s = self:state()
-    if s and s.shell.is_port_manager then
+  local hdr_h = 26 * SCALE
+  local out_top = self.position.y + hdr_h + 3 * SCALE
+  local s = self:state()
+
+  -- 1. Header bar controls (right buttons checked BEFORE tabs so right-side icons win)
+  if y >= self.position.y and y <= self.position.y + hdr_h then
+    if button == "left" then
+      if self.right_btns then
+        for _, b in ipairs(self.right_btns) do
+          if x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
+            if b.name == "hide" then
+              command.perform("terminal:toggle")
+            elseif b.name == "sidebar" then
+              self.show_sidebar = not (self.show_sidebar ~= false)
+              core.redraw = true
+            elseif b.name == "maximize" then
+              command.perform("terminal:fullscreen")
+            elseif b.name == "trash" then
+              if self:state().proc then pcall(function() self:state().proc:kill() end) end
+              for i, sess_idx in ipairs(self.split_indices) do
+                if sess_idx == self.active_idx then table.remove(self.split_indices, i) break end
+              end
+              table.remove(self.sessions, self.active_idx)
+              for i, sess_idx in ipairs(self.split_indices) do
+                if sess_idx > self.active_idx then self.split_indices[i] = sess_idx - 1 end
+              end
+              if #self.split_indices == 0 then
+                if #self.sessions > 0 then self.split_indices = {1} self.active_idx = 1
+                else command.perform("terminal:toggle") end
+              else self.active_idx = self.split_indices[#self.split_indices] end
+            elseif b.name == "add" then
+              core.command_view:enter("Select Shell to Open", {
+                submit = function(text, item)
+                  self:add_session(item.shell)
+                  self.split_indices = { #self.sessions }
+                  self.active_idx = #self.sessions
+                  core.redraw = true
+                end,
+                suggest = function(text)
+                  local res = {}
+                  for i, sh in ipairs(shells) do
+                    table.insert(res, { text = sh.name, shell = sh })
+                  end
+                  return res
+                end
+              })
+            elseif b.name == "split" then
+              core.command_view:enter("Select Shell to Split", {
+                submit = function(text, item)
+                  self:add_session(item.shell)
+                  table.insert(self.split_indices, #self.sessions)
+                  self.active_idx = #self.sessions
+                  core.redraw = true
+                end,
+                suggest = function(text)
+                  local res = {}
+                  for i, sh in ipairs(shells) do
+                    table.insert(res, { text = sh.name, shell = sh })
+                  end
+                  return res
+                end
+              })
+            elseif b.name == "dropdown" then
+              core.command_view:enter("Switch Terminal", {
+                submit = function(text, item)
+                  self.active_idx = item.idx
+                  core.redraw = true
+                end,
+                suggest = function(text)
+                  local res = {}
+                  for i, sess in ipairs(self.sessions) do
+                    if not sess.shell.is_port_manager then
+                      table.insert(res, { text = tostring(i) .. ": " .. sess.shell.name, idx = i })
+                    end
+                  end
+                  return res
+                end
+              })
+            end
+            core.redraw = true
+            return true
+          end
+        end
+      end
+
+      if self.terminal_tab_rect then
+        local r = self.terminal_tab_rect
+        if x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then
+          if s and s.shell.is_port_manager then
+            local found = false
+            for i, sess in ipairs(self.sessions) do
+              if not sess.shell.is_port_manager then self.active_idx = i; found = true; break end
+            end
+            if not found then self:add_session(shells[1]) end
+          end
+          core.redraw = true
+          return true
+        end
+      end
+
+      if self.ports_tab_rect then
+        local r = self.ports_tab_rect
+        if x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then
+          local found = false
+          for i, sess in ipairs(self.sessions) do
+            if sess.shell.is_port_manager then self.active_idx = i; found = true; break end
+          end
+          if not found then self:add_session({ name = "Port Manager", is_port_manager = true }) end
+          core.redraw = true
+          return true
+        end
+      end
+    end
+    return true
+  end
+
+  -- 2. Port Manager view (always consumes clicks inside body so nothing bleeds to terminal)
+  if s and s.shell.is_port_manager then
+    if button == "left" then
       if s.refresh_btn_rect then
         local r = s.refresh_btn_rect
         if x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then
@@ -1656,11 +1787,11 @@ function TermView:on_mouse_pressed(button, x, y, clicks)
           end
         end
       end
-      -- Fall through allows focus/clicking inside the terminal input logic if needed
     end
+    return true
+  end
 
-    local hdr_h = 26 * SCALE
-    local out_top = self.position.y + hdr_h + 3 * SCALE
+  if button == "left" then
     if y > out_top then
       local right_w = 0
       if self.show_sidebar ~= false then
@@ -1711,152 +1842,12 @@ function TermView:on_mouse_pressed(button, x, y, clicks)
         return true
       end
     end
-    if self.terminal_tab_rect then
-      local r = self.terminal_tab_rect
-      if x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then
-        if s and s.shell.is_port_manager then
-          local found = false
-          for i, sess in ipairs(self.sessions) do
-            if not sess.shell.is_port_manager then self.active_idx = i; found = true; break end
-          end
-          if not found then self:add_session(shells[1]) end
-        end
-        core.redraw = true
-        return true
-      end
-    end
-    
-    if self.ports_tab_rect then
-      local r = self.ports_tab_rect
-      if x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then
-        local found = false
-        for i, sess in ipairs(self.sessions) do
-          if sess.shell.is_port_manager then self.active_idx = i; found = true; break end
-        end
-        if not found then self:add_session({ name = "Port Manager", is_port_manager = true }) end
-        core.redraw = true
-        return true
-      end
-    end
-
-    for i, sess in ipairs(self.sessions) do
-      if sess.tab_rect then
-        local r = sess.tab_rect
-        if x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then
-          -- Check if clicked session is already in the active split view
-          local found_in_split = false
-          for split_col, s_idx in ipairs(self.split_indices) do
-            if s_idx == i then found_in_split = true break end
-          end
-          
-          -- If it's a hidden session, swap it into the currently active split column!
-          if not found_in_split then
-             for split_col, s_idx in ipairs(self.split_indices) do
-               if s_idx == self.active_idx then
-                 self.split_indices[split_col] = i
-                 break
-               end
-             end
-          end
-          
-          local swapped = false
-          for split_col, s_idx in ipairs(self.split_indices) do
-            if s_idx == self.active_idx then
-              self.split_indices[split_col] = i
-              swapped = true
-              break
-            end
-          end
-          if not swapped then self.split_indices[1] = i end
-          self.active_idx = i
-          core.redraw = true
-          return true
-        end
-      end
-    end
-
-    if self.right_btns then
-      for _, b in ipairs(self.right_btns) do
-        if x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
-          if b.name == "hide" then
-            command.perform("terminal:toggle")
-          elseif b.name == "sidebar" then
-            self.show_sidebar = not (self.show_sidebar ~= false)
-            core.redraw = true
-          elseif b.name == "maximize" then
-            command.perform("terminal:fullscreen")
-          elseif b.name == "trash" then
-            if self:state().proc then pcall(function() self:state().proc:kill() end) end
-            for i, sess_idx in ipairs(self.split_indices) do
-              if sess_idx == self.active_idx then table.remove(self.split_indices, i) break end
-            end
-            table.remove(self.sessions, self.active_idx)
-            for i, sess_idx in ipairs(self.split_indices) do
-              if sess_idx > self.active_idx then self.split_indices[i] = sess_idx - 1 end
-            end
-            if #self.split_indices == 0 then
-              if #self.sessions > 0 then self.split_indices = {1} self.active_idx = 1
-              else command.perform("terminal:toggle") end
-            else self.active_idx = self.split_indices[#self.split_indices] end
-          elseif b.name == "add" then
-            core.command_view:enter("Select Shell to Open", {
-              submit = function(text, item)
-                self:add_session(item.shell)
-                self.split_indices = { #self.sessions }
-                self.active_idx = #self.sessions
-                core.redraw = true
-              end,
-              suggest = function(text)
-                local res = {}
-                for i, sh in ipairs(shells) do
-                  table.insert(res, { text = sh.name, shell = sh })
-                end
-                return res
-              end
-            })
-          elseif b.name == "split" then
-            core.command_view:enter("Select Shell to Split", {
-              submit = function(text, item)
-                self:add_session(item.shell)
-                table.insert(self.split_indices, #self.sessions)
-                self.active_idx = #self.sessions
-                core.redraw = true
-              end,
-              suggest = function(text)
-                local res = {}
-                for i, sh in ipairs(shells) do
-                  table.insert(res, { text = sh.name, shell = sh })
-                end
-                return res
-              end
-            })
-          elseif b.name == "dropdown" then
-            core.command_view:enter("Switch Terminal", {
-              submit = function(text, item)
-                self.active_idx = item.idx
-                core.redraw = true
-              end,
-              suggest = function(text)
-                local res = {}
-                for i, sess in ipairs(self.sessions) do
-                  if not sess.shell.is_port_manager then 
-                    table.insert(res, { text = tostring(i) .. ": " .. sess.shell.name, idx = i }) 
-                  end
-                end
-                return res
-              end
-            })
-          end
-          core.redraw = true
-          return true
-        end
-      end
-    end
+    return true
   elseif button == "right" then
     command.perform("terminal:paste")
     return true
   end
-  return false
+  return true
 end
 
 
@@ -1879,7 +1870,7 @@ function TermView:on_mouse_moved(x, y, dx, dy)
     local hov_btn = nil
     if self.right_btns then
       for _, b in ipairs(self.right_btns) do
-        if x >= b.x and x <= b.x + b.w then
+        if x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
           hov_btn = b.name
           break
         end
@@ -1902,12 +1893,29 @@ function TermView:on_mouse_moved(x, y, dx, dy)
     end
     self.cursor = "arrow"
     core.request_cursor("arrow")
-    return false
+    return true
   else
     if self.hovered_btn then
       self.hovered_btn = nil
       core.redraw = true
     end
+  end
+
+  local st = self:state()
+  if st and st.shell.is_port_manager then
+    local hand = false
+    local function in_r(r) return r and x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h end
+    if in_r(st.refresh_btn_rect) or in_r(st.kill_sel_btn_rect) or in_r(st.pf_btn_rect) or in_r(st.select_all_btn_rect) then
+      hand = true
+    else
+      for _, r in ipairs(st.checkbox_rects or {}) do if in_r(r) then hand = true; break end end
+      if not hand then
+        for _, r in ipairs(st.port_buttons or {}) do if in_r(r) then hand = true; break end end
+      end
+    end
+    self.cursor = hand and "hand" or "arrow"
+    core.request_cursor(self.cursor)
+    return true
   end
 
   if y > out_top then
@@ -1924,21 +1932,17 @@ function TermView:on_mouse_moved(x, y, dx, dy)
         end
         if num_terms > 1 then right_w = max_w end
       end
-      if self:state() and self:state().shell.is_port_manager then right_w = 0 end
-      
+
       local available_w = self.size.x - right_w
-      
       if right_w > 0 and x - self.position.x > available_w then
-        -- Let fall through to sidebar click handler
+        self.cursor = "hand"
+        core.request_cursor("hand")
+        return true
       else
-        local col_w = math.floor(available_w / #self.split_indices)
-        local col_idx = math.floor((x - self.position.x) / col_w) + 1
-        col_idx = common.clamp(col_idx, 1, #self.split_indices)
-        -- Only change focus if we actually want focus-follows-mouse, but usually click is better.
-        -- self.active_idx = self.split_indices[col_idx] 
-        -- core.redraw = true
-  
-        local url = self:get_url_at(x, y)
+        local col_w = math.floor(available_w / math.max(1, #self.split_indices))
+        local col_idx = common.clamp(math.floor((x - self.position.x) / math.max(1, col_w)) + 1, 1, #self.split_indices)
+        local target_sess = self.sessions[self.split_indices[col_idx]]
+        local url = self:get_url_at(x, y, target_sess)
         if url then
           self.cursor = "hand"
           core.request_cursor("hand")
@@ -1946,16 +1950,17 @@ function TermView:on_mouse_moved(x, y, dx, dy)
           self.cursor = "ibeam"
           core.request_cursor("ibeam")
         end
-        return false
+        return true
       end
     end
-  return false
+  return true
 end
 
 function TermView:on_mouse_released(button, x, y)
   if button == "left" then
     self.dragging_selection = false
   end
+  return true
 end
 
 function TermView:on_mouse_left()
@@ -1970,8 +1975,9 @@ end
 
 function TermView:on_mouse_wheel(dy, dx)
   local s = self:state()
-  if s.is_port_manager then
+  if s and s.shell and s.shell.is_port_manager then
     s.scroll_y = math.max(0, (s.scroll_y or 0) - dy * 40)
+    core.redraw = true
     return true
   end
 

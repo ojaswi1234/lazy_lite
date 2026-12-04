@@ -199,6 +199,7 @@ function GitTimelineView:new()
   self.tabs = {"Commits", "Issues", "PRs"}
   self.active_tab = 1
   self.tab_rects = {}
+  self.commit_rects = {}
   
   -- GH issues state
   self.gh_items = {{}, {}}
@@ -619,6 +620,7 @@ function GitTimelineView:draw()
   renderer.draw_rect(x, tab_y, w, tab_h, bg)
   
   self.tab_rects = {}
+  self.commit_rects = {}
   local tx = x + 4*SCALE
   for i, label in ipairs(self.tabs) do
     local is_active = (i == self.active_tab)
@@ -642,6 +644,8 @@ function GitTimelineView:draw()
 
   local content_y = tab_y + tab_h
   local content_h = h - title_h - tab_h
+  self.gh_item_rects = {}
+  self._content_y = content_y
   renderer.set_clip_rect(x, content_y, w, content_h)
 
   if self.active_tab == 1 then
@@ -656,7 +660,7 @@ function GitTimelineView:draw()
         self.cached_layout = self:calculate_layout(w)
         self.last_width = w
       end
-      self:draw_commits(content_y, self.cached_layout)
+      self:draw_commits(content_y, self.cached_layout, x, w, content_h)
     end
   else
     local gh_idx = self.active_tab - 1
@@ -759,7 +763,11 @@ function GitTimelineView:draw_gh_items(items, gh_idx, x, content_y, w, content_h
       end
     end
 
-    table.insert(self.gh_item_rects, {x=x, y=iy, w=w, h=row_h, item=item})
+    local iy1 = math.max(content_y, iy)
+    local iy2 = math.min(content_y + content_h, iy + row_h)
+    if iy2 > iy1 then
+      table.insert(self.gh_item_rects, {x=x, y=iy1, w=w, h=iy2 - iy1, item=item})
+    end
     ::skip::
   end
 end
@@ -768,7 +776,7 @@ end
 
 -- ─── Commit row rendering ─────────────────────────────────────────────────────
 
-function GitTimelineView:draw_commits(start_y, layout)
+function GitTimelineView:draw_commits(start_y, layout, view_x, view_w, content_h)
   local sf = self.small_font
 
   local col_w      = layout.col_w
@@ -778,6 +786,8 @@ function GitTimelineView:draw_commits(start_y, layout)
   local font_h     = sf:get_height() * SCALE
   local mt         = config.margin_top * SCALE
   local ph         = config.pad_h * SCALE
+  local content_bot = start_y + (content_h or self.size.y)
+  local max_x       = (view_x and view_w) and (view_x + view_w) or (self.position.x + self.size.x)
 
   -- Dim color derived from style.dim — used for hash + meta
   local dim_c = style.dim
@@ -789,7 +799,7 @@ function GitTimelineView:draw_commits(start_y, layout)
     local cy = start_y + mt + (i - 1) * rh + rh * 0.5 - self.scroll.y
 
     -- culling
-    if cy + rh < self.position.y or cy - rh > self.position.y + self.size.y then
+    if cy + rh * 0.5 < start_y or cy - rh * 0.5 > content_bot then
       goto continue
     end
 
@@ -901,13 +911,18 @@ function GitTimelineView:draw_commits(start_y, layout)
                          {dim_c[1] or 120, dim_c[2] or 120, dim_c[3] or 120, 140})
     end
 
-    table.insert(self.commit_rects, {
-      x = layout.graph_abs_x,
-      y = cy - rh * 0.5,
-      w = (layout.date_abs_x + 100) - layout.graph_abs_x,
-      h = rh,
-      commit = commit
-    })
+    local cy1 = math.max(start_y, cy - rh * 0.5)
+    local cy2 = math.min(content_bot, cy + rh * 0.5)
+    local cw = math.max(0, math.min(layout.date_abs_x + 100, max_x) - layout.graph_abs_x)
+    if cy2 > cy1 and cw > 0 then
+      table.insert(self.commit_rects, {
+        x = layout.graph_abs_x,
+        y = cy1,
+        w = cw,
+        h = cy2 - cy1,
+        commit = commit
+      })
+    end
 
     ::continue::
   end
@@ -985,14 +1000,17 @@ function GitTimelineView:open_in_editor(item, is_pr)
 end
 
 function GitTimelineView:on_mouse_pressed(button, mx, my, clicks)
-  if button ~= "left" then return end
-  
+  if button ~= "left" then return false end
+
   for _, tr in ipairs(self.tab_rects or {}) do
     if mx >= tr.x and mx < tr.x+tr.w and my >= tr.y and my < tr.y+tr.h then
       if self.active_tab ~= tr.idx then
         self.scroll_pos[self.active_tab] = self.scroll.y
         self.active_tab = tr.idx
         self.scroll.y = self.scroll_pos[self.active_tab] or 0
+        self.commit_rects = {}
+        self.gh_item_rects = {}
+        self.gh_hovered = nil
         core.redraw = true
       end
       return true
@@ -1009,6 +1027,14 @@ function GitTimelineView:on_mouse_pressed(button, mx, my, clicks)
     return true
   end
 
+  if self._content_y and my < self._content_y then
+    return true
+  end
+
+  if GitTimelineView.super.on_mouse_pressed(self, button, mx, my, clicks) then
+    return true
+  end
+
   if self.active_tab > 1 and clicks >= 1 then
     for _, ir in ipairs(self.gh_item_rects or {}) do
       if mx >= ir.x and mx < ir.x+ir.w and my >= ir.y and my < ir.y+ir.h then
@@ -1019,7 +1045,7 @@ function GitTimelineView:on_mouse_pressed(button, mx, my, clicks)
       end
     end
   end
-  
+
   if self.active_tab == 1 and clicks >= 1 then
     for _, cr in ipairs(self.commit_rects or {}) do
       if mx >= cr.x and mx < cr.x+cr.w and my >= cr.y and my < cr.y+cr.h then
@@ -1110,22 +1136,36 @@ function GitTimelineView:on_mouse_pressed(button, mx, my, clicks)
     end
   end
   
-  return GitTimelineView.super.on_mouse_pressed(self, button, mx, my, clicks)
+  return true
 end
 
 function GitTimelineView:on_mouse_moved(mx, my, dx, dy)
   if self.active_tab > 1 then
     local prev = self.gh_hovered
     self.gh_hovered = nil
-    for i, ir in ipairs(self.gh_item_rects or {}) do
-      if mx >= ir.x and mx < ir.x+ir.w and my >= ir.y and my < ir.y+ir.h then
-        self.gh_hovered = i
-        break
+    if not self._content_y or my >= self._content_y then
+      for i, ir in ipairs(self.gh_item_rects or {}) do
+        if mx >= ir.x and mx < ir.x+ir.w and my >= ir.y and my < ir.y+ir.h then
+          self.gh_hovered = i
+          break
+        end
       end
     end
     if self.gh_hovered ~= prev then core.redraw = true end
+  else
+    self.gh_hovered = nil
   end
   return GitTimelineView.super.on_mouse_moved(self, mx, my, dx, dy)
+end
+
+function GitTimelineView:on_mouse_left()
+  if GitTimelineView.super.on_mouse_left then
+    GitTimelineView.super.on_mouse_left(self)
+  end
+  if self.gh_hovered then
+    self.gh_hovered = nil
+    core.redraw = true
+  end
 end
 
 -- ─── Commands ─────────────────────────────────────────────────────────────────

@@ -131,18 +131,26 @@ end
 local orig_draw = TreeView.draw
 
 function TreeView:draw()
-  local sidebar_bg = (style.mossy and style.mossy.sidebar_bg) or get_contrast_bg(style.background)
-  
-  core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
-  
-  -- Full sidebar background
-  renderer.draw_rect(
-    self.position.x, self.position.y,
-    self.size.x,     self.size.y,
-    sidebar_bg
-  )
+  if not self.visible or self.size.x <= 1 then return end
 
-  -- "EXPLORER" header band
+  local old_bg2 = style.background2
+  local old_bg3 = style.background3
+  local old_text = style.text
+  local old_dim = style.dim
+  if style.mossy then
+    style.background2 = style.mossy.sidebar_bg or style.background2
+    style.background3 = style.mossy.activity_bg or style.background3
+    style.text = style.mossy.sidebar_text or style.text
+    style.dim = style.mossy.sidebar_muted or style.dim
+  end
+  orig_draw(self)
+  style.background2 = old_bg2
+  style.background3 = old_bg3
+  style.text = old_text
+  style.dim = old_dim
+
+  -- "EXPLORER" header band drawn AFTER orig_draw so background2 does not paint over it
+  core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
   local hdr_h = 28 * SCALE
   renderer.draw_rect(
     self.position.x, self.position.y,
@@ -161,9 +169,9 @@ function TreeView:draw()
   local btn_x = self.position.x + self.size.x - btn_w - 4 * SCALE
   local ifont = style.icon_font or style.font
   local icon = "" -- folder icon
-  
+
   local mx, my = core.root_view.mouse.x, core.root_view.mouse.y
-  local hovered = (mx >= btn_x and mx <= btn_x + btn_w and my >= self.position.y and my <= self.position.y + hdr_h)
+  local hovered = (mx >= btn_x and mx <= btn_x + btn_w and my >= self.position.y and my <= self.position.y + hdr_h and mx >= self.position.x and mx < self.position.x + self.size.x)
 
   if hovered then
     renderer.draw_rect(btn_x, self.position.y + 2 * SCALE, btn_w, hdr_h - 4 * SCALE, (style.mossy and style.mossy.hover_row) or style.line_highlight)
@@ -176,47 +184,40 @@ function TreeView:draw()
     self.position.y + math.floor((hdr_h - ifont:get_height()) / 2),
     hovered and style.text or style.dim
   )
-  
   core.pop_clip_rect()
 
-  local old_bg2 = style.background2
-  local old_bg3 = style.background3
-  local old_text = style.text
-  local old_dim = style.dim
-  if style.mossy then
-    style.background2 = style.mossy.sidebar_bg or style.background2
-    style.background3 = style.mossy.activity_bg or style.background3
-    style.text = style.mossy.sidebar_text or style.text
-    style.dim = style.mossy.sidebar_muted or style.dim
-  end
-  orig_draw(self)
-  style.background2 = old_bg2
-  style.background3 = old_bg3
-  style.text = old_text
-  style.dim = old_dim
-  
   if self.is_dragging and self.dnd_item then
     local ifont2 = style.icon_font or style.font
     local icon_str2 = icons.get(self.dnd_item.name, self.dnd_item.type == "dir", false)
-    local mx, my = core.root_view.mouse.x, core.root_view.mouse.y
+    local mx2, my2 = core.root_view.mouse.x, core.root_view.mouse.y
     local c_alpha = _COLOR_CACHE_1
-    renderer.draw_text(ifont2, icon_str2, mx + 10, my + 10, c_alpha)
-    renderer.draw_text(style.font, self.dnd_item.name, mx + 10 + ifont2:get_width(icon_str2) + 4, my + 10, c_alpha)
+    renderer.draw_text(ifont2, icon_str2, mx2 + 10, my2 + 10, c_alpha)
+    renderer.draw_text(style.font, self.dnd_item.name, mx2 + 10 + ifont2:get_width(icon_str2) + 4, my2 + 10, c_alpha)
   end
 end
 local orig_on_mouse_pressed = TreeView.on_mouse_pressed
 
 function TreeView:on_mouse_pressed(button, x, y, clicks)
+  if not self.visible or self.size.x <= 1 then return false end
+  if x < self.position.x or x > self.position.x + self.size.x or y < self.position.y or y > self.position.y + self.size.y then
+    return false
+  end
   local hdr_h = 28 * SCALE
-  if button == "left" and y >= self.position.y and y <= self.position.y + hdr_h then
+  if y >= self.position.y and y <= self.position.y + hdr_h then
     local btn_w = 24 * SCALE
     local btn_x = self.position.x + self.size.x - btn_w - 4 * SCALE
-    if x >= btn_x and x <= btn_x + btn_w then
+    if button == "left" and x >= btn_x and x <= btn_x + btn_w then
       command.perform("core:change-project-folder")
       return true
     end
+    return true
   end
-  
+
+  local handled = orig_on_mouse_pressed and orig_on_mouse_pressed(self, button, x, y, clicks)
+  if handled then
+    return true
+  end
+
   if button == "left" then
     local keymap = require "core.keymap"
     if (keymap.modkeys["ctrl"] or keymap.modkeys["cmd"]) and keymap.modkeys["shift"] then
@@ -229,14 +230,16 @@ function TreeView:on_mouse_pressed(button, x, y, clicks)
     self.is_dragging = false
     self.mouse_held = true   -- track that button is physically down
   end
-
-  if orig_on_mouse_pressed then
-    return orig_on_mouse_pressed(self, button, x, y, clicks)
-  end
+  return handled
 end
 
 local orig_on_mouse_moved = TreeView.on_mouse_moved
 function TreeView:on_mouse_moved(x, y, dx, dy)
+  if not self.visible or self.size.x <= 1 then
+    self.dnd_item = nil
+    self.is_dragging = false
+    return
+  end
   local res = orig_on_mouse_moved and orig_on_mouse_moved(self, x, y, dx, dy)
   
   -- Only allow drag state while the left mouse button is physically held down.
@@ -309,25 +312,6 @@ function TreeView:on_mouse_released(button, x, y)
   
   if orig_on_mouse_released then
     return orig_on_mouse_released(self, button, x, y)
-  end
-end
-
--- Ensure releasing mouse anywhere in the application clears drag state, preventing sticky ghosts
-local RootView = require "core.rootview"
-local orig_root_on_mouse_released = RootView.on_mouse_released
-function RootView:on_mouse_released(button, x, y, ...)
-  if button == "left" then
-    local views = core.root_view and core.root_view.root_node and core.root_view.root_node:get_children() or {}
-    for _, v in ipairs(views) do
-      if v:is(TreeView) then
-        v.mouse_held = false
-        v.is_dragging = false
-        v.dnd_item = nil
-      end
-    end
-  end
-  if orig_root_on_mouse_released then
-    return orig_root_on_mouse_released(self, button, x, y, ...)
   end
 end
 
@@ -545,6 +529,7 @@ function RootView:on_mouse_released(button, x, y, clicks)
   if button == "left" then
     for _, view in ipairs(core.root_view.root_node:get_children()) do
       if view:is(TreeView) then
+        view.mouse_held = false
         view.dnd_item = nil
         view.is_dragging = false
       end
@@ -558,8 +543,10 @@ function RootView:on_mouse_left()
   if orig_root_mouseleft then orig_root_mouseleft(self) end
   for _, view in ipairs(core.root_view.root_node:get_children()) do
     if view:is(TreeView) then
+      view.mouse_held = false
       view.dnd_item = nil
       view.is_dragging = false
+      view.hovered_item = nil
     end
   end
 end

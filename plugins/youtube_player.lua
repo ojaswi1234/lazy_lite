@@ -372,7 +372,11 @@ function YTView:draw()
   local mouse_x, mouse_y = core.root_view.mouse.x, core.root_view.mouse.y
   
   local function is_hovered(rect)
-    return rect and mouse_x >= rect[1] and mouse_x <= rect[1] + rect[3] and mouse_y >= rect[2] and mouse_y <= rect[2] + rect[4]
+    return rect
+      and mouse_x >= self.position.x and mouse_x <= self.position.x + self.size.x
+      and mouse_y >= self.position.y and mouse_y <= self.position.y + self.size.y
+      and mouse_x >= rect[1] and mouse_x <= rect[1] + rect[3]
+      and mouse_y >= rect[2] and mouse_y <= rect[2] + rect[4]
   end
   
   -- ==========================================
@@ -515,26 +519,29 @@ function YTView:draw()
   
   -- Save results clipping rect
     local clip_y = y
+    self.results_clip_rect = { x, clip_y, w, results_h }
     core.push_clip_rect(x, clip_y, w, results_h)
     local list_virtual_y = 0
-    
+
     local function draw_item(res, indent)
       local row_h = th * 2 + pad
       local draw_y = clip_y + list_virtual_y - (self.scroll.y or 0)
       list_virtual_y = list_virtual_y + row_h
-      
-      if draw_y + row_h < clip_y or draw_y > clip_y + results_h then 
+
+      if draw_y + row_h <= clip_y or draw_y >= clip_y + results_h then
         res.rect = nil
-        return true 
+        return true
       end
-      
-      local hovered = is_hovered({x, draw_y, w, row_h})
+
+      local ry1 = math.max(clip_y, draw_y)
+      local ry2 = math.min(clip_y + results_h, draw_y + row_h)
+      local hovered = (ry2 > ry1) and is_hovered({ x, ry1, w, ry2 - ry1 })
       local bg = hovered and style.background2 or _COLOR_CACHE_0
       renderer.draw_rect(x, draw_y, w, row_h, bg)
-      
+
       local ix = x + pad + indent
       local iw = w - pad - indent
-      
+
       local right_str = ""
       local dur = tonumber(res.duration) or 0
       if res.type == "playlist" then
@@ -542,25 +549,29 @@ function YTView:draw()
       else
         right_str = string.format("%02d:%02d", math.floor(dur / 60), math.floor(dur % 60))
       end
-      
+
       local right_w = font:get_width(right_str)
       local max_title_w = iw - pad*2 - right_w - (res.type == "playlist" and font:get_width("[+] ") or 0)
       if max_title_w < 10 then max_title_w = 10 end
-      
+
       local title = common.truncate_text(res.title or "", font, max_title_w)
-      
+
       if res.type == "playlist" then
         local exp_text = self.expanded_playlists[res.id] and "[-]" or "[+]"
         renderer.draw_text(font, exp_text, ix, draw_y + pad + (th/2), hovered and style.text or style.dim)
         ix = ix + font:get_width(exp_text) + pad/2
       end
-      
+
       local t_col = hovered and style.text or style.dim
       if res.id == self.playing_video_id then t_col = style.accent end
       renderer.draw_text(font, title, ix, draw_y + pad + (th/2), t_col)
       renderer.draw_text(font, right_str, x + w - pad - right_w, draw_y + pad + (th/2), style.dim)
-      
-      res.rect = {x, draw_y, w, row_h}
+
+      if ry2 > ry1 then
+        res.rect = { x, ry1, w, ry2 - ry1 }
+      else
+        res.rect = nil
+      end
       return true
     end
   
@@ -672,6 +683,7 @@ end
 
 function YTView:on_mouse_pressed(button, x, y, clicks)
     if YTView.super.on_mouse_pressed(self, button, x, y, clicks) then return true end
+  if button ~= "left" then return false end
   local function in_rect(rx, ry, rw, rh)
     return x >= rx and y >= ry and x <= rx + rw and y <= ry + rh
   end
@@ -730,7 +742,7 @@ function YTView:on_mouse_pressed(button, x, y, clicks)
         self:send({cmd = "resume"}) 
       end
     end
-    return
+    return true
   end
   
   if self.progress_bar_rect and in_rect(table.unpack(self.progress_bar_rect)) then
@@ -744,30 +756,30 @@ function YTView:on_mouse_pressed(button, x, y, clicks)
       self.current_time = target_time
       core.redraw = true
     end
-    return
+    return true
   end
   
   if self.btn_stop and in_rect(table.unpack(self.btn_stop)) then
     self:ensure_backend()
     self:send({cmd = "stop"})
-    return
+    return true
   end
   if self.btn_rew and in_rect(table.unpack(self.btn_rew)) then
     self:ensure_backend()
     self:send({cmd = "seek", offset = -10})
-    return
+    return true
   end
   if self.btn_fwd and in_rect(table.unpack(self.btn_fwd)) then
     self:ensure_backend()
     self:send({cmd = "seek", offset = 10})
-    return
+    return true
   end
   if self.btn_rep and in_rect(table.unpack(self.btn_rep)) then
     self:ensure_backend()
     self.repeat_mode = not self.repeat_mode
     self:send({cmd = "set_repeat", enabled = self.repeat_mode})
     core.redraw = true
-    return
+    return true
   end
   if self.btn_video and in_rect(table.unpack(self.btn_video)) then
     if self.playing_video_id then
@@ -778,18 +790,18 @@ function YTView:on_mouse_pressed(button, x, y, clicks)
       self:send({cmd = "open_video", video_id = self.playing_video_id, language = self.selected_language, sponsor_block = true})
       core.redraw = true
     end
-    return
+    return true
   end
   if self.btn_ml and in_rect(table.unpack(self.btn_ml)) then
     self.ml_concised = not self.ml_concised
     core.redraw = true
-    return
+    return true
   end
   if self.btn_model and in_rect(table.unpack(self.btn_model)) then
     self.selected_model_idx = self.selected_model_idx + 1
     if self.selected_model_idx > #self.models then self.selected_model_idx = 1 end
     core.redraw = true
-    return
+    return true
   end
   
   if self.btn_search_type and in_rect(table.unpack(self.btn_search_type)) then
@@ -799,7 +811,7 @@ function YTView:on_mouse_pressed(button, x, y, clicks)
     end
     self.search_type = self.search_types[self.selected_search_type_idx]
     core.redraw = true
-    return
+    return true
   end
   
   if self.btn_lang and in_rect(table.unpack(self.btn_lang)) then
@@ -823,7 +835,7 @@ function YTView:on_mouse_pressed(button, x, y, clicks)
       end
     end
     core.redraw = true
-    return
+    return true
   end
   
   if self.btn_prev and in_rect(table.unpack(self.btn_prev)) then
@@ -833,7 +845,7 @@ function YTView:on_mouse_pressed(button, x, y, clicks)
       self:send({cmd = "search", query = self.search_query, page = self.current_page - 1, search_type = self.search_type})
       core.redraw = true
     end
-    return
+    return true
   end
   
   if self.btn_next and in_rect(table.unpack(self.btn_next)) then
@@ -843,7 +855,7 @@ function YTView:on_mouse_pressed(button, x, y, clicks)
       self:send({cmd = "search", query = self.search_query, page = self.current_page + 1, search_type = self.search_type})
       core.redraw = true
     end
-    return
+    return true
   end
   
   local function handle_item_click(res)
@@ -867,21 +879,24 @@ function YTView:on_mouse_pressed(button, x, y, clicks)
     end
   end
 
-  for _, res in ipairs(self.results) do
-    if res.rect and in_rect(table.unpack(res.rect)) then
-      if handle_item_click(res) then return end
-    end
-    if res.type == "playlist" and self.expanded_playlists[res.id] then
-      local pvs = self.playlist_videos[res.id]
-      if pvs then
-        for _, v in ipairs(pvs) do
-          if v.rect and in_rect(table.unpack(v.rect)) then
-            if handle_item_click(v) then return end
+  if not self.results_clip_rect or in_rect(table.unpack(self.results_clip_rect)) then
+    for _, res in ipairs(self.results) do
+      if res.rect and in_rect(table.unpack(res.rect)) then
+        if handle_item_click(res) then return true end
+      end
+      if res.type == "playlist" and self.expanded_playlists[res.id] then
+        local pvs = self.playlist_videos[res.id]
+        if pvs then
+          for _, v in ipairs(pvs) do
+            if v.rect and in_rect(table.unpack(v.rect)) then
+              if handle_item_click(v) then return true end
+            end
           end
         end
       end
     end
   end
+  return false
 end
 
 local function utf8_prev_pos(str, pos)

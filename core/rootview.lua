@@ -157,10 +157,13 @@ function RootView:on_mouse_pressed(button, x, y, clicks)
       node:set_active_view(node.views[idx])
       return true
     end
-  elseif not self.dragged_node then -- avoid sending on_mouse_pressed events when dragging tabs
+  elseif self.dragged_node then
+    return true
+  elseif node then
     core.set_active_view(node.active_view)
     return self.on_view_mouse_pressed(button, x, y, clicks) or node.active_view:on_mouse_pressed(button, x, y, clicks)
   end
+  return false
 end
 
 
@@ -254,6 +257,7 @@ end
 ---@param dy number
 function RootView:on_mouse_moved(x, y, dx, dy)
   if core.active_view == core.nag_view then
+    self.mouse.x, self.mouse.y = x, y
     core.request_cursor("arrow")
     core.active_view:on_mouse_moved(x, y, dx, dy)
     return
@@ -353,8 +357,12 @@ end
 
 
 function RootView:on_mouse_wheel(...)
+  if core.active_view == core.nag_view then
+    return true
+  end
   local x, y = self.mouse.x, self.mouse.y
   local node = self.root_node:get_child_overlapping_point(x, y)
+  if not node then return false end
   return node.active_view:on_mouse_wheel(...)
 end
 

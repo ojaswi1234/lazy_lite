@@ -48,7 +48,7 @@ end
 local old_get_tab_rect = Node.get_tab_rect
 function Node:get_tab_rect(idx)
   local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing() end
+  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
   local x, y, w, h = old_get_tab_rect(self, idx)
   self.size.x = old_size_x
   return x, y, w, h
@@ -58,7 +58,7 @@ end
 local old_target_tab_width = Node.target_tab_width
 function Node:target_tab_width()
   local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing() end
+  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
   local res = old_target_tab_width(self)
   self.size.x = old_size_x
   return res
@@ -68,7 +68,7 @@ end
 local old_get_max_tab_shift = Node.get_max_tab_shift
 function Node:get_max_tab_shift()
   local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing() end
+  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
   local res = old_get_max_tab_shift(self)
   self.size.x = old_size_x
   return res
@@ -110,18 +110,20 @@ end
 -- Prevent invisible arrows from triggering clicks, but do NOT spoof size.x
 -- because spoofing it breaks get_tab_overlapping_point bounds and max tab shift!
 local old_node_on_mouse_pressed = Node.on_mouse_pressed
-function Node:on_mouse_pressed(button, x, y, clicks)
-  local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing() end
-  local res = old_node_on_mouse_pressed(self, button, x, y, clicks)
-  self.size.x = old_size_x
-  return res
+if old_node_on_mouse_pressed then
+  function Node:on_mouse_pressed(button, x, y, clicks)
+    local old_size_x = self.size.x
+    if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
+    local res = old_node_on_mouse_pressed(self, button, x, y, clicks)
+    self.size.x = old_size_x
+    return res
+  end
 end
 
 local old_node_on_mouse_moved = Node.on_mouse_moved
 function Node:on_mouse_moved(x, y, dx, dy)
   local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing() end
+  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
   local res = old_node_on_mouse_moved(self, x, y, dx, dy)
   self.size.x = old_size_x
   return res
@@ -132,14 +134,21 @@ local old_on_mouse_moved_root = RootView.on_mouse_moved
 function RootView:on_mouse_moved(x, y, dx, dy)
   local node = self.root_node:get_child_overlapping_point(x, y)
   local hnode = nil
-  if is_editor_node(node) then
-    local total_bw = get_tab_spacing()
-    local xw = get_x_btn_width()
-    local bx = node.position.x + node.size.x - total_bw
-    local by = node.position.y
-    local bh = style.font:get_height() + style.padding.y * 2
-    if x >= bx and x <= bx + xw and y >= by and y <= by + bh then
-      hnode = node
+  local over_tab_bar = false
+  if is_editor_node(node) and node:should_show_tabs() then
+    local total_bw = get_tab_spacing(node)
+    local th = (node.get_tab_height and node:get_tab_height()) or (style and style.tab_height) or (style.font:get_height() + style.padding.y * 2)
+    if total_bw > 0 then
+      local xw = get_x_btn_width()
+      local bx = node.position.x + node.size.x - total_bw
+      local by = node.position.y
+      if x >= bx and x <= bx + xw and y >= by and y <= by + th then
+        hnode = node
+        over_tab_bar = true
+      end
+    end
+    if y >= node.position.y and y <= node.position.y + th and x >= node.position.x and x <= node.position.x + node.size.x then
+      over_tab_bar = true
     end
   end
   
@@ -147,28 +156,34 @@ function RootView:on_mouse_moved(x, y, dx, dy)
     hovered_node = hnode
     core.redraw = true
   end
-  
-  return old_on_mouse_moved_root(self, x, y, dx, dy)
+
+  local res = old_on_mouse_moved_root(self, x, y, dx, dy)
+  if hnode or over_tab_bar then
+    core.request_cursor("arrow")
+  end
+  return res
 end
 
 -- 6. Hook RootView to intercept clicks and safely close all tabs
 local old_on_mouse_pressed_root = RootView.on_mouse_pressed
 function RootView:on_mouse_pressed(button, x, y, clicks)
   local node = self.root_node:get_child_overlapping_point(x, y)
-  if is_editor_node(node) then
-    local total_bw = get_tab_spacing()
-    local xw = get_x_btn_width()
-    local bx = node.position.x + node.size.x - total_bw
-    local by = node.position.y
-    local bh = style.font:get_height() + style.padding.y * 2
-    if x >= bx and x <= bx + xw and y >= by and y <= by + bh then
-      if button == "left" then
-        local views_to_close = {}
-        for _, view in ipairs(node.views) do
-          table.insert(views_to_close, view)
-        end
-        for _, view in ipairs(views_to_close) do
-          node:close_view(self.root_node, view)
+  if is_editor_node(node) and node:should_show_tabs() then
+    local total_bw = get_tab_spacing(node)
+    local th = (node.get_tab_height and node:get_tab_height()) or (style and style.tab_height) or (style.font:get_height() + style.padding.y * 2)
+    if total_bw > 0 then
+      local xw = get_x_btn_width()
+      local bx = node.position.x + node.size.x - total_bw
+      local by = node.position.y
+      if x >= bx and x <= bx + xw and y >= by and y <= by + th then
+        if button == "left" then
+          local views_to_close = {}
+          for _, view in ipairs(node.views) do
+            table.insert(views_to_close, view)
+          end
+          for _, view in ipairs(views_to_close) do
+            node:close_view(self.root_node, view)
+          end
         end
         return true
       end
@@ -176,19 +191,16 @@ function RootView:on_mouse_pressed(button, x, y, clicks)
 
     -- Real-World UX: Double click empty tab bar to open new document,
     -- and single click to focus pane without accidentally clicking into document code!
-    if node:should_show_tabs() then
-      local th = (node.get_tab_height and node:get_tab_height()) or (style and style.tab_height) or bh
-      if y >= node.position.y and y <= node.position.y + th and x >= node.position.x and x < bx then
-        local tab_idx = node:get_tab_overlapping_point(x, y)
-        if not tab_idx and (not node.hovered_scroll_button or node.hovered_scroll_button == 0) then
-          if button == "left" and clicks == 2 then
-            command.perform("core:new-doc")
-            return true
-          elseif button == "left" and clicks == 1 then
-            core.set_active_view(node.active_view)
-            return true
-          end
+    local bx_limit = (total_bw > 0) and (node.position.x + node.size.x - total_bw) or (node.position.x + node.size.x)
+    if y >= node.position.y and y <= node.position.y + th and x >= node.position.x and x < bx_limit then
+      local tab_idx = node:get_tab_overlapping_point(x, y)
+      if not tab_idx and (not node.hovered_scroll_button or node.hovered_scroll_button == 0) then
+        if button == "left" and clicks == 2 then
+          command.perform("core:new-doc")
+        elseif button == "left" and clicks == 1 then
+          core.set_active_view(node.active_view)
         end
+        return true
       end
     end
   end

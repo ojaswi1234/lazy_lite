@@ -841,6 +841,12 @@ function LeetCodeView:supports_text_input()
 end
 
 function LeetCodeView:on_text_input(text)
+  if self.show_company_modal then
+    self.company_search_input = (self.company_search_input or "") .. text
+    self.company_page_skip = 0
+    core.redraw = true
+    return
+  end
   if self.show_pattern_modal then
     if self.pattern_modal_tab == "topics" then
       self.topic_search_input = (self.topic_search_input or "") .. text
@@ -849,12 +855,6 @@ function LeetCodeView:on_text_input(text)
       self.pattern_search_input = (self.pattern_search_input or "") .. text
       self.pattern_page_skip = 0
     end
-    core.redraw = true
-    return
-  end
-  if self.show_company_modal then
-    self.company_search_input = (self.company_search_input or "") .. text
-    self.company_page_skip = 0
     core.redraw = true
     return
   end
@@ -870,6 +870,28 @@ end
 
 function LeetCodeView:on_key_pressed(key)
   local handled = false
+  if self.show_company_modal then
+    if key == "escape" then
+      self.show_company_modal = false
+      core.redraw = true
+      handled = true
+    elseif key == "backspace" then
+      self.company_search_input = (self.company_search_input or ""):sub(1, -2)
+      self.company_page_skip = 0
+      core.redraw = true
+      handled = true
+    elseif key == "return" then
+      if self.first_matching_company then
+        self.selected_company = self.first_matching_company
+        assessment.set_target_company(self.first_matching_company)
+        self.show_company_modal = false
+        core.redraw = true
+      end
+      handled = true
+    end
+    return handled
+  end
+
   if self.show_pattern_modal then
     if key == "escape" then
       self.show_pattern_modal = false
@@ -909,28 +931,6 @@ function LeetCodeView:on_key_pressed(key)
           self.show_pattern_modal = false
           core.redraw = true
         end
-      end
-      handled = true
-    end
-    return handled
-  end
-
-  if self.show_company_modal then
-    if key == "escape" then
-      self.show_company_modal = false
-      core.redraw = true
-      handled = true
-    elseif key == "backspace" then
-      self.company_search_input = (self.company_search_input or ""):sub(1, -2)
-      self.company_page_skip = 0
-      core.redraw = true
-      handled = true
-    elseif key == "return" then
-      if self.first_matching_company then
-        self.selected_company = self.first_matching_company
-        assessment.set_target_company(self.first_matching_company)
-        self.show_company_modal = false
-        core.redraw = true
       end
       handled = true
     end
@@ -2671,241 +2671,223 @@ local function format_company_name(name)
 end
 
 function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
+  -- 0a. Company Selection Modal (Top Priority - drawn last on top)
+  if self.show_company_modal then
+    if btn == "left" then
+      if self.company_modal_close_rect then
+        local r = self.company_modal_close_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          self.show_company_modal = false
+          core.redraw = true
+          return true
+        end
+      end
+
+      if self.company_modal_prev_rect then
+        local r = self.company_modal_prev_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          if (self.company_page_skip or 0) >= (self.company_page_limit or 12) then
+            self.company_page_skip = self.company_page_skip - (self.company_page_limit or 12)
+            core.redraw = true
+          end
+          return true
+        end
+      end
+
+      if self.company_modal_next_rect then
+        local r = self.company_modal_next_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          if (self.company_page_skip or 0) + (self.company_page_limit or 12) < (self.company_matching_count or 0) then
+            self.company_page_skip = (self.company_page_skip or 0) + (self.company_page_limit or 12)
+            core.redraw = true
+          end
+          return true
+        end
+      end
+
+      if self.company_modal_item_rects then
+        for _, item in ipairs(self.company_modal_item_rects) do
+          if mouse_x >= item.x and mouse_x <= item.x + item.w and mouse_y >= item.y and mouse_y <= item.y + item.h then
+            self.selected_company = item.company
+            assessment.set_target_company(item.company)
+            self.show_company_modal = false
+            core.redraw = true
+            core.log("[LeetCode Assessment] Selected target company: " .. item.display_name)
+            return true
+          end
+        end
+      end
+
+      if self.company_modal_search_rect then
+        local r = self.company_modal_search_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          core.redraw = true
+          return true
+        end
+      end
+
+      if self.company_modal_box_rect then
+        local r = self.company_modal_box_rect
+        if mouse_x < r.x or mouse_x > r.x + r.w or mouse_y < r.y or mouse_y > r.y + r.h then
+          self.show_company_modal = false
+          core.redraw = true
+          return true
+        end
+      end
+    end
+    return true
+  end
+
+  -- 0b. Pattern & Topic Selection Modal (consume all buttons while visible)
+  if self.show_pattern_modal then
+    if btn == "left" then
+      if self.pattern_modal_close_rect then
+        local r = self.pattern_modal_close_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          self.show_pattern_modal = false
+          core.redraw = true
+          return true
+        end
+      end
+
+      if self.pattern_modal_tab_pat_rect then
+        local r = self.pattern_modal_tab_pat_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          self.pattern_modal_tab = "patterns"
+          self.pattern_page_skip = 0
+          core.redraw = true
+          return true
+        end
+      end
+
+      if self.pattern_modal_tab_top_rect then
+        local r = self.pattern_modal_tab_top_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          self.pattern_modal_tab = "topics"
+          self.topic_page_skip = 0
+          core.redraw = true
+          return true
+        end
+      end
+
+      if self.pattern_modal_for_track == 4 and self.pattern_modal_reset_topic_rect then
+        local r = self.pattern_modal_reset_topic_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          self.selected_company_topic = "ALL"
+          assessment.set_target_company(self.selected_company, nil)
+          self.show_pattern_modal = false
+          core.redraw = true
+          core.log("[LeetCode Assessment] Cleared topic filter for " .. format_company_name(self.selected_company))
+          return true
+        end
+      end
+
+      if self.pattern_modal_tab == "topics" then
+        if self.topic_modal_prev_rect then
+          local r = self.topic_modal_prev_rect
+          if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+            if (self.topic_page_skip or 0) >= (self.topic_page_limit or 12) then
+              self.topic_page_skip = self.topic_page_skip - (self.topic_page_limit or 12)
+              core.redraw = true
+            end
+            return true
+          end
+        end
+
+        if self.topic_modal_next_rect then
+          local r = self.topic_modal_next_rect
+          if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+            if (self.topic_page_skip or 0) + (self.topic_page_limit or 12) < (self.topic_matching_count or 0) then
+              self.topic_page_skip = (self.topic_page_skip or 0) + (self.topic_page_limit or 12)
+              core.redraw = true
+            end
+            return true
+          end
+        end
+
+        if self.topic_modal_item_rects then
+          for _, item in ipairs(self.topic_modal_item_rects) do
+            if mouse_x >= item.x and mouse_x <= item.x + item.w and mouse_y >= item.y and mouse_y <= item.y + item.h then
+              assessment.set_target_topic(item.topic.tag, item.topic.name)
+              core.log(string.format("[LeetCode Assessment] Selected Topic: #%s (%s)", item.topic.tag, item.topic.name))
+              self.show_pattern_modal = false
+              core.redraw = true
+              return true
+            end
+          end
+        end
+      else
+        if self.pattern_modal_tier_rects then
+          for _, t in ipairs(self.pattern_modal_tier_rects) do
+            if mouse_x >= t.x and mouse_x <= t.x + t.w and mouse_y >= t.y and mouse_y <= t.y + t.h then
+              self.pattern_tier_filter = t.tier
+              self.pattern_page_skip = 0
+              core.redraw = true
+              return true
+            end
+          end
+        end
+
+        if self.pattern_modal_prev_rect then
+          local r = self.pattern_modal_prev_rect
+          if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+            if (self.pattern_page_skip or 0) >= (self.pattern_page_limit or 8) then
+              self.pattern_page_skip = self.pattern_page_skip - (self.pattern_page_limit or 8)
+              core.redraw = true
+            end
+            return true
+          end
+        end
+
+        if self.pattern_modal_next_rect then
+          local r = self.pattern_modal_next_rect
+          if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+            if (self.pattern_page_skip or 0) + (self.pattern_page_limit or 8) < (self.pattern_matching_count or 0) then
+              self.pattern_page_skip = (self.pattern_page_skip or 0) + (self.pattern_page_limit or 8)
+              core.redraw = true
+            end
+            return true
+          end
+        end
+
+        if self.pattern_modal_item_rects then
+          for _, item in ipairs(self.pattern_modal_item_rects) do
+            if mouse_x >= item.x and mouse_x <= item.x + item.w and mouse_y >= item.y and mouse_y <= item.y + item.h then
+              assessment.set_target_pattern(item.pattern.id)
+              self.selected_pattern_id = item.pattern.id
+              core.log(string.format("[LeetCode Assessment] Selected Pattern #%d: %s", item.pattern.idx, item.pattern.name))
+              self.show_pattern_modal = false
+              core.redraw = true
+              return true
+            end
+          end
+        end
+      end
+
+      if self.pattern_modal_search_rect then
+        local r = self.pattern_modal_search_rect
+        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
+          core.redraw = true
+          return true
+        end
+      end
+
+      if self.pattern_modal_box_rect then
+        local r = self.pattern_modal_box_rect
+        if mouse_x < r.x or mouse_x > r.x + r.w or mouse_y < r.y or mouse_y > r.y + r.h then
+          self.show_pattern_modal = false
+          core.redraw = true
+          return true
+        end
+      end
+    end
+    return true
+  end
+
   local res = LeetCodeView.super.on_mouse_pressed(self, btn, mouse_x, mouse_y, clicks)
   if res then return res end
 
   if btn ~= "left" then return false end
-
-  -- 0a. Pattern & Topic Selection Modal (Top Priority if visible)
-  if self.show_pattern_modal then
-    -- Close button
-    if self.pattern_modal_close_rect then
-      local r = self.pattern_modal_close_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        self.show_pattern_modal = false
-        core.redraw = true
-        return true
-      end
-    end
-
-    -- Tab switcher: Patterns Tab
-    if self.pattern_modal_tab_pat_rect then
-      local r = self.pattern_modal_tab_pat_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        self.pattern_modal_tab = "patterns"
-        self.pattern_page_skip = 0
-        core.redraw = true
-        return true
-      end
-    end
-
-    -- Tab switcher: Topics Tab
-    if self.pattern_modal_tab_top_rect then
-      local r = self.pattern_modal_tab_top_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        self.pattern_modal_tab = "topics"
-        self.topic_page_skip = 0
-        core.redraw = true
-        return true
-      end
-    end
-
-    -- Reset topic filter button (for Company OA)
-    if self.pattern_modal_reset_topic_rect then
-      local r = self.pattern_modal_reset_topic_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        self.selected_company_topic = "ALL"
-        assessment.set_target_company(self.selected_company, nil)
-        self.show_pattern_modal = false
-        core.redraw = true
-        core.log("[LeetCode Assessment] Cleared topic filter for " .. format_company_name(self.selected_company))
-        return true
-      end
-    end
-
-    if self.pattern_modal_tab == "topics" then
-      -- Prev page (Topics)
-      if self.topic_modal_prev_rect then
-        local r = self.topic_modal_prev_rect
-        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-          if (self.topic_page_skip or 0) >= (self.topic_page_limit or 12) then
-            self.topic_page_skip = self.topic_page_skip - (self.topic_page_limit or 12)
-            core.redraw = true
-          end
-          return true
-        end
-      end
-
-      -- Next page (Topics)
-      if self.topic_modal_next_rect then
-        local r = self.topic_modal_next_rect
-        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-          if (self.topic_page_skip or 0) + (self.topic_page_limit or 12) < (self.topic_matching_count or 0) then
-            self.topic_page_skip = (self.topic_page_skip or 0) + (self.topic_page_limit or 12)
-            core.redraw = true
-          end
-          return true
-        end
-      end
-
-      -- Topic item cards
-      if self.topic_modal_item_rects then
-        for _, item in ipairs(self.topic_modal_item_rects) do
-          if mouse_x >= item.x and mouse_x <= item.x + item.w and mouse_y >= item.y and mouse_y <= item.y + item.h then
-            assessment.set_target_topic(item.topic.tag, item.topic.name)
-            core.log(string.format("[LeetCode Assessment] Selected Topic: #%s (%s)", item.topic.tag, item.topic.name))
-            self.show_pattern_modal = false
-            core.redraw = true
-            return true
-          end
-        end
-      end
-
-    else
-      -- Tier filter chips (Patterns)
-      if self.pattern_modal_tier_rects then
-        for _, t in ipairs(self.pattern_modal_tier_rects) do
-          if mouse_x >= t.x and mouse_x <= t.x + t.w and mouse_y >= t.y and mouse_y <= t.y + t.h then
-            self.pattern_tier_filter = t.tier
-            self.pattern_page_skip = 0
-            core.redraw = true
-            return true
-          end
-        end
-      end
-
-      -- Prev page (Patterns)
-      if self.pattern_modal_prev_rect then
-        local r = self.pattern_modal_prev_rect
-        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-          if (self.pattern_page_skip or 0) >= (self.pattern_page_limit or 8) then
-            self.pattern_page_skip = self.pattern_page_skip - (self.pattern_page_limit or 8)
-            core.redraw = true
-          end
-          return true
-        end
-      end
-
-      -- Next page (Patterns)
-      if self.pattern_modal_next_rect then
-        local r = self.pattern_modal_next_rect
-        if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-          if (self.pattern_page_skip or 0) + (self.pattern_page_limit or 8) < (self.pattern_matching_count or 0) then
-            self.pattern_page_skip = (self.pattern_page_skip or 0) + (self.pattern_page_limit or 8)
-            core.redraw = true
-          end
-          return true
-        end
-      end
-
-      -- Pattern item cards
-      if self.pattern_modal_item_rects then
-        for _, item in ipairs(self.pattern_modal_item_rects) do
-          if mouse_x >= item.x and mouse_x <= item.x + item.w and mouse_y >= item.y and mouse_y <= item.y + item.h then
-            assessment.set_target_pattern(item.pattern.id)
-            self.selected_pattern_id = item.pattern.id
-            core.log(string.format("[LeetCode Assessment] Selected Pattern #%d: %s", item.pattern.idx, item.pattern.name))
-            self.show_pattern_modal = false
-            core.redraw = true
-            return true
-          end
-        end
-      end
-    end
-
-    -- Search box click
-    if self.pattern_modal_search_rect then
-      local r = self.pattern_modal_search_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        core.redraw = true
-        return true
-      end
-    end
-
-    -- Clicking outside the modal dialog box closes it
-    if self.pattern_modal_box_rect then
-      local r = self.pattern_modal_box_rect
-      if mouse_x < r.x or mouse_x > r.x + r.w or mouse_y < r.y or mouse_y > r.y + r.h then
-        self.show_pattern_modal = false
-        core.redraw = true
-        return true
-      end
-    end
-
-    return true
-  end
-
-  -- 0b. Company Selection Modal (Top Priority if visible)
-  if self.show_company_modal then
-    -- Close button
-    if self.company_modal_close_rect then
-      local r = self.company_modal_close_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        self.show_company_modal = false
-        core.redraw = true
-        return true
-      end
-    end
-
-    -- Prev page
-    if self.company_modal_prev_rect then
-      local r = self.company_modal_prev_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        if (self.company_page_skip or 0) >= (self.company_page_limit or 12) then
-          self.company_page_skip = self.company_page_skip - (self.company_page_limit or 12)
-          core.redraw = true
-        end
-        return true
-      end
-    end
-
-    -- Next page
-    if self.company_modal_next_rect then
-      local r = self.company_modal_next_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        if (self.company_page_skip or 0) + (self.company_page_limit or 12) < (self.company_matching_count or 0) then
-          self.company_page_skip = (self.company_page_skip or 0) + (self.company_page_limit or 12)
-          core.redraw = true
-        end
-        return true
-      end
-    end
-
-    -- Company item cards
-    if self.company_modal_item_rects then
-      for _, item in ipairs(self.company_modal_item_rects) do
-        if mouse_x >= item.x and mouse_x <= item.x + item.w and mouse_y >= item.y and mouse_y <= item.y + item.h then
-          self.selected_company = item.company
-          assessment.set_target_company(item.company)
-          self.show_company_modal = false
-          core.redraw = true
-          core.log("[LeetCode Assessment] Selected target company: " .. item.display_name)
-          return true
-        end
-      end
-    end
-
-    -- Search box
-    if self.company_modal_search_rect then
-      local r = self.company_modal_search_rect
-      if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
-        core.redraw = true
-        return true
-      end
-    end
-
-    -- Clicking outside the modal dialog box closes it
-    if self.company_modal_box_rect then
-      local r = self.company_modal_box_rect
-      if mouse_x < r.x or mouse_x > r.x + r.w or mouse_y < r.y or mouse_y > r.y + r.h then
-        self.show_company_modal = false
-        core.redraw = true
-        return true
-      end
-    end
-
-    return true -- Consume all clicks while modal is open
-  end
 
   -- 0. Assessment Loading State (Delivery Timeline Stepper)
   if self.state == "assessment_loading" then
@@ -2938,6 +2920,7 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
       local r = self.change_company_btn_rect
       if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
         self.assessment_track_idx = 4
+        self.show_pattern_modal = false
         self.show_company_modal = true
         self.company_search_input = ""
         self.company_page_skip = 0
@@ -2952,6 +2935,7 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
       if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
         self.assessment_track_idx = 5
         self.pattern_modal_for_track = 5
+        self.show_company_modal = false
         self.show_pattern_modal = true
         self.pattern_search_input = ""
         self.pattern_page_skip = 0
@@ -2965,11 +2949,13 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
         if mouse_x >= r.x and mouse_x <= r.x + r.w and mouse_y >= r.y and mouse_y <= r.y + r.h then
           self.assessment_track_idx = i
           if i == 4 then
+            self.show_pattern_modal = false
             self.show_company_modal = true
             self.company_search_input = ""
             self.company_page_skip = 0
           elseif i == 5 then
             self.pattern_modal_for_track = 5
+            self.show_company_modal = false
             self.show_pattern_modal = true
             self.pattern_search_input = ""
             self.pattern_page_skip = 0
@@ -3184,6 +3170,7 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
             return true
           end
         end
+        return true
       end
     end
 
@@ -3356,6 +3343,7 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
           return true
         end
       end
+      return true
     end
 
     if self.back_btn_rect then
@@ -3364,6 +3352,8 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
         close_all_leetcode_editor_views()
         self.state = "list"
         self.current = nil
+        self.show_trend_panel = false
+        self.trend_panel_rect = nil
         core.redraw = true
         return true
       end
@@ -3402,43 +3392,6 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
           core.log("[LeetCode] Problem description copied to clipboard!")
         end
         return true
-      end
-    end
-
-    if self.image_links then
-      for _, link in ipairs(self.image_links) do
-        if mouse_x >= link.x and mouse_x <= link.x + link.w and mouse_y >= link.y and mouse_y <= link.y + link.h then
-          core.log("[LeetCode] Opening: " .. tostring(link.url))
-          if link.url:match("^https?://") then
-            if system.open_url then system.open_url(link.url) end
-          else
-            core.root_view:open_doc(core.open_doc(link.url))
-          end
-          return true
-        end
-      end
-    end
-
-    if self.similar_buttons then
-      for _, b in ipairs(self.similar_buttons) do
-        if mouse_x >= b.x and mouse_x <= b.x + b.w and mouse_y >= b.y and mouse_y <= b.y + b.h then
-          self.state = "loading"
-          self.loading_msg = "Loading similar problem..."
-          core.redraw = true
-          api_call({cmd = "problem_detail", slug = b.slug}, function(res)
-            if not lc_view then return end
-            if res.ok then
-              self.current = res.data
-              self.state = "problem"
-              self.scroll_y = 0
-            else
-              core.error("[LeetCode] Failed to fetch similar problem")
-              self.state = "list"
-            end
-            core.redraw = true
-          end)
-          return true
-        end
       end
     end
 
@@ -3501,6 +3454,46 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
         end
       end
     end
+
+    -- Scrolled content controls checked AFTER sticky header pills/buttons
+    if self.image_links then
+      for _, link in ipairs(self.image_links) do
+        if mouse_x >= link.x and mouse_x <= link.x + link.w and mouse_y >= link.y and mouse_y <= link.y + link.h then
+          core.log("[LeetCode] Opening: " .. tostring(link.url))
+          if link.url:match("^https?://") then
+            if system.open_url then system.open_url(link.url) end
+          else
+            core.root_view:open_doc(core.open_doc(link.url))
+          end
+          return true
+        end
+      end
+    end
+
+    if self.similar_buttons then
+      for _, b in ipairs(self.similar_buttons) do
+        if mouse_x >= b.x and mouse_x <= b.x + b.w and mouse_y >= b.y and mouse_y <= b.y + b.h then
+          self.state = "loading"
+          self.loading_msg = "Loading similar problem..."
+          self.show_trend_panel = false
+          self.trend_panel_rect = nil
+          core.redraw = true
+          api_call({cmd = "problem_detail", slug = b.slug}, function(res)
+            if not lc_view then return end
+            if res.ok then
+              self.current = res.data
+              self.state = "problem"
+              self.scroll_y = 0
+            else
+              core.error("[LeetCode] Failed to fetch similar problem")
+              self.state = "list"
+            end
+            core.redraw = true
+          end)
+          return true
+        end
+      end
+    end
     return true
   end
 
@@ -3523,7 +3516,38 @@ function LeetCodeView:on_mouse_wheel(delta)
     return true
   end
 
-  if self.show_trend_panel and self.trend_panel_rect then
+  if self.show_pattern_modal then
+    if self.pattern_modal_tab == "topics" then
+      local limit = self.topic_page_limit or 12
+      if delta < 0 then
+        if (self.topic_page_skip or 0) + limit < (self.topic_matching_count or 0) then
+          self.topic_page_skip = (self.topic_page_skip or 0) + limit
+          core.redraw = true
+        end
+      elseif delta > 0 then
+        if (self.topic_page_skip or 0) >= limit then
+          self.topic_page_skip = self.topic_page_skip - limit
+          core.redraw = true
+        end
+      end
+    else
+      local limit = self.pattern_page_limit or 8
+      if delta < 0 then
+        if (self.pattern_page_skip or 0) + limit < (self.pattern_matching_count or 0) then
+          self.pattern_page_skip = (self.pattern_page_skip or 0) + limit
+          core.redraw = true
+        end
+      elseif delta > 0 then
+        if (self.pattern_page_skip or 0) >= limit then
+          self.pattern_page_skip = self.pattern_page_skip - limit
+          core.redraw = true
+        end
+      end
+    end
+    return true
+  end
+
+  if self.state == "problem" and self.show_trend_panel and self.trend_panel_rect then
     local mx = core.root_view and core.root_view.mouse and core.root_view.mouse.x or 0
     local my = core.root_view and core.root_view.mouse and core.root_view.mouse.y or 0
     local r = self.trend_panel_rect
@@ -3538,7 +3562,7 @@ function LeetCodeView:on_mouse_wheel(delta)
     self.scroll_y = math.max(0, math.min(self.max_scroll or 0, self.scroll_y - delta * 40))
     core.redraw = true
   elseif self.state == "list" then
-    self.list_scroll_y = math.max(0, (self.list_scroll_y or 0) - delta * 40)
+    self.list_scroll_y = math.max(0, math.min(self.list_max_scroll or math.huge, (self.list_scroll_y or 0) - delta * 40))
     core.redraw = true
   end
   return true
@@ -3784,6 +3808,8 @@ function LeetCodeView:draw_pattern_modal(x, y, w, h)
     renderer.draw_rect(rst_x, hy, rst_tw, 1*SCALE, (cur_top ~= "ALL") and LC_COLORS.easy or style.dim)
     renderer.draw_rect(rst_x, hy + tab_h - 1*SCALE, rst_tw, 1*SCALE, (cur_top ~= "ALL") and LC_COLORS.easy or style.dim)
     renderer.draw_text(style.font, rst_lbl, rst_x + 6*SCALE, hy + 4*SCALE, (cur_top ~= "ALL") and LC_COLORS.easy or style.dim)
+  else
+    self.pattern_modal_reset_topic_rect = nil
   end
 
   hy = hy + tab_h + 8*SCALE
@@ -5085,6 +5111,8 @@ function LeetCodeView:draw()
     cy = cy + 30*SCALE
 
     -- Autocomplete Dropdown (if active)
+    self.dropdown_rect = nil
+    self.dropdown_items = nil
     if self.search_focus and self.search_input and self.search_input ~= "" then
       local query = self.search_input:match("(%S+)$") or ""
       local prefix = ""
@@ -5132,10 +5160,12 @@ function LeetCodeView:draw()
     self.problem_rows = {}
     local bottom_bar_h = 36*SCALE
     local list_max_h = (y + h - bottom_bar_h) - cy
+    local problems = self.problems or {}
+    self.list_max_scroll = math.max(0, (#problems * 24*SCALE) - list_max_h)
+    self.list_scroll_y = math.max(0, math.min(self.list_max_scroll, self.list_scroll_y or 0))
     core.push_clip_rect(cx, cy, cw, list_max_h)
 
     local row_y = cy - (self.list_scroll_y or 0)
-    local problems = self.problems or {}
 
     for pi, prob in ipairs(problems) do
       if row_y + 24*SCALE >= cy and row_y <= cy + list_max_h then
@@ -5174,7 +5204,11 @@ function LeetCodeView:draw()
         renderer.draw_text(style.font, p_title, cx + 50*SCALE, row_y + 4*SCALE, title_fg)
         core.pop_clip_rect()
 
-        table.insert(self.problem_rows, {x=cx, y=row_y, w=cw, h=24*SCALE, idx=pi})
+        local ry1 = math.max(cy, row_y)
+        local ry2 = math.min(cy + list_max_h, row_y + 24*SCALE)
+        if ry2 > ry1 then
+          table.insert(self.problem_rows, {x=cx, y=ry1, w=cw, h=ry2 - ry1, idx=pi})
+        end
       end
       row_y = row_y + 24*SCALE
     end
@@ -5404,10 +5438,27 @@ function LeetCodeView:draw()
     cy = cy + 6*SCALE
 
     -- Scrollable Rich Content Area
-    local scroll_area_h = (y + h - 16*SCALE) - cy
-    core.push_clip_rect(cx, cy, cw, scroll_area_h)
-    local inner_cy = cy - self.scroll_y
+    local scroll_top = cy
+    local scroll_area_h = (y + h - 16*SCALE) - scroll_top
+    local scroll_bot = scroll_top + scroll_area_h
+    core.push_clip_rect(cx, scroll_top, cw, scroll_area_h)
+    self.image_links = {}
+    local inner_cy = scroll_top - self.scroll_y
     inner_cy = draw_rich_content(style.font, p.content_plain, cx + 4*SCALE, inner_cy, cw - 8*SCALE, self.scroll_y)
+    -- Clamp recorded image_links strictly within the scrollable viewport
+    if self.image_links and #self.image_links > 0 then
+      local clamped_links = {}
+      for _, lnk in ipairs(self.image_links) do
+        local ly1 = math.max(scroll_top, lnk.y)
+        local ly2 = math.min(scroll_bot, lnk.y + lnk.h)
+        if ly2 > ly1 then
+          lnk.y = ly1
+          lnk.h = ly2 - ly1
+          table.insert(clamped_links, lnk)
+        end
+      end
+      self.image_links = clamped_links
+    end
 
     -- Similar Problems section (scrolls with content)
     self.similar_buttons = {}
@@ -5442,20 +5493,24 @@ function LeetCodeView:draw()
         renderer.draw_rect(badge_x, inner_cy + 3*SCALE, badge_w, row_h - 6*SCALE, diff_col)
         renderer.draw_text(style.font, sq_diff, badge_x + 6*SCALE, inner_cy + 5*SCALE, style.background)
 
-        table.insert(self.similar_buttons, {
-          x    = cx + 4*SCALE,
-          y    = inner_cy,
-          w    = cw - 8*SCALE,
-          h    = row_h,
-          slug = sq_slug,
-          title = sq_title,
-        })
+        local sy1 = math.max(scroll_top, inner_cy)
+        local sy2 = math.min(scroll_bot, inner_cy + row_h)
+        if sy2 > sy1 then
+          table.insert(self.similar_buttons, {
+            x    = cx + 4*SCALE,
+            y    = sy1,
+            w    = cw - 8*SCALE,
+            h    = sy2 - sy1,
+            slug = sq_slug,
+            title = sq_title,
+          })
+        end
         inner_cy = inner_cy + row_h + 4*SCALE
       end
       inner_cy = inner_cy + 12*SCALE
     end
 
-    self.max_scroll = math.max(0, inner_cy - (cy - self.scroll_y) - scroll_area_h + 50*SCALE)
+    self.max_scroll = math.max(0, inner_cy - (scroll_top - self.scroll_y) - scroll_area_h + 50*SCALE)
     core.pop_clip_rect()
 
 
@@ -5842,38 +5897,41 @@ end
 -- ── mouse ──────────────────────────────────────────────────────────────
 
 function StudyPlanView:on_mouse_pressed(btn, x, y, clicks)
+  -- ── Dropdown has priority: check before btn filter and super scrollbar ──────
+  if self.show_dropdown then
+    if btn == "left" then
+      for i = #self.click_zones, 1, -1 do
+        local z = self.click_zones[i]
+        if z.action == "select_plan" or z.action == "toggle_dropdown" then
+          if x >= z.x and x <= z.x + z.w and y >= z.y and y <= z.y + z.h then
+            if z.action == "select_plan" then
+              self.current_plan_idx = z.idx
+              self.plan_slug = self.available_plans[z.idx].slug
+              self.show_dropdown = false
+              self.collapsed_sections = {}
+              self:fetch_plan()
+              core.redraw = true
+              return true
+            elseif z.action == "toggle_dropdown" then
+              self.show_dropdown = false
+              core.redraw = true
+              return true
+            end
+          end
+        end
+      end
+      self.show_dropdown = false
+      core.redraw = true
+    end
+    return true
+  end
+
   local res = StudyPlanView.super.on_mouse_pressed(self, btn, x, y, clicks)
   if res then return res end
   if btn ~= "left" then return false end
 
-  -- ── Dropdown has priority: check it first before anything else ──────
-  if self.show_dropdown then
-    for _, z in ipairs(self.click_zones) do
-      if z.action == "select_plan" or z.action == "toggle_dropdown" then
-        if x >= z.x and x <= z.x + z.w and y >= z.y and y <= z.y + z.h then
-          if z.action == "select_plan" then
-            self.current_plan_idx = z.idx
-            self.plan_slug = self.available_plans[z.idx].slug
-            self.show_dropdown = false
-            self.collapsed_sections = {}
-            self:fetch_plan()
-            core.redraw = true
-            return true
-          elseif z.action == "toggle_dropdown" then
-            self.show_dropdown = false
-            core.redraw = true
-            return true
-          end
-        end
-      end
-    end
-    -- Click outside dropdown closes it
-    self.show_dropdown = false
-    core.redraw = true
-    return true
-  end
-
-  for _, z in ipairs(self.click_zones) do
+  for i = #self.click_zones, 1, -1 do
+    local z = self.click_zones[i]
     if x >= z.x and x <= z.x + z.w and y >= z.y and y <= z.y + z.h then
       if z.action == "toggle_dropdown" then
         self.show_dropdown = true
@@ -5922,6 +5980,13 @@ function StudyPlanView:on_mouse_pressed(btn, x, y, clicks)
     end
   end
   return false
+end
+
+function StudyPlanView:on_mouse_wheel(delta, ...)
+  if self.show_dropdown then
+    return true
+  end
+  return StudyPlanView.super.on_mouse_wheel(self, delta, ...)
 end
 
 
@@ -6032,6 +6097,19 @@ function StudyPlanView:draw()
   local top_y       = self.position.y + pad - self.scroll.y
 
   -- ── LEFT: Dropdown ─────────────────────────────────────────────────
+  local view_top = self.position.y
+  local view_bot = self.position.y + H
+  local function add_left_zone(zone)
+    local zy1 = math.max(view_top, zone.y)
+    local zy2 = math.min(view_bot, zone.y + zone.h)
+    if zy2 > zy1 then
+      zone.y = zy1
+      zone.h = zy2 - zy1
+      table.insert(self.click_zones, zone)
+    end
+  end
+
+  core.push_clip_rect(left_x, view_top, left_w, H)
   local lx = left_x
   local ly = top_y
 
@@ -6039,11 +6117,11 @@ function StudyPlanView:draw()
   local dd_text    = "Study Plan: " .. plan_label .. " v"
   local dd_w       = math.min(style.big_font:get_width(dd_text) + 24, left_w)
   local dd_h       = style.big_font:get_height() + 8
-  local dd_hov     = mx >= lx and mx <= lx + dd_w and my >= ly and my <= ly + dd_h
+  local dd_hov     = (not self.show_dropdown) and (mx >= lx and mx <= lx + dd_w and my >= ly and my <= ly + dd_h and my >= view_top and my <= view_bot)
 
   renderer.draw_rect(lx, ly, dd_w, dd_h, dd_hov and style.line_highlight or style.background2 or style.background)
   renderer.draw_text(style.big_font, dd_text, lx + 8, ly + 4, style.text)
-  table.insert(self.click_zones, { x = lx, y = ly, w = dd_w, h = dd_h, action = "toggle_dropdown" })
+  add_left_zone({ x = lx, y = ly, w = dd_w, h = dd_h, action = "toggle_dropdown" })
   ly = ly + dd_h + 10
 
   -- ── LEFT: Problem list ─────────────────────────────────────────────
@@ -6064,10 +6142,10 @@ function StudyPlanView:draw()
         if (q.status == "AC" or q.status == "PAST_SOLVED") then done_count = done_count + 1 end
       end
       local hdr_text = string.format("%s %s  (%d/%d)", arrow, grp.name, done_count, #qs)
-      local hdr_hov  = mx >= lx and mx <= lx + left_w and my >= ly and my <= ly + fh + 4
+      local hdr_hov  = (not self.show_dropdown) and (mx >= lx and mx <= lx + left_w and my >= ly and my <= ly + fh + 4 and my >= view_top and my <= view_bot)
       renderer.draw_rect(lx, ly, left_w, fh + 4, hdr_hov and style.line_highlight or style.background)
       renderer.draw_text(style.font, hdr_text, lx + 4, ly + 2, style.text)
-      table.insert(self.click_zones, { x = lx, y = ly, w = left_w, h = fh + 4, action = "toggle_section", name = grp.name })
+      add_left_zone({ x = lx, y = ly, w = left_w, h = fh + 4, action = "toggle_section", name = grp.name })
       ly = ly + fh + 6
 
       if not collapsed then
@@ -6075,12 +6153,12 @@ function StudyPlanView:draw()
           local is_ac   = (q.status == "AC" or q.status == "PAST_SOLVED")
           local icon    = is_ac and "[+] " or "  "
           local q_color = is_ac and (style.good or { 0.3, 0.9, 0.5, 1 }) or style.text
-          local q_hov   = mx >= lx + 20 and mx <= lx + left_w and my >= ly and my <= ly + fh + 2
+          local q_hov   = (not self.show_dropdown) and (mx >= lx + 20 and mx <= lx + left_w and my >= ly and my <= ly + fh + 2 and my >= view_top and my <= view_bot)
           if q_hov then
             renderer.draw_rect(lx + 20, ly, left_w - 20, fh + 2, style.line_highlight)
           end
           renderer.draw_text(style.font, icon .. q.title, lx + 24, ly + 1, q_color)
-          table.insert(self.click_zones, {
+          add_left_zone({
             x = lx + 20, y = ly, w = left_w - 20, h = fh + 2,
             action = "open_problem", slug = q.titleSlug or q.slug or "", title = q.title or "",
           })
@@ -6090,6 +6168,7 @@ function StudyPlanView:draw()
       end
     end
   end
+  core.pop_clip_rect()
 
   -- ── RIGHT COLUMN ────────────────────────────────────────────────────
   local ry = self.position.y + 16
@@ -6100,7 +6179,7 @@ function StudyPlanView:draw()
   local ref_w   = style.font:get_width(ref_lbl) + 10
   local ref_h   = fh + 4
   local ref_x   = right_x + cal_panel_w - ref_w
-  local ref_hov = mx >= ref_x and mx <= ref_x + ref_w and my >= ry and my <= ry + ref_h
+  local ref_hov = (not self.show_dropdown) and (mx >= ref_x and mx <= ref_x + ref_w and my >= ry and my <= ry + ref_h)
   renderer.draw_rect(ref_x, ry, ref_w, ref_h, ref_hov and style.line_highlight or (style.background2 or style.background))
   renderer.draw_text(style.font, ref_lbl, ref_x + 5, ry + 2, ref_hov and style.accent or style.dim)
   table.insert(self.click_zones, { x = ref_x, y = ry, w = ref_w, h = ref_h, action = "refresh" })

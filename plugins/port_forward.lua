@@ -432,9 +432,19 @@ function PortForwardView:get_scrollable_size()
   return h
 end
 
+function PortForwardView:on_mouse_left()
+  self.hovered_btn = nil
+  core.redraw = true
+end
+
 function PortForwardView:on_mouse_pressed(button, x, y, clicks)
+  if x < self.position.x or x > self.position.x + self.size.x
+     or y < self.position.y or y > self.position.y + self.size.y then
+    return false
+  end
   local caught = PortForwardView.super.on_mouse_pressed(self, button, x, y, clicks)
-  if caught then return caught end
+  if caught then return true end
+  if button ~= "left" then return true end
   
   local lh = self:get_line_height()
   local ox, oy = self:get_content_offset()
@@ -470,9 +480,13 @@ function PortForwardView:on_mouse_pressed(button, x, y, clicks)
     end
     item_y = item_y + h + style.padding.y
   end
+  return true
 end
 
 function PortForwardView:draw()
+  self.add_btn_rect = nil
+  self.lt_btn_rect = nil
+  self.visit_btn_rect = nil
   self:draw_background(style.background)
   local lh = self:get_line_height()
   
@@ -484,15 +498,18 @@ function PortForwardView:draw()
   
   renderer.draw_text(style.big_font or style.font, "Port Forwarding Rules", x, y, style.text)
   
-  -- Add Rule Button
+  -- Add Rule & Add Public Tunnel Buttons (clamped within pane width)
   local btn_text = "+ Add Rule"
-  self.add_btn_rect = { x = x + 300, y = y, w = style.font:get_width(btn_text) + 20, h = lh * 1.5 }
+  local lt_btn_text = "+ Add Public Tunnel"
+  local add_w = style.font:get_width(btn_text) + 20
+  local lt_w = style.font:get_width(lt_btn_text) + 20
+  local max_right = self.position.x + self.size.x - style.padding.x
+  local add_x = math.max(x + 180, max_right - add_w - lt_w - 10)
+  self.add_btn_rect = { x = add_x, y = y, w = add_w, h = lh * 1.5 }
   renderer.draw_rect(self.add_btn_rect.x, self.add_btn_rect.y, self.add_btn_rect.w, self.add_btn_rect.h, style.accent or _COLOR_CACHE_3)
   renderer.draw_text(style.font, btn_text, self.add_btn_rect.x + 10, self.add_btn_rect.y + math.floor((self.add_btn_rect.h - style.font:get_height())/2), _COLOR_CACHE_1)
   
-  -- Add Public Tunnel Button
-  local lt_btn_text = "+ Add Public Tunnel"
-  self.lt_btn_rect = { x = self.add_btn_rect.x + self.add_btn_rect.w + 10, y = y, w = style.font:get_width(lt_btn_text) + 20, h = lh * 1.5 }
+  self.lt_btn_rect = { x = self.add_btn_rect.x + self.add_btn_rect.w + 10, y = y, w = lt_w, h = lh * 1.5 }
   renderer.draw_rect(self.lt_btn_rect.x, self.lt_btn_rect.y, self.lt_btn_rect.w, self.lt_btn_rect.h, _COLOR_CACHE_2)
   renderer.draw_text(style.font, lt_btn_text, self.lt_btn_rect.x + 10, self.lt_btn_rect.y + math.floor((self.lt_btn_rect.h - style.font:get_height())/2), _COLOR_CACHE_1)
   

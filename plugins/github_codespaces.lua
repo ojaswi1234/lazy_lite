@@ -17,6 +17,7 @@ local _COLOR_CACHE_11 = {255, 255, 255, 255}
 local command = require "core.command"
 local common = require "core.common"
 local style = require "core.style"
+local RootView = require "core.rootview"
 local process = require "process"
 local system = require "system"
 local PATHSEP = PATHSEP or package.config:sub(1,1)
@@ -938,33 +939,34 @@ if status_view then
   })
 end
 
--- Hook drawing to render the floating modal
-local old_root_draw = core.root_view.draw
-function core.root_view:draw()
-  old_root_draw(self)
-  
-  if not modal.active then return end
-  
+local function get_codespace_modal_rect(root_size)
   local max_w = 600 * SCALE
   local max_h = 400 * SCALE
-  
   if modal.state == "loading" then
-    -- Make the popup larger and more flexible for games
-    max_w = math.max(max_w, math.min(self.size.x - 100 * SCALE, 800 * SCALE))
-    max_h = math.max(max_h, math.min(self.size.y - 100 * SCALE, 600 * SCALE))
+    max_w = math.max(max_w, math.min(root_size.x - 100 * SCALE, 800 * SCALE))
+    max_h = math.max(max_h, math.min(root_size.y - 100 * SCALE, 600 * SCALE))
   elseif modal.state == "list" then
-    for idx, cs in ipairs(modal.codespaces) do
+    for _, cs in ipairs(modal.codespaces) do
       local txt_w = style.font:get_width(cs.name .. " (" .. cs.repo .. ")")
       max_w = math.max(max_w, txt_w + 200 * SCALE)
     end
     max_h = math.max(max_h, 120 * SCALE + #modal.codespaces * 40 * SCALE)
   end
+  local w = math.max(400 * SCALE, math.min(max_w, root_size.x - 40 * SCALE))
+  local h = math.max(250 * SCALE, math.min(max_h, root_size.y - 40 * SCALE))
+  local x = (root_size.x - w) / 2
+  local y = (root_size.y - h) / 2
+  return x, y, w, h
+end
+
+-- Hook drawing on RootView class (never shadow core.root_view instance methods)
+local old_root_draw = RootView.draw
+function RootView:draw()
+  old_root_draw(self)
   
-  -- Prevent modal from exceeding window size
-  local w = math.max(400 * SCALE, math.min(max_w, self.size.x - 40 * SCALE))
-  local h = math.max(250 * SCALE, math.min(max_h, self.size.y - 40 * SCALE))
-  local x = (self.size.x - w) / 2
-  local y = (self.size.y - h) / 2
+  if not modal.active then return end
+  
+  local x, y, w, h = get_codespace_modal_rect(self.size)
   
   renderer.draw_rect(0, 0, self.size.x, self.size.y, _COLOR_CACHE_7)
   renderer.draw_rect(x, y, w, h, style.background)
@@ -1387,25 +1389,21 @@ function core.on_event(type, ...)
         end
         return true
       end
+    elseif type == "mousemoved" then
+      core.request_cursor("arrow")
+      return true
+    elseif type == "mousewheel" then
+      return true
     elseif type == "mousepressed" then
       local button, mx, my = ...
-      local max_w = 600 * SCALE
-      local max_h = 400 * SCALE
-      if modal.state == "list" then
-        for idx, cs in ipairs(modal.codespaces) do
-          local txt_w = style.font:get_width(cs.name .. " (" .. cs.repo .. ")")
-          max_w = math.max(max_w, txt_w + 200 * SCALE)
-        end
-        max_h = math.max(max_h, 120 * SCALE + #modal.codespaces * 40 * SCALE)
-      end
-      local w, h = max_w, max_h
-      local px = (core.root_view.size.x - w) / 2
-      local py = (core.root_view.size.y - h) / 2
+      local px, py, w, h = get_codespace_modal_rect(core.root_view.size)
       
       if mx < px or mx > px + w or my < py or my > py + h then
-        modal.active = false
-        core.redraw = true
-      elseif modal.state == "list" then
+        if button == "left" then
+          modal.active = false
+          core.redraw = true
+        end
+      elseif button == "left" and modal.state == "list" then
         local list_y = py + 90 * SCALE
         for i, cs in ipairs(modal.codespaces) do
           local iy = list_y + (i - 1) * 40 * SCALE

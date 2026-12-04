@@ -322,32 +322,49 @@ function PodmanView:set_target_size(axis, value)
 end
 
 local function draw_icon_btn(self, icon, bx, by, color, action_fn, tooltip, visible)
+  if visible == false then
+    return bx
+  end
   local bw = style.icon_font:get_width(icon) + 16 * SCALE
   local btn_y = by - 5 * SCALE
   local btn_h = 30 * SCALE
-  table.insert(self.buttons, { x = bx, y = btn_y, w = bw, h = btn_h, action = action_fn })
-  
-  if visible ~= false then
-    local hovered = false
-    if self.mouse_x and self.mouse_y then
-      local in_bounds = self.mouse_x >= self.position.x and self.mouse_x <= self.position.x + self.size.x and
-                        self.mouse_y >= self.position.y and self.mouse_y <= self.position.y + self.size.y
-      if in_bounds and self.mouse_x >= bx and self.mouse_x <= bx + bw and self.mouse_y >= btn_y and self.mouse_y <= btn_y + btn_h then
-        hovered = true
-        self.hovered_btn = true
-      end
-    end
-
-    renderer.draw_text(style.icon_font, icon, bx + 8 * SCALE, btn_y + 5 * SCALE, hovered and style.text or color)
+  local vx, vy, vw, vh = self.position.x, self.position.y, self.size.x, self.size.y
+  local cx1 = math.max(vx, bx)
+  local cy1 = math.max(vy, btn_y)
+  local cx2 = math.min(vx + vw, bx + bw)
+  local cy2 = math.min(vy + vh, btn_y + btn_h)
+  if cx2 > cx1 and cy2 > cy1 then
+    table.insert(self.buttons, { x = cx1, y = cy1, w = cx2 - cx1, h = cy2 - cy1, action = action_fn })
   end
+
+  local hovered = false
+  if self.mouse_x and self.mouse_y and cx2 > cx1 and cy2 > cy1 then
+    if self.mouse_x >= cx1 and self.mouse_x <= cx2 and self.mouse_y >= cy1 and self.mouse_y <= cy2 then
+      hovered = true
+      self.hovered_btn = true
+    end
+  end
+
+  renderer.draw_text(style.icon_font, icon, bx + 8 * SCALE, btn_y + 5 * SCALE, hovered and style.text or color)
   return bx + bw
 end
 
+function PodmanView:get_scrollable_size()
+  return self.content_height or math.huge
+end
+
 function PodmanView:draw()
+  if not self.visible or self.size.x <= 1 then
+    self.buttons = {}
+    self.hovered_btn = nil
+    return
+  end
   self:draw_background(style.background2)
-  local x, y = self.position.x, self.position.y - self.scroll.y
+  core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
+  local start_y = self.position.y - self.scroll.y
+  local x, y = self.position.x, start_y
   local w, h = self.size.x, self.size.y
-  
+
   local in_bounds = self.mouse_x and self.mouse_y and 
                     self.mouse_x >= self.position.x and self.mouse_x <= self.position.x + self.size.x and
                     self.mouse_y >= self.position.y and self.mouse_y <= self.position.y + self.size.y
@@ -377,7 +394,11 @@ function PodmanView:draw()
       renderer.draw_text(style.font, tostring(#sec.data), x + w - 30 * SCALE, y + 5 * SCALE, style.dim)
     end
     
-    table.insert(self.buttons, { x = x, y = y, w = w, h = 25 * SCALE, action = function() sec.expanded = not sec.expanded; core.redraw = true end })
+    local sy1 = math.max(self.position.y, y)
+    local sy2 = math.min(self.position.y + self.size.y, y + 25 * SCALE)
+    if sy2 > sy1 then
+      table.insert(self.buttons, { x = x, y = sy1, w = w, h = sy2 - sy1, action = function() sec.expanded = not sec.expanded; core.redraw = true end })
+    end
     y = y + 25 * SCALE
     
     -- Items
@@ -620,12 +641,33 @@ function PodmanView:draw()
       end
     end
   end
+  self.content_height = (y - start_y) + 20 * SCALE
+  core.pop_clip_rect()
+  self:draw_scrollbar()
 end
 
 function PodmanView:on_mouse_moved(x, y, dx, dy)
+  if not self.visible or self.size.x <= 1
+     or x < self.position.x or x > self.position.x + self.size.x
+     or y < self.position.y or y > self.position.y + self.size.y then
+    if self.mouse_x or self.mouse_y or self.hovered_btn then
+      self.mouse_x = nil
+      self.mouse_y = nil
+      self.hovered_btn = nil
+      self.cursor = "arrow"
+      core.redraw = true
+    end
+    return
+  end
+
   local old_btn = self.hovered_btn
   self.mouse_x = x
   self.mouse_y = y
+
+  if PodmanView.super.on_mouse_moved(self, x, y, dx, dy) then
+    self.hovered_btn = nil
+    return true
+  end
   
   local hovered = nil
   if self.buttons then
@@ -650,19 +692,28 @@ function PodmanView:on_mouse_moved(x, y, dx, dy)
   if old_btn ~= self.hovered_btn then
     core.redraw = true
   end
+  return true
 end
 
 function PodmanView:on_mouse_left()
   self.mouse_x = nil
   self.mouse_y = nil
   self.hovered_btn = nil
+  self.buttons = {}
   self.cursor = "arrow"
-  core.request_cursor("arrow")
   core.redraw = true
 end
 
 function PodmanView:on_mouse_pressed(button, x, y, clicks)
-  if button == "left" then
+  if not self.visible or self.size.x <= 1
+     or x < self.position.x or x > self.position.x + self.size.x
+     or y < self.position.y or y > self.position.y + self.size.y then
+    return false
+  end
+  if PodmanView.super.on_mouse_pressed(self, button, x, y, clicks) then
+    return true
+  end
+  if button == "left" and self.buttons then
     for i = #self.buttons, 1, -1 do
       local r = self.buttons[i]
       if x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then
@@ -671,7 +722,7 @@ function PodmanView:on_mouse_pressed(button, x, y, clicks)
       end
     end
   end
-  return PodmanView.super.on_mouse_pressed(self, button, x, y, clicks)
+  return true
 end
 
 local podman_view = nil

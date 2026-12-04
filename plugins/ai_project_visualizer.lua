@@ -3145,14 +3145,28 @@ end
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Hit test: which node is under screen point (mx, my)?
 -- ─────────────────────────────────────────────────────────────────────────────
-function DiagramRenderer.node_at(nodes, mx, my, pan_x, pan_y, scale)
+function DiagramRenderer.node_at(nodes, mx, my, pan_x, pan_y, scale, view)
   if not nodes then return nil end
-  for _, n in ipairs(nodes) do
-    local sx, sy = DiagramRenderer.world_to_screen(n.x, n.y, pan_x, pan_y, scale)
-    local sw = (n.w or BASE_NODE_W) * scale
-    local sh = (n.h or BASE_NODE_H) * scale
-    if mx >= sx and mx <= sx + sw and my >= sy and my <= sy + sh then
-      return n
+  for idx = #nodes, 1, -1 do
+    local n = nodes[idx]
+    local is_ext = (n.external == true)
+    local is_file_real = false
+    if not is_ext and n.file and n.file ~= "" then
+      if view and view.is_file_real then
+        is_file_real = view:is_file_real(n.file)
+      elseif system.get_file_info(n.file) then
+        is_file_real = true
+      end
+    end
+    local is_suggested = (n.suggested == true or (is_ext and (not n.file or n.file == "")) or (not is_file_real))
+    local should_render_node = not (view and view.show_suggested_nodes == false and is_suggested)
+    if should_render_node then
+      local sx, sy = DiagramRenderer.world_to_screen(n.x, n.y, pan_x, pan_y, scale)
+      local sw = (n.w or BASE_NODE_W) * scale
+      local sh = (n.h or BASE_NODE_H) * scale
+      if mx >= sx and mx <= sx + sw and my >= sy and my <= sy + sh then
+        return n
+      end
     end
   end
   return nil
@@ -7032,7 +7046,7 @@ function DiagramRenderer.draw_audit_drawer(view, audit_data, ax, ay, aw, ah, mou
   if not audit_data then return {} end
   local font   = style.font
   local fsmall = style.code_font or font
-  local hit_rects = { findings = {} }
+  local hit_rects = { findings = {}, panel_bounds = { x = ax, y = ay, w = aw, h = ah } }
 
   draw_rect(ax, ay, aw, ah, { 18, 22, 30, 252 })
   draw_rect(ax, ay, 1, ah, COLORS.separator)
@@ -7332,7 +7346,7 @@ function DiagramRenderer.draw_inspector(view, node, edges, ix, iy, iw, ih, mouse
 
   if not node then
     renderer.draw_text(fsmall, "Select a component to inspect", math.floor(ix + 16), math.floor(iy + 24), COLORS.status_text)
-    return {}
+    return { panel_bounds = { x = ix, y = iy, w = iw, h = ih } }
   end
 
   local cur_y = iy + 12
@@ -7495,6 +7509,7 @@ function DiagramRenderer.draw_inspector(view, node, edges, ix, iy, iw, ih, mouse
         pill_x = ix + 14
         cur_y = cur_y + 20
       end
+      if cur_y + 18 > iy + ih - 24 then break end
       local phov = is_hovered(mouse_x, mouse_y, pill_x, cur_y, pw, 18)
       draw_rect(pill_x, cur_y, pw, 18, phov and { 45, 65, 85, 255 } or { 24, 34, 48, 220 })
       draw_rect(pill_x, cur_y, pw, 1,  phov and { 80, 200, 255, 255 } or { 45, 85, 130, 255 })
@@ -7520,6 +7535,7 @@ function DiagramRenderer.draw_inspector(view, node, edges, ix, iy, iw, ih, mouse
         pill_x = ix + 14
         cur_y = cur_y + 20
       end
+      if cur_y + 18 > iy + ih - 24 then break end
       local phov = is_hovered(mouse_x, mouse_y, pill_x, cur_y, pw, 18)
       draw_rect(pill_x, cur_y, pw, 18, phov and { 70, 55, 30, 255 } or { 40, 32, 20, 220 })
       draw_rect(pill_x, cur_y, pw, 1,  phov and { 255, 210, 80, 255 } or { 140, 100, 45, 255 })
@@ -7536,6 +7552,7 @@ function DiagramRenderer.draw_inspector(view, node, edges, ix, iy, iw, ih, mouse
   renderer.draw_text(fsmall, truncate(file_str, fsmall, iw - 28), math.floor(ix + 14), math.floor(cur_y), { 120, 180, 255, 255 })
 
   return {
+    panel_bounds   = { x = ix, y = iy, w = iw, h = ih },
     close_rect     = close_rect,
     focus_rect     = focus_rect,
     impact_rect    = impact_rect,
@@ -10184,6 +10201,7 @@ function VisualizerView:toggle_story_mode(tour_idx)
 end
 
 function VisualizerView:draw()
+  self.hero_rects = {}
   self:draw_background(style.background or { 24, 24, 28, 255 })
   local x, y, w, h = self:get_content_bounds()
   local tb_h   = DiagramRenderer.TOOLBAR_H or 36
@@ -10276,9 +10294,15 @@ function VisualizerView:draw()
     end
   end
 
+  local modal_occludes = (self.audit_finding_enlarged ~= nil) or (self.ai_insight ~= nil) or (self.ai_insight_loading == true)
+  local audit_occludes = (self.audit_open and self.audit_data ~= nil) or modal_occludes
+  local insp_occludes  = (self.inspector_open and self.inspector_node ~= nil) or audit_occludes
+
   -- 2. Left Activity Rail
+  local left_mx = (modal_occludes or (is_sidebar_mode and self.right_rail_open)) and nil or self.mouse_x
+  local left_my = (modal_occludes or (is_sidebar_mode and self.right_rail_open)) and nil or self.mouse_y
   self.rail_hit_rects = DiagramRenderer.draw_left_rail(
-    self, self.categories, self.active_category_idx, x, y + tb_h, rail_w, h - tb_h - st_h, self.mouse_x, self.mouse_y
+    self, self.categories, self.active_category_idx, x, y + tb_h, rail_w, h - tb_h - st_h, left_mx, left_my
   )
 
   -- 3. Right Activity Rail & Drawer
@@ -10287,17 +10311,21 @@ function VisualizerView:draw()
     draw_rect(x, y + tb_h, right_rail_x - x, h - tb_h - st_h, { 0, 0, 0, 110 })
   end
 
+  local rr_mx = insp_occludes and nil or self.mouse_x
+  local rr_my = insp_occludes and nil or self.mouse_y
   self.right_rail_hits = DiagramRenderer.draw_right_rail(
-    self, right_rail_x, y + tb_h, right_rail_w, h - tb_h - st_h, self.mouse_x, self.mouse_y
+    self, right_rail_x, y + tb_h, right_rail_w, h - tb_h - st_h, rr_mx, rr_my
   )
 
   -- 4. Draw Component Deep-Dive Inspector Drawer (if open)
   if self.inspector_open and self.inspector_node then
     local insp_w = is_sidebar_mode and math.min(320, w - 50) or math.min(340, math.floor(w * 0.35))
+    local in_mx = audit_occludes and nil or self.mouse_x
+    local in_my = audit_occludes and nil or self.mouse_y
     self.inspector_rects = DiagramRenderer.draw_inspector(
       self, self.inspector_node, diag and diag.edges or {},
       x + w - insp_w, y + tb_h, insp_w, h - tb_h - st_h,
-      self.mouse_x, self.mouse_y
+      in_mx, in_my
     )
   else
     self.inspector_rects = {}
@@ -10306,10 +10334,12 @@ function VisualizerView:draw()
   -- 5. Draw Architecture Audit Drawer (if open)
   if self.audit_open and self.audit_data then
     local audit_w = is_sidebar_mode and math.min(340, w - 50) or math.min(360, math.floor(w * 0.38))
+    local au_mx = modal_occludes and nil or self.mouse_x
+    local au_my = modal_occludes and nil or self.mouse_y
     self.audit_rects = DiagramRenderer.draw_audit_drawer(
       self, self.audit_data,
       x + w - audit_w, y + tb_h, audit_w, h - tb_h - st_h,
-      self.mouse_x, self.mouse_y
+      au_mx, au_my
     )
   else
     self.audit_rects = {}
@@ -10317,9 +10347,11 @@ function VisualizerView:draw()
 
   -- 6. Draw AI Architecture Insight Banner
   if self.ai_insight or self.ai_insight_loading then
+    local ai_mx = self.audit_finding_enlarged and nil or self.mouse_x
+    local ai_my = self.audit_finding_enlarged and nil or self.mouse_y
     self.ai_banner_rects = DiagramRenderer.draw_ai_insight_banner(
       self, self.ai_insight or { query = self.ai_insight_query, text = "Analyzing architecture graph..." },
-      cx, cy, cw, ch, self.mouse_x, self.mouse_y
+      cx, cy, cw, ch, ai_mx, ai_my
     )
   else
     self.ai_banner_rects = {}
@@ -10337,7 +10369,7 @@ function VisualizerView:draw()
   -- 8. Draw Toolbar (drawn on top so it always stays accessible and never obscured)
   self.toolbar_rects = DiagramRenderer.draw_toolbar(self, x, y, w, self.provider, self.model, node_cnt, edge_cnt, self.scale, self.mouse_x, self.mouse_y)
 
-  if self.show_tooltip and self.hovered_node and not self.inspector_open then
+  if self.show_tooltip and self.hovered_node and not self.inspector_open and not self.audit_open and not modal_occludes then
     DiagramRenderer.draw_tooltip(self, self.hovered_node, diag and diag.edges or {}, self.mouse_x, self.mouse_y)
   end
 
@@ -10350,100 +10382,322 @@ local function point_in_rect(px, py, rect)
          py >= rect.y and py <= rect.y + rect.h
 end
 
-function VisualizerView:on_mouse_pressed(button, px, py, clicks)
-  if button ~= "left" then return end
+local function get_view_layout(view)
+  local x, y, w, h = view:get_content_bounds()
+  local tb_h = DiagramRenderer.TOOLBAR_H or 36
+  local st_h = DiagramRenderer.STATUS_H or 28
+  local is_sidebar_mode = (w < 760 * SCALE)
+  local strip_w = (is_sidebar_mode and 44 or 54) * SCALE
+  local rail_w
+  if view.sidebar_collapsed then
+    rail_w = 44 * SCALE
+  elseif is_sidebar_mode then
+    rail_w = math.min(180 * SCALE, math.floor(w * 0.4))
+  else
+    rail_w = view.sidebar_w or (200 * SCALE)
+  end
+  local right_rail_w, rx2
+  if is_sidebar_mode then
+    if view.right_rail_open then
+      local panel_w = math.min(w - 50 * SCALE, 320 * SCALE)
+      right_rail_w = strip_w + panel_w
+      rx2 = x + w - right_rail_w
+    else
+      right_rail_w = strip_w
+      rx2 = x + w - strip_w
+    end
+  else
+    right_rail_w = (not view.right_rail_open) and strip_w or math.min(view.right_rail_w or (360 * SCALE), math.floor(w * 0.35))
+    rx2 = x + w - right_rail_w
+  end
+  local cx = x + rail_w
+  local cy = y + tb_h
+  local cw = math.max(w - rail_w - strip_w, 1)
+  local ch = math.max(h - tb_h - st_h, 1)
+  if not is_sidebar_mode and view.right_rail_open then
+    cw = math.max(w - rail_w - right_rail_w, 1)
+  end
+  return {
+    x = x, y = y, w = w, h = h, tb_h = tb_h, st_h = st_h,
+    is_sidebar_mode = is_sidebar_mode, strip_w = strip_w,
+    rail_w = rail_w, right_rail_w = right_rail_w,
+    rx2 = rx2, ry2 = y + tb_h, rh2 = h - tb_h - st_h,
+    cx = cx, cy = cy, cw = cw, ch = ch,
+  }
+end
 
-  -- 0a. Interactive Exploration Hero Click Handling (Unmapped / Ready State)
-  if self.hero_rects and (not self.diagrams or #self.categories == 0) then
-    if self.hero_rects.explore_btn and point_in_rect(px, py, self.hero_rects.explore_btn) then
-      self:start_analysis()
+local function visualizer_chrome_or_overlay_hit(view, px, py)
+  local L = get_view_layout(view)
+  if px >= L.x and px <= L.x + L.w and py >= L.y and py < L.y + L.tb_h then return true end
+  if px >= L.x and px <= L.x + L.w and py >= L.y + L.h - L.st_h and py <= L.y + L.h then return true end
+  if view.audit_finding_enlarged and view.audit_enlarged_rects and view.audit_enlarged_rects.is_enlarged then
+    local r = view.audit_enlarged_rects
+    if (r.card_bounds and point_in_rect(px, py, r.card_bounds)) or (r.backdrop_rect and point_in_rect(px, py, r.backdrop_rect)) then
       return true
     end
-    if self.hero_rects.provider_pill and point_in_rect(px, py, self.hero_rects.provider_pill) then
-      self:select_provider_dialog()
+  end
+  if (view.ai_insight or view.ai_insight_loading) and view.ai_banner_rects then
+    local r = view.ai_banner_rects
+    if (r.card_bounds and point_in_rect(px, py, r.card_bounds))
+       or (r.backdrop_rect and point_in_rect(px, py, r.backdrop_rect))
+       or (r.banner_rect and point_in_rect(px, py, r.banner_rect)) then
+      return true
+    end
+  end
+  if view.audit_open and view.audit_rects and view.audit_rects.panel_bounds and point_in_rect(px, py, view.audit_rects.panel_bounds) then
+    return true
+  end
+  if view.inspector_open and view.inspector_node and view.inspector_rects and view.inspector_rects.panel_bounds and point_in_rect(px, py, view.inspector_rects.panel_bounds) then
+    return true
+  end
+  if L.is_sidebar_mode and view.right_rail_open and px >= L.x and px < L.rx2 and py >= L.ry2 and py <= L.ry2 + L.rh2 then
+    return true
+  end
+  if px >= L.rx2 and px <= L.rx2 + L.right_rail_w and py >= L.ry2 and py <= L.ry2 + L.rh2 then
+    return true
+  end
+  if px >= L.x and px <= L.x + L.rail_w and py >= L.ry2 and py <= L.ry2 + L.rh2 then
+    return true
+  end
+  if px < L.cx or px > L.cx + L.cw or py < L.cy or py > L.cy + L.ch then
+    return true
+  end
+  return false
+end
+
+function VisualizerView:on_mouse_pressed(button, px, py, clicks)
+  if button ~= "left" then return false end
+  local L = get_view_layout(self)
+
+  -- 1. Top Chrome: Toolbar (Layer 8) & Status Bar — highest visual priority
+  if px >= L.x and px <= L.x + L.w and py >= L.y and py < L.y + L.tb_h then
+    local tb = self.toolbar_rects or {}
+    if tb.category_pill and point_in_rect(px, py, tb.category_pill) then self:pick_category_dialog(); return true end
+    if tb.ask_ai_rect and point_in_rect(px, py, tb.ask_ai_rect) then self:open_ai_ask(); return true end
+    if tb.audit_rect and point_in_rect(px, py, tb.audit_rect) then self:run_architecture_audit(); return true end
+    if tb.export_rect and point_in_rect(px, py, tb.export_rect) then self:export_svg(); return true end
+    if tb.guide_rect and point_in_rect(px, py, tb.guide_rect) then self:export_onboarding_guide(); return true end
+    if tb.search_rect and point_in_rect(px, py, tb.search_rect) then self:open_search_prompt(); return true end
+    if tb.search_clear_rect and point_in_rect(px, py, tb.search_clear_rect) then self:clear_search(); return true end
+    if tb.search_next_rect and point_in_rect(px, py, tb.search_next_rect) then self:find_next(); return true end
+    if tb.search_prev_rect and point_in_rect(px, py, tb.search_prev_rect) then self:find_prev(); return true end
+    if tb.focus_exit_rect and point_in_rect(px, py, tb.focus_exit_rect) then self:exit_focus_lens(); return true end
+    if tb.impact_exit_rect and point_in_rect(px, py, tb.impact_exit_rect) then self:clear_blast_radius(); return true end
+    if tb.flow_exit_rect and point_in_rect(px, py, tb.flow_exit_rect) then self:clear_flow_trace(); return true end
+    if tb.reanalyze_rect and point_in_rect(px, py, tb.reanalyze_rect) then self:reanalyze(); return true end
+    if tb.fit_rect and point_in_rect(px, py, tb.fit_rect) then self:fit_to_view(); return true end
+    if tb.zoom100_rect and point_in_rect(px, py, tb.zoom100_rect) then self:zoom_100(); return true end
+    if tb.zoom_in_rect and point_in_rect(px, py, tb.zoom_in_rect) then self:zoom_in(); return true end
+    if tb.zoom_out_rect and point_in_rect(px, py, tb.zoom_out_rect) then self:zoom_out(); return true end
+    if tb.provider_rect and point_in_rect(px, py, tb.provider_rect) then self:select_provider_dialog(); return true end
+    return true
+  end
+
+  if px >= L.x and px <= L.x + L.w and py >= L.y + L.h - L.st_h and py <= L.y + L.h then
+    return true
+  end
+
+  -- 2. Layer 7: Enlarged Architecture Audit Finding Modal (only within backdrop/card)
+  if self.audit_finding_enlarged and self.audit_enlarged_rects and self.audit_enlarged_rects.is_enlarged then
+    local r = self.audit_enlarged_rects
+    local in_modal = (r.card_bounds and point_in_rect(px, py, r.card_bounds)) or (r.backdrop_rect and point_in_rect(px, py, r.backdrop_rect))
+    if in_modal then
+      if r.dismiss_rect and point_in_rect(px, py, r.dismiss_rect) then
+        self:close_enlarged_audit()
+        return true
+      end
+      if (r.minimize_rect and point_in_rect(px, py, r.minimize_rect)) or
+         (r.footer_minimize_rect and point_in_rect(px, py, r.footer_minimize_rect)) then
+        self:close_enlarged_audit()
+        return true
+      end
+      if (r.copy_rect and point_in_rect(px, py, r.copy_rect)) or
+         (r.footer_copy_rect and point_in_rect(px, py, r.footer_copy_rect)) then
+        self:copy_audit_finding(self.audit_finding_enlarged)
+        return true
+      end
+      for _, pill in ipairs(r.node_pills or {}) do
+        if point_in_rect(px, py, pill) then
+          local diag = self:current_diagram()
+          if diag and diag.nodes then
+            for _, n in ipairs(diag.nodes) do
+              if n.id == pill.id then
+                self:center_on_node(n)
+                show_toast("Focused component: " .. (n.label or n.id))
+                break
+              end
+            end
+          end
+          return true
+        end
+      end
+      if r.card_bounds and point_in_rect(px, py, r.card_bounds) then
+        return true
+      end
+      if r.backdrop_rect and point_in_rect(px, py, r.backdrop_rect) then
+        self:close_enlarged_audit()
+        return true
+      end
       return true
     end
   end
 
-  -- 0b. Enlarged Architecture Audit Finding Modal Click Interception
-  if self.audit_finding_enlarged and self.audit_enlarged_rects and self.audit_enlarged_rects.is_enlarged then
-    local r = self.audit_enlarged_rects
-    -- 1. Close / Dismiss button (Esc or [X])
-    if r.dismiss_rect and point_in_rect(px, py, r.dismiss_rect) then
-      self:close_enlarged_audit()
-      return true
-    end
-    -- 2. Minimize button (header or footer)
-    if (r.minimize_rect and point_in_rect(px, py, r.minimize_rect)) or
-       (r.footer_minimize_rect and point_in_rect(px, py, r.footer_minimize_rect)) then
-      self:close_enlarged_audit()
-      return true
-    end
-    -- 3. Copy button (header or footer)
-    if (r.copy_rect and point_in_rect(px, py, r.copy_rect)) or
-       (r.footer_copy_rect and point_in_rect(px, py, r.footer_copy_rect)) then
-      self:copy_audit_finding(self.audit_finding_enlarged)
-      return true
-    end
-    -- 4. Component pills
-    for _, pill in ipairs(r.node_pills or {}) do
-      if point_in_rect(px, py, pill) then
-        local diag = self:current_diagram()
-        if diag and diag.nodes then
-          for _, n in ipairs(diag.nodes) do
-            if n.id == pill.id then
-              self:center_on_node(n)
-              show_toast("Focused component: " .. (n.label or n.id))
-              break
+  -- 3. Layer 6: AI Architecture Insight Banner & Enlarged Modal (includes loading state)
+  if (self.ai_insight or self.ai_insight_loading) and self.ai_banner_rects then
+    local r = self.ai_banner_rects
+    if r.is_enlarged then
+      local in_ai = (r.card_bounds and point_in_rect(px, py, r.card_bounds)) or (r.backdrop_rect and point_in_rect(px, py, r.backdrop_rect))
+      if in_ai then
+        if r.dismiss_rect and point_in_rect(px, py, r.dismiss_rect) then
+          self:clear_ai_insight()
+          return true
+        end
+        if (r.enlarge_rect and point_in_rect(px, py, r.enlarge_rect)) or
+           (r.footer_minimize_rect and point_in_rect(px, py, r.footer_minimize_rect)) then
+          self.ai_insight_enlarged = false
+          self.ai_insight_scroll_y = 0
+          core.redraw = true
+          return true
+        end
+        if self.ai_insight and ((r.copy_rect and point_in_rect(px, py, r.copy_rect)) or
+           (r.footer_copy_rect and point_in_rect(px, py, r.footer_copy_rect))) then
+          if system and system.set_clipboard and self.ai_insight.text then
+            system.set_clipboard(self.ai_insight.text)
+            show_toast("Copied AI Architecture Insight to clipboard!")
+          end
+          return true
+        end
+        if self.ai_insight then
+          for _, pill in ipairs(r.node_pills or {}) do
+            if point_in_rect(px, py, pill) then
+              local diag = self:current_diagram()
+              if diag and diag.nodes then
+                for _, n in ipairs(diag.nodes) do
+                  if n.id == pill.id then
+                    self:center_on_node(n)
+                    show_toast("Focused component: " .. (n.label or n.id))
+                    break
+                  end
+                end
+              end
+              return true
             end
           end
+        end
+        if r.card_bounds and point_in_rect(px, py, r.card_bounds) then
+          return true
+        end
+        if r.backdrop_rect and point_in_rect(px, py, r.backdrop_rect) then
+          self.ai_insight_enlarged = false
+          self.ai_insight_scroll_y = 0
+          core.redraw = true
+          return true
+        end
+        return true
+      end
+    else
+      if r.dismiss_rect and point_in_rect(px, py, r.dismiss_rect) then
+        self:clear_ai_insight()
+        return true
+      end
+      if r.enlarge_rect and point_in_rect(px, py, r.enlarge_rect) then
+        if self.ai_insight then
+          self.ai_insight_enlarged = true
+          self.ai_insight_scroll_y = 0
+          core.redraw = true
+        end
+        return true
+      end
+      if r.banner_rect and point_in_rect(px, py, r.banner_rect) then
+        if self.ai_insight then
+          self.ai_insight_enlarged = true
+          self.ai_insight_scroll_y = 0
+          core.redraw = true
         end
         return true
       end
     end
-    -- 5. Click inside card bounds (consume click so it doesn't pass through)
-    if r.card_bounds and point_in_rect(px, py, r.card_bounds) then
+  end
+
+  -- 4. Layer 5: Architecture Audit Drawer (drawn on top of Inspector & Right Rail)
+  if self.audit_open and self.audit_rects and self.audit_rects.panel_bounds
+     and point_in_rect(px, py, self.audit_rects.panel_bounds) then
+    if self.audit_rects.close_rect and point_in_rect(px, py, self.audit_rects.close_rect) then
+      self.audit_open = false
+      core.redraw = true
       return true
     end
-    -- 6. Click on backdrop outside card (minimizes enlarged card)
-    if r.backdrop_rect and point_in_rect(px, py, r.backdrop_rect) then
-      self:close_enlarged_audit()
-      return true
+    for _, fb in ipairs(self.audit_rects.findings or {}) do
+      if fb.enlarge_rect and point_in_rect(px, py, fb.enlarge_rect) then
+        if fb.finding then self:enlarge_audit_finding(fb.finding) end
+        return true
+      elseif point_in_rect(px, py, fb) then
+        if fb.finding then self:select_audit_finding(fb.finding) end
+        return true
+      end
     end
     return true
   end
 
-  -- Right Activity Rail (Secondary Sidebar) Click Handling
-  local tb_h   = DiagramRenderer.TOOLBAR_H or 36
-  local st_h   = DiagramRenderer.STATUS_H or 28
-  local is_sidebar_mode = (self.size.x < 760 * SCALE)
-  local strip_w = (is_sidebar_mode and 44 or 54) * SCALE
-  local right_rail_w
-  local rx2
-  if is_sidebar_mode then
-    if self.right_rail_open then
-      local panel_w = math.min(self.size.x - 50 * SCALE, 320 * SCALE)
-      right_rail_w = strip_w + panel_w
-      rx2 = self.position.x + self.size.x - right_rail_w
-      -- If clicked on dimmed canvas backdrop outside overlay drawer, close the drawer!
-      if px >= self.position.x and px < rx2 and py >= self.position.y + tb_h and py <= self.position.y + self.size.y - st_h then
-        self.right_rail_open = false
+  -- 5. Layer 4: Inspector Drawer (drawn on top of Right Rail)
+  if self.inspector_open and self.inspector_node and self.inspector_rects then
+    local ire = self.inspector_rects
+    if ire.panel_bounds and point_in_rect(px, py, ire.panel_bounds) then
+      if ire.close_rect and point_in_rect(px, py, ire.close_rect) then
+        self.inspector_open = false
         core.redraw = true
         return true
       end
-    else
-      right_rail_w = strip_w
-      rx2 = self.position.x + self.size.x - strip_w
+      if ire.focus_rect and point_in_rect(px, py, ire.focus_rect) then
+        self:toggle_focus_lens(self.inspector_node.id)
+        return true
+      end
+      if ire.impact_rect and point_in_rect(px, py, ire.impact_rect) then
+        self:toggle_blast_radius(self.inspector_node.id)
+        return true
+      end
+      if ire.flow_rect and point_in_rect(px, py, ire.flow_rect) then
+        if self.flow_trace and self.flow_trace.source == self.inspector_node.id then
+          self:clear_flow_trace()
+        else
+          self:start_flow_trace(self.inspector_node.id)
+        end
+        return true
+      end
+      if ire.jump_rect and point_in_rect(px, py, ire.jump_rect) then
+        open_node_file(self.inspector_node)
+        return true
+      end
+      if ire.neighbor_rects then
+        for nid, nrect in pairs(ire.neighbor_rects) do
+          if point_in_rect(px, py, nrect) then
+            local diag = self:current_diagram()
+            if diag and diag.nodes then
+              for _, n in ipairs(diag.nodes) do
+                if n.id == nid then
+                  self.inspector_node = n
+                  core.redraw = true
+                  return true
+                end
+              end
+            end
+          end
+        end
+      end
+      return true
     end
-  else
-    right_rail_w = (not self.right_rail_open) and strip_w or math.min(self.right_rail_w or (360 * SCALE), math.floor(self.size.x * 0.35))
-    rx2 = self.position.x + self.size.x - right_rail_w
   end
-  local ry2 = self.position.y + tb_h
-  local rw2 = right_rail_w
-  local rh2 = self.size.y - tb_h - st_h
 
-  if px >= rx2 and px <= rx2 + rw2 and py >= ry2 and py <= ry2 + rh2 then
+  -- 6. Layer 3: Right Activity Rail & Sidebar Scrim
+  if L.is_sidebar_mode and self.right_rail_open then
+    if px >= L.x and px < L.rx2 and py >= L.ry2 and py <= L.ry2 + L.rh2 then
+      self.right_rail_open = false
+      core.redraw = true
+      return true
+    end
+  end
+
+  if px >= L.rx2 and px <= L.rx2 + L.right_rail_w and py >= L.ry2 and py <= L.ry2 + L.rh2 then
     local hits = self.right_rail_hits or {}
 
     -- 1. Check Tab Icon Strip
@@ -10574,25 +10828,13 @@ function VisualizerView:on_mouse_pressed(button, px, py, clicks)
       end
     end
 
-    -- 5b. Check Tour Controls in Right Sidebar
+    -- 5c. Check Tour Controls in Right Sidebar
     if hits.tour_controls and self.right_rail_tab == "tour" then
       local tc = hits.tour_controls
-      if tc.start and point_in_rect(px, py, tc.start) then
-        self:start_story_mode()
-        return true
-      end
-      if tc.prev and point_in_rect(px, py, tc.prev) then
-        self:story_prev()
-        return true
-      end
-      if tc.next and point_in_rect(px, py, tc.next) then
-        self:story_next()
-        return true
-      end
-      if tc.exit and point_in_rect(px, py, tc.exit) then
-        self:exit_story_mode()
-        return true
-      end
+      if tc.start and point_in_rect(px, py, tc.start) then self:start_story_mode(); return true end
+      if tc.prev and point_in_rect(px, py, tc.prev) then self:story_prev(); return true end
+      if tc.next and point_in_rect(px, py, tc.next) then self:story_next(); return true end
+      if tc.exit and point_in_rect(px, py, tc.exit) then self:exit_story_mode(); return true end
     end
 
     -- 6. Check Flow Controls
@@ -10604,287 +10846,29 @@ function VisualizerView:on_mouse_pressed(button, px, py, clicks)
         if src_id then self:start_flow_trace(src_id) end
         return true
       end
-      if fc.clear and point_in_rect(px, py, fc.clear) then
-        self:clear_flow_trace()
-        return true
-      end
-      if fc.heatmap and point_in_rect(px, py, fc.heatmap) then
-        self:toggle_heatmap()
-        return true
-      end
-      if fc.tour and point_in_rect(px, py, fc.tour) then
-        self:toggle_story_mode()
-        return true
-      end
-      if fc.fit and point_in_rect(px, py, fc.fit) then
-        self:fit_to_view()
-        return true
-      end
+      if fc.clear and point_in_rect(px, py, fc.clear) then self:clear_flow_trace(); return true end
+      if fc.heatmap and point_in_rect(px, py, fc.heatmap) then self:toggle_heatmap(); return true end
+      if fc.tour and point_in_rect(px, py, fc.tour) then self:toggle_story_mode(); return true end
+      if fc.fit and point_in_rect(px, py, fc.fit) then self:fit_to_view(); return true end
     end
 
-    -- 7. Check Action Controls (Export SVG, Re-Analyze, Guide MD)
+    -- 7. Check Action Controls
     if hits.action_controls and self.right_rail_tab == "actions" then
       local ac = hits.action_controls
-      if ac.reanalyze and point_in_rect(px, py, ac.reanalyze) then
-        self:reanalyze()
-        return true
-      end
-      if ac.clean_cache and point_in_rect(px, py, ac.clean_cache) then
-        self:clean_and_sanitize_cache()
-        return true
-      end
-      if ac.toggle_suggestions and point_in_rect(px, py, ac.toggle_suggestions) then
-        self:toggle_suggested_nodes()
-        return true
-      end
-      if ac.toggle_suggestions and point_in_rect(px, py, ac.toggle_suggestions) then
-        self:toggle_suggested_nodes()
-        return true
-      end
-      if ac.export_svg and point_in_rect(px, py, ac.export_svg) then
-        self:export_svg()
-        return true
-      end
-      if ac.export_guide and point_in_rect(px, py, ac.export_guide) then
-        self:export_onboarding_guide()
-        return true
-      end
-      if ac.fit and point_in_rect(px, py, ac.fit) then
-        self:fit_to_view()
-        return true
-      end
-      if ac.zoom100 and point_in_rect(px, py, ac.zoom100) then
-        self:zoom_100()
-        return true
-      end
+      if ac.reanalyze and point_in_rect(px, py, ac.reanalyze) then self:reanalyze(); return true end
+      if ac.clean_cache and point_in_rect(px, py, ac.clean_cache) then self:clean_and_sanitize_cache(); return true end
+      if ac.toggle_suggestions and point_in_rect(px, py, ac.toggle_suggestions) then self:toggle_suggested_nodes(); return true end
+      if ac.export_svg and point_in_rect(px, py, ac.export_svg) then self:export_svg(); return true end
+      if ac.export_guide and point_in_rect(px, py, ac.export_guide) then self:export_onboarding_guide(); return true end
+      if ac.fit and point_in_rect(px, py, ac.fit) then self:fit_to_view(); return true end
+      if ac.zoom100 and point_in_rect(px, py, ac.zoom100) then self:zoom_100(); return true end
     end
 
     return true
   end
 
-  -- Toolbar Controls
-  if self.toolbar_rects and self.toolbar_rects.category_pill and point_in_rect(px, py, self.toolbar_rects.category_pill) then
-    self:pick_category_dialog()
-    return true
-  end
-  if self.toolbar_rects and self.toolbar_rects.ask_ai_rect and point_in_rect(px, py, self.toolbar_rects.ask_ai_rect) then
-    self:open_ai_ask()
-    return true
-  end
-  if self.toolbar_rects and self.toolbar_rects.audit_rect and point_in_rect(px, py, self.toolbar_rects.audit_rect) then
-    self:run_architecture_audit()
-    return true
-  end
-  -- AI Architecture Insight Banner & Enlarged Modal
-  if self.ai_insight and self.ai_banner_rects then
-    local r = self.ai_banner_rects
-    if r.is_enlarged then
-      -- 1. Close / Dismiss button
-      if r.dismiss_rect and point_in_rect(px, py, r.dismiss_rect) then
-        self:clear_ai_insight()
-        return true
-      end
-      -- 2. Minimize button (header or footer)
-      if (r.enlarge_rect and point_in_rect(px, py, r.enlarge_rect)) or
-         (r.footer_minimize_rect and point_in_rect(px, py, r.footer_minimize_rect)) then
-        self.ai_insight_enlarged = false
-        self.ai_insight_scroll_y = 0
-        core.redraw = true
-        return true
-      end
-      -- 3. Copy button (header or footer)
-      if (r.copy_rect and point_in_rect(px, py, r.copy_rect)) or
-         (r.footer_copy_rect and point_in_rect(px, py, r.footer_copy_rect)) then
-        if system and system.set_clipboard and self.ai_insight.text then
-          system.set_clipboard(self.ai_insight.text)
-          show_toast("Copied AI Architecture Insight to clipboard!")
-        end
-        return true
-      end
-      -- 4. Component pills
-      for _, pill in ipairs(r.node_pills or {}) do
-        if point_in_rect(px, py, pill) then
-          local diag = self:current_diagram()
-          if diag and diag.nodes then
-            for _, n in ipairs(diag.nodes) do
-              if n.id == pill.id then
-                self:center_on_node(n)
-                show_toast("Focused component: " .. (n.label or n.id))
-                break
-              end
-            end
-          end
-          return true
-        end
-      end
-      -- 5. Click inside card bounds (consume click so it doesn't pass through to canvas)
-      if r.card_bounds and point_in_rect(px, py, r.card_bounds) then
-        return true
-      end
-      -- 6. Click on backdrop outside card (minimizes enlarged card)
-      if r.backdrop_rect and point_in_rect(px, py, r.backdrop_rect) then
-        self.ai_insight_enlarged = false
-        self.ai_insight_scroll_y = 0
-        core.redraw = true
-        return true
-      end
-    else
-      -- Compact mode clicks
-      if r.dismiss_rect and point_in_rect(px, py, r.dismiss_rect) then
-        self:clear_ai_insight()
-        return true
-      end
-      if r.enlarge_rect and point_in_rect(px, py, r.enlarge_rect) then
-        self.ai_insight_enlarged = true
-        self.ai_insight_scroll_y = 0
-        core.redraw = true
-        return true
-      end
-      if r.banner_rect and point_in_rect(px, py, r.banner_rect) then
-        self.ai_insight_enlarged = true
-        self.ai_insight_scroll_y = 0
-        core.redraw = true
-        return true
-      end
-    end
-  end
-  if self.audit_open and self.audit_rects then
-    if self.audit_rects.close_rect and point_in_rect(px, py, self.audit_rects.close_rect) then
-      self.audit_open = false
-      core.redraw = true
-      return true
-    end
-    for _, fb in ipairs(self.audit_rects.findings or {}) do
-      if fb.enlarge_rect and point_in_rect(px, py, fb.enlarge_rect) then
-        if fb.finding then
-          self:enlarge_audit_finding(fb.finding)
-        end
-        return true
-      elseif point_in_rect(px, py, fb) then
-        if fb.finding then
-          self:select_audit_finding(fb.finding)
-        end
-        return true
-      end
-    end
-  end
-  if point_in_rect(px, py, self.toolbar_rects.export_rect) then
-    self:export_svg()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.guide_rect) then
-    self:export_onboarding_guide()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.search_rect) then
-    self:open_search_prompt()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.search_clear_rect) then
-    self:clear_search()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.search_next_rect) then
-    self:find_next()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.search_prev_rect) then
-    self:find_prev()
-    return true
-  end
-
-  if point_in_rect(px, py, self.toolbar_rects.focus_exit_rect) then
-    self:exit_focus_lens()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.impact_exit_rect) then
-    self:clear_blast_radius()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.reanalyze_rect) then
-    self:reanalyze()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.fit_rect) then
-    self:fit_to_view()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.zoom100_rect) then
-    self:zoom_100()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.zoom_in_rect) then
-    self:zoom_in()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.zoom_out_rect) then
-    self:zoom_out()
-    return true
-  end
-  if point_in_rect(px, py, self.toolbar_rects.provider_rect) then
-    self:select_provider_dialog()
-    return true
-  end
-
-  -- Inspector Drawer Actions
-  if self.inspector_open and self.inspector_node then
-    local ire = self.inspector_rects
-    if ire.close_rect and point_in_rect(px, py, ire.close_rect) then
-      self.inspector_open = false
-      core.redraw = true
-      return true
-    end
-    if ire.focus_rect and point_in_rect(px, py, ire.focus_rect) then
-      self:toggle_focus_lens(self.inspector_node.id)
-      return true
-    end
-    if ire.impact_rect and point_in_rect(px, py, ire.impact_rect) then
-      self:toggle_blast_radius(self.inspector_node.id)
-      return true
-    end
-    if ire.flow_rect and point_in_rect(px, py, ire.flow_rect) and self.inspector_node then
-      if self.flow_trace and self.flow_trace.source == self.inspector_node.id then
-        self:clear_flow_trace()
-      else
-        self:start_flow_trace(self.inspector_node.id)
-      end
-      return true
-    end
-    if ire.jump_rect and point_in_rect(px, py, ire.jump_rect) then
-      open_node_file(self.inspector_node)
-      return true
-    end
-    if ire.neighbor_rects then
-      for nid, nrect in pairs(ire.neighbor_rects) do
-        if point_in_rect(px, py, nrect) then
-          local diag = self:current_diagram()
-          if diag and diag.nodes then
-            for _, n in ipairs(diag.nodes) do
-              if n.id == nid then
-                self.inspector_node = n
-                core.redraw = true
-                return true
-              end
-            end
-          end
-        end
-      end
-    end
-  end
-
-  local tb_h   = DiagramRenderer.TOOLBAR_H or 36
-  local rail_w
-  if self.sidebar_collapsed then
-    rail_w = 44 * SCALE
-  elseif is_sidebar_mode then
-    rail_w = math.min(180 * SCALE, math.floor(self.size.x * 0.4))
-  else
-    rail_w = self.sidebar_w or (200 * SCALE)
-  end
-  DiagramRenderer.RAIL_W = rail_w
-  local st_h   = DiagramRenderer.STATUS_H or 28
-  if px >= self.position.x and px <= self.position.x + rail_w and
-     py >= self.position.y + tb_h and py <= self.position.y + self.size.y - st_h then
+  -- 7. Layer 2: Left Activity Rail
+  if px >= L.x and px <= L.x + L.rail_w and py >= L.ry2 and py <= L.ry2 + L.rh2 then
     if self.rail_hit_rects and self.rail_hit_rects.toggle_rect then
       local tr = self.rail_hit_rects.toggle_rect
       if px >= tr.x and px <= tr.x + tr.w and py >= tr.y and py <= tr.y + tr.h then
@@ -10903,30 +10887,44 @@ function VisualizerView:on_mouse_pressed(button, px, py, clicks)
     return true
   end
 
-  local diag = self:get_effective_diagram()
-  if diag and diag.nodes then
-    local node = DiagramRenderer.node_at(diag.nodes, px, py, self.pan_x, self.pan_y, self.scale)
-    if node then
-      if clicks and clicks >= 2 then
-        -- Double click: Toggle Subsystem Focus Lens
-        self:toggle_focus_lens(node.id)
-      else
-        -- Single click: Select and open Inspector Drawer
-        self:toggle_inspector(node)
-      end
+  -- 8. Layer 1: Canvas Hero (Unmapped / Ready State)
+  if self.hero_rects and not self.is_analyzing and not self.analysis_error and (not self.diagrams or #self.categories == 0) then
+    if self.hero_rects.explore_btn and point_in_rect(px, py, self.hero_rects.explore_btn) then
+      self:start_analysis()
+      return true
+    end
+    if self.hero_rects.provider_pill and point_in_rect(px, py, self.hero_rects.provider_pill) then
+      self:select_provider_dialog()
       return true
     end
   end
 
-  if self.active_audit_finding then
-    self.active_audit_finding = nil
-    core.redraw = true
+  -- 9. Layer 1: Diagram Canvas Nodes & Panning (restricted inside canvas rect)
+  if px >= L.cx and px <= L.cx + L.cw and py >= L.cy and py <= L.cy + L.ch then
+    local diag = self:get_effective_diagram()
+    if diag and diag.nodes then
+      local node = DiagramRenderer.node_at(diag.nodes, px, py, self.pan_x, self.pan_y, self.scale, self)
+      if node then
+        if clicks and clicks >= 2 then
+          self:toggle_focus_lens(node.id)
+        else
+          self:toggle_inspector(node)
+        end
+        return true
+      end
+    end
+
+    if self.active_audit_finding then
+      self.active_audit_finding = nil
+      core.redraw = true
+    end
+    self.dragging     = true
+    self.drag_start_x = px
+    self.drag_start_y = py
+    self.pan_start_x  = self.pan_x
+    self.pan_start_y  = self.pan_y
+    return true
   end
-  self.dragging     = true
-  self.drag_start_x = px
-  self.drag_start_y = py
-  self.pan_start_x  = self.pan_x
-  self.pan_start_y  = self.pan_y
   return true
 end
 
@@ -10939,10 +10937,6 @@ function VisualizerView:on_mouse_moved(px, py, dx, dy)
   self.mouse_x = px
   self.mouse_y = py
 
-  if py <= self.position.y + (DiagramRenderer.TOOLBAR_H or 36) then
-    core.redraw = true
-  end
-
   if self.dragging then
     self.pan_x = self.pan_start_x + (px - self.drag_start_x)
     self.pan_y = self.pan_start_y + (py - self.drag_start_y)
@@ -10950,9 +10944,18 @@ function VisualizerView:on_mouse_moved(px, py, dx, dy)
     return true
   end
 
-  local diag = self:current_diagram()
+  if visualizer_chrome_or_overlay_hit(self, px, py) then
+    if self.hovered_node ~= nil or self.show_tooltip then
+      self.hovered_node = nil
+      self.show_tooltip = false
+    end
+    core.redraw = true
+    return true
+  end
+
+  local diag = self:get_effective_diagram()
   if diag and diag.nodes then
-    local node = DiagramRenderer.node_at(diag.nodes, px, py, self.pan_x, self.pan_y, self.scale)
+    local node = DiagramRenderer.node_at(diag.nodes, px, py, self.pan_x, self.pan_y, self.scale, self)
     if node ~= self.hovered_node then
       self.hovered_node = node
       self.hover_timer  = system.get_time()
@@ -10960,34 +10963,52 @@ function VisualizerView:on_mouse_moved(px, py, dx, dy)
       core.redraw = true
     end
   end
+  return true
 end
 
 function VisualizerView:on_mouse_wheel(dy, dx)
   local mx = self.mouse_x or (self.position.x + self.size.x / 2)
   local my = self.mouse_y or (self.position.y + self.size.y / 2)
 
-  -- If Enlarged Audit Finding is active and mouse is over card bounds, scroll audit finding text
-  if self.audit_finding_enlarged and self.audit_enlarged_rects and self.audit_enlarged_rects.card_bounds then
-    if point_in_rect(mx, my, self.audit_enlarged_rects.card_bounds) then
-      local max_scroll = self.audit_enlarged_rects.max_scroll or 0
+  -- If Enlarged Audit Finding is active, handle card scroll or block backdrop wheel bleed
+  if self.audit_finding_enlarged and self.audit_enlarged_rects and self.audit_enlarged_rects.is_enlarged then
+    local r = self.audit_enlarged_rects
+    if r.card_bounds and point_in_rect(mx, my, r.card_bounds) then
+      local max_scroll = r.max_scroll or 0
       if max_scroll > 0 then
         self.audit_enlarged_scroll_y = math.max(0, math.min(max_scroll, (self.audit_enlarged_scroll_y or 0) - dy * 35))
         core.redraw = true
       end
       return true
     end
-  end
-
-  -- If AI Insight is enlarged and mouse is over card bounds, scroll insight text
-  if self.ai_insight and self.ai_insight_enlarged and self.ai_banner_rects and self.ai_banner_rects.card_bounds then
-    if point_in_rect(mx, my, self.ai_banner_rects.card_bounds) then
-      local max_scroll = self.ai_banner_rects.max_scroll or 0
-      if max_scroll > 0 then
-        self.ai_insight_scroll_y = math.max(0, math.min(max_scroll, (self.ai_insight_scroll_y or 0) - dy * 35))
-        core.redraw = true
-      end
+    if r.backdrop_rect and point_in_rect(mx, my, r.backdrop_rect) then
       return true
     end
+  end
+
+  -- If AI Insight is open, handle card scroll or block backdrop/banner wheel bleed
+  if (self.ai_insight or self.ai_insight_loading) and self.ai_banner_rects then
+    local r = self.ai_banner_rects
+    if r.is_enlarged then
+      if r.card_bounds and point_in_rect(mx, my, r.card_bounds) then
+        local max_scroll = r.max_scroll or 0
+        if max_scroll > 0 then
+          self.ai_insight_scroll_y = math.max(0, math.min(max_scroll, (self.ai_insight_scroll_y or 0) - dy * 35))
+          core.redraw = true
+        end
+        return true
+      end
+      if r.backdrop_rect and point_in_rect(mx, my, r.backdrop_rect) then
+        return true
+      end
+    elseif r.banner_rect and point_in_rect(mx, my, r.banner_rect) then
+      return true
+    end
+  end
+
+  -- Block canvas zoom/pan when pointer is over side panels, toolbar, status bar, or scrim
+  if visualizer_chrome_or_overlay_hit(self, mx, my) then
+    return true
   end
 
   local ctrl = keymap.modkeys and (keymap.modkeys["ctrl"] or keymap.modkeys["gui"])
@@ -10997,8 +11018,6 @@ function VisualizerView:on_mouse_wheel(dy, dx)
     local zoom_factor = (dy > 0) and 1.12 or 0.89
     local new_scale = math.max(0.3, math.min(3.5, self.scale * zoom_factor))
     if new_scale ~= self.scale then
-      local mx = self.mouse_x or (self.position.x + self.size.x / 2)
-      local my = self.mouse_y or (self.position.y + self.size.y / 2)
       local wx, wy = DiagramRenderer.screen_to_world(mx, my, self.pan_x, self.pan_y, self.scale)
       self.scale = new_scale
       self.pan_x = mx - wx * new_scale

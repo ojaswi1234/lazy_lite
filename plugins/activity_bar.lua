@@ -207,9 +207,13 @@ function ActivityBar:draw()
       renderer.draw_rect(x, item_y, self.size.x, cell, _COLOR_CACHE_1)
       if item.tooltip and item.tooltip ~= "" then
         local text = item.tooltip
-        local tx = x + self.size.x + 6 * SCALE
         local tw = style.font:get_width(text) + 16 * SCALE
         local th = style.font:get_height() + 8 * SCALE
+        local tx = x + self.size.x + 6 * SCALE
+        local root_w = (core.root_view and core.root_view.size and core.root_view.size.x) or (x + self.size.x)
+        if tx + tw > root_w then
+          tx = math.max(4 * SCALE, x - tw - 6 * SCALE)
+        end
         local ty = item_y + (cell - th) / 2
         core.root_view:defer_draw(function()
           renderer.draw_rect(tx, ty, tw, th, style.background3 or style.background)
@@ -245,9 +249,13 @@ function ActivityBar:draw()
     if hovered then
       renderer.draw_rect(x, auth_y, self.size.x, cell, _COLOR_CACHE_1)
       local text = self:get_auth_label() or "AGY Auth"
-      local tx = x + self.size.x + 6 * SCALE
       local tw = style.font:get_width(text) + 16 * SCALE
       local th = style.font:get_height() + 8 * SCALE
+      local tx = x + self.size.x + 6 * SCALE
+      local root_w = (core.root_view and core.root_view.size and core.root_view.size.x) or (x + self.size.x)
+      if tx + tw > root_w then
+        tx = math.max(4 * SCALE, x - tw - 6 * SCALE)
+      end
       local ty = auth_y + (cell - th) / 2
       core.root_view:defer_draw(function()
         renderer.draw_rect(tx, ty, tw, th, style.background3 or style.background)
@@ -322,26 +330,38 @@ function ActivityBar:draw()
 end
 
 function ActivityBar:on_mouse_moved(x, y)
+  if not self.visible or self.size.x <= 1
+     or x < self.position.x or x >= self.position.x + self.size.x
+     or y < self.position.y or y >= self.position.y + self.size.y then
+    if self.mouse_x or self.mouse_y then
+      self.mouse_x = nil
+      self.mouse_y = nil
+      core.redraw = true
+    end
+    return
+  end
+
   self.mouse_x = x
   self.mouse_y = y
   core.redraw = true
 
   local cell = 48 * SCALE
-  if x >= self.position.x and x < self.position.x + self.size.x then
-    local auth_y_top = self.position.y + self.size.y - cell
-    local items_bottom_y = self.position.y + (#self.items * cell)
-    if y >= auth_y_top and y < self.position.y + self.size.y and auth_y_top > items_bottom_y then
-      core.request_cursor("hand")
-      return
-    end
-    local rel_y = y - self.position.y
+  local auth_y_top = self.position.y + self.size.y - cell
+  local items_bottom_y = self.position.y + (#self.items * cell)
+  if y >= auth_y_top and y < self.position.y + self.size.y and auth_y_top > items_bottom_y then
+    core.request_cursor("hand")
+    return true
+  end
+  local rel_y = y - self.position.y
+  if y < self.position.y + (#self.items * cell) then
     local idx = math.floor(rel_y / cell) + 1
     if self.items[idx] then
       core.request_cursor("hand")
-      return
+      return true
     end
   end
   core.request_cursor("arrow")
+  return true
 end
 
 function ActivityBar:on_mouse_left()
@@ -352,36 +372,42 @@ function ActivityBar:on_mouse_left()
 end
 
 function ActivityBar:on_mouse_pressed(button, x, y, clicks)
-  if button == "left" then
-    local cell = 48 * SCALE
+  if not self.visible or self.size.x <= 1
+     or x < self.position.x or x >= self.position.x + self.size.x
+     or y < self.position.y or y >= self.position.y + self.size.y then
+    return false
+  end
+  if button ~= "left" then return true end
+
+  local cell = 48 * SCALE
+  -- Auth button is drawn at the bottom: from (position.y + size.y - cell) to (position.y + size.y)
+  local auth_y_top = self.position.y + self.size.y - cell
+  local items_bottom_y = self.position.y + (#self.items * cell)
+  if y >= auth_y_top and y < self.position.y + self.size.y and auth_y_top > items_bottom_y then
+    local inst = rawget(_G, "_ag_instance")
+    local email, ini, is_cli_authed = get_agy_account_info()
+    local is_authed = (inst and inst.auth_status == "logged_in") or is_cli_authed
     
-    -- Auth button is drawn at the bottom: from (position.y + size.y - cell) to (position.y + size.y)
-    local auth_y_top = self.position.y + self.size.y - cell
-    local items_bottom_y = self.position.y + (#self.items * cell)
-    if y >= auth_y_top and y < self.position.y + self.size.y and auth_y_top > items_bottom_y then
-      local inst = rawget(_G, "_ag_instance")
-      local email, ini, is_cli_authed = get_agy_account_info()
-      local is_authed = (inst and inst.auth_status == "logged_in") or is_cli_authed
-      
-      local cur_tool = config.ai_sidebar and config.ai_sidebar.active_tool or "agy"
-      if cur_tool == "cloud_api" then
-        if inst then
-          local sidebar = _G.get_sidebar_node and _G.get_sidebar_node(true)
-          if not sidebar or sidebar.active_view ~= inst then
-            command.perform("antigravity:toggle")
-          end
-          inst:submit("/api")
+    local cur_tool = config.ai_sidebar and config.ai_sidebar.active_tool or "agy"
+    if cur_tool == "cloud_api" then
+      if inst then
+        local sidebar = _G.get_sidebar_node and _G.get_sidebar_node(true)
+        if not sidebar or sidebar.active_view ~= inst then
+          command.perform("antigravity:toggle")
         end
-      elseif not is_authed then
-        command.perform("antigravity:auth")
-      else
-        command.perform("antigravity:toggle")
+        inst:submit("/api")
       end
-      return true
+    elseif not is_authed then
+      command.perform("antigravity:auth")
+    else
+      command.perform("antigravity:toggle")
     end
-    
-    -- Check regular items (drawn top-down from position.y)
-    local rel_y = y - self.position.y
+    return true
+  end
+  
+  -- Check regular items (drawn top-down from position.y)
+  local rel_y = y - self.position.y
+  if y < self.position.y + (#self.items * cell) then
     local idx = math.floor(rel_y / cell) + 1
     if self.items[idx] then
       local item = self.items[idx]
@@ -389,6 +415,7 @@ function ActivityBar:on_mouse_pressed(button, x, y, clicks)
       return true
     end
   end
+  return true
 end
 
 local activity_bar = nil

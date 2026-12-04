@@ -197,7 +197,12 @@ end
 
 
 function TreeView:on_mouse_moved(px, py, ...)
-  if not self.visible then return end
+  if not self.visible then
+    self.hovered_item = nil
+    self.tooltip.x, self.tooltip.y = nil, nil
+    self.tooltip.alpha = 0
+    return
+  end
   self.cursor_pos.x = px
   self.cursor_pos.y = py
   if TreeView.super.on_mouse_moved(self, px, py, ...) then
@@ -225,6 +230,13 @@ function TreeView:on_mouse_moved(px, py, ...)
   if not tooltip_changed then self.tooltip.x, self.tooltip.y = nil, nil end
 end
 
+function TreeView:on_mouse_left()
+  TreeView.super.on_mouse_left(self)
+  self.hovered_item = nil
+  self.tooltip.x, self.tooltip.y = nil, nil
+  self.tooltip.alpha = 0
+end
+
 
 function TreeView:update()
   -- update width
@@ -236,7 +248,12 @@ function TreeView:update()
     self:move_towards(self.size, "x", dest, nil, "treeview")
   end
 
-  if not self.visible then return end
+  if not self.visible then
+    self.hovered_item = nil
+    self.tooltip.x, self.tooltip.y = nil, nil
+    self.tooltip.alpha = 0
+    return
+  end
 
   local duration = system.get_time() - self.tooltip.begin
   if self.hovered_item and self.tooltip.x and duration > tooltip_delay then
@@ -251,7 +268,7 @@ function TreeView:update()
   -- this will make sure hovered_item is updated
   -- we don't want events when the thing is scrolling fast
   local dy = math.abs(self.scroll.to.y - self.scroll.y)
-  if self.scroll.to.y ~= 0 and dy < self:get_item_height() then
+  if self.scroll.to.y ~= 0 and dy < self:get_item_height() and not (menu and menu.show_context_menu) then
     self:on_mouse_moved(self.cursor_pos.x, self.cursor_pos.y, 0, 0)
   end
 
@@ -469,24 +486,37 @@ end
 -- Add a context menu to the treeview
 local menu = ContextMenu()
 
-local on_view_mouse_pressed = RootView.on_view_mouse_pressed
+local on_root_mouse_pressed = RootView.on_mouse_pressed
 local on_mouse_moved = RootView.on_mouse_moved
+local on_mouse_wheel = RootView.on_mouse_wheel
 local root_view_update = RootView.update
 local root_view_draw = RootView.draw
 
-function RootView:on_mouse_moved(...)
-  if menu:on_mouse_moved(...) then return end
-  on_mouse_moved(self, ...)
+function RootView:on_mouse_moved(x, y, dx, dy)
+  if menu.show_context_menu then
+    self.mouse.x, self.mouse.y = x, y
+  end
+  if menu:on_mouse_moved(x, y, dx, dy) then return end
+  on_mouse_moved(self, x, y, dx, dy)
 end
 
-function RootView.on_view_mouse_pressed(button, x, y, clicks)
-  -- We give the priority to the menu to process mouse pressed events.
+function RootView:on_mouse_pressed(button, x, y, clicks)
+  -- Priority to context menu before tab/divider handling or view switching
   if button == "right" then
     view.tooltip.alpha = 0
     view.tooltip.x, view.tooltip.y = nil, nil
   end
-  local handled = menu:on_mouse_pressed(button, x, y, clicks)
-  return handled or on_view_mouse_pressed(button, x, y, clicks)
+  if menu:on_mouse_pressed(button, x, y, clicks) then
+    return true
+  end
+  return on_root_mouse_pressed(self, button, x, y, clicks)
+end
+
+function RootView:on_mouse_wheel(...)
+  if menu.show_context_menu then
+    return true
+  end
+  return on_mouse_wheel(self, ...)
 end
 
 function RootView:update(...)
@@ -496,7 +526,11 @@ end
 
 function RootView:draw(...)
   root_view_draw(self, ...)
-  menu:draw()
+  if menu.show_context_menu then
+    menu:draw_context_menu()
+  else
+    menu:draw()
+  end
 end
 
 local on_quit_project = core.on_quit_project

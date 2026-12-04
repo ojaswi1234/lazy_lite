@@ -8,6 +8,7 @@ local config = require "core.config"
 local style = require "core.style"
 local command = require "core.command"
 local keymap = require "core.keymap"
+local View = require "core.view"
 
 -- Lazy load VFS to avoid circular dependency
 local VFS = nil
@@ -21,12 +22,16 @@ local function get_vfs()
   return VFS
 end
 
-local TreeView = {
-  cache = {},          -- { path: { expanded: bool, children: {name, type} } }
-  root = nil,
-  expanded = {},
-  selected = {},
-}
+local TreeView = View:extend()
+
+function TreeView:new()
+  TreeView.super.new(self)
+  self.name = "codespace_treeview"
+  self.cache = {}
+  self.root = nil
+  self.expanded = {}
+  self.selected = {}
+end
 
 -- Lazy load directory contents
 local function get_directory_contents(path)
@@ -66,7 +71,7 @@ function TreeView:toggle(path)
 end
 
 -- Draw a single tree item
-local function draw_item(path, depth, x, y, w, h)
+local function draw_item(self, path, depth, x, y, w, h)
   local vfs = get_vfs()
   if not vfs or not vfs.active then return false end
   
@@ -74,8 +79,13 @@ local function draw_item(path, depth, x, y, w, h)
   local rel_path = path:gsub(vfs.local_dir, "")
   local name = rel_path:match("[^/]+$") or rel_path
   
+  -- Draw selection indicator behind text
+  if self.selected and self.selected[path] then
+    renderer.draw_rect(x, y, w, h, style.selection)
+  end
+
   -- Get file info
-  local is_dir = self.expanded[path] or false
+  local is_dir = (self.expanded and self.expanded[path]) or false
   local entries = get_directory_contents(path)
   if entries and #entries > 0 then
     is_dir = true
@@ -89,24 +99,24 @@ local function draw_item(path, depth, x, y, w, h)
   local name_x = x + (depth + 1) * 20 * SCALE
   renderer.draw_text(style.code_font, name, name_x, y, style.text)
   
-  -- Draw selection indicator
-  if self.selected[path] then
-    renderer.draw_rect(x, y, w, h, style.selection)
-  end
-  
   return true
 end
 
 -- Draw the entire tree
-function TreeView:draw(x, y, w, h)
+function TreeView:draw()
   local vfs = get_vfs()
   if not vfs or not vfs.active then return end
   
+  self:draw_background(style.background2)
+  local x, y = self.position.x, self.position.y
+  local w, h = self.size.x, self.size.y
+  core.push_clip_rect(x, y, w, h)
+
   local line_h = style.code_font:get_height()
-  local current_y = y
+  local current_y = y - (self.scroll and self.scroll.y or 0)
   
   -- Draw root
-  if draw_item(vfs.local_dir, 0, x, current_y, w, line_h) then
+  if draw_item(self, vfs.local_dir, 0, x, current_y, w, line_h) then
     current_y = current_y + line_h
   end
   
@@ -121,12 +131,12 @@ function TreeView:draw(x, y, w, h)
       local child_path = path .. PATHSEP .. entry.name
       
       if entry.type == "dir" and self.expanded[child_path] then
-        if draw_item(child_path, depth + 1, x, current_y, w, line_h) then
+        if draw_item(self, child_path, depth + 1, x, current_y, w, line_h) then
           current_y = current_y + line_h
           draw_recursive(child_path, depth + 1)
         end
       else
-        if draw_item(child_path, depth + 1, x, current_y, w, line_h) then
+        if draw_item(self, child_path, depth + 1, x, current_y, w, line_h) then
           current_y = current_y + line_h
         end
       end
@@ -136,54 +146,63 @@ function TreeView:draw(x, y, w, h)
   if self.expanded[vfs.local_dir] then
     draw_recursive(vfs.local_dir, 0)
   end
+
+  core.pop_clip_rect()
 end
 
 -- Handle mouse clicks
 function TreeView:on_mouse_pressed(button, x, y, clicks)
   local vfs = get_vfs()
   if not vfs or not vfs.active then return false end
+  if x < self.position.x or x >= self.position.x + self.size.x
+     or y < self.position.y or y >= self.position.y + self.size.y then
+    return false
+  end
+  local caught = TreeView.super.on_mouse_pressed(self, button, x, y, clicks)
+  if caught then return true end
   
   if button == "left" and clicks == 1 then
     -- Find which item was clicked
     local line_h = style.code_font:get_height()
-    local current_y = self.position.y
+    local current_y = self.position.y - (self.scroll and self.scroll.y or 0)
     
-    -- Simple hit detection (can be improved)
+    -- Root hit detection
     if y >= current_y and y < current_y + line_h then
-      -- Root clicked
       self:toggle(vfs.local_dir)
       return true
     end
+    current_y = current_y + line_h
     
     -- Recursively check children
-    local function check_recursive(path, depth, current_y)
+    local function check_recursive(path, depth, cy)
       local entries = get_directory_contents(path)
-      if not entries then return current_y, false end
+      if not entries then return cy, false end
       
       for _, entry in ipairs(entries) do
         local child_path = path .. PATHSEP .. entry.name
-        current_y = current_y + line_h
-        
-        if y >= current_y and y < current_y + line_h then
+        if y >= cy and y < cy + line_h then
           self:toggle(child_path)
-          return current_y, true
+          return cy + line_h, true
         end
+        cy = cy + line_h
         
         if entry.type == "dir" and self.expanded[child_path] then
-          current_y, found = check_recursive(child_path, depth + 1, current_y)
-          if found then return current_y, true end
+          local found
+          cy, found = check_recursive(child_path, depth + 1, cy)
+          if found then return cy, true end
         end
       end
       
-      return current_y, false
+      return cy, false
     end
     
     if self.expanded[vfs.local_dir] then
-      check_recursive(vfs.local_dir, 0, current_y + line_h)
+      local _, found = check_recursive(vfs.local_dir, 0, current_y)
+      if found then return true end
     end
   end
   
-  return false
+  return true
 end
 
 -- Handle keyboard navigation
@@ -210,19 +229,8 @@ end
 
 -- Create the treeview widget
 local function new_treeview()
-  local node = core.root_view:get_active_node()
-  local treeview = {
-    name = "codespace_treeview",
-    position = { x = 0, y = 0 },
-    size = { x = 200 * SCALE, y = 0 },
-    draw = TreeView.draw,
-    on_mouse_pressed = TreeView.on_mouse_pressed,
-    on_keypressed = TreeView.on_keypressed,
-    toggle = TreeView.toggle,
-    expanded = {},
-    selected = {}
-  }
-  
+  local treeview = TreeView()
+  treeview.size.x = 200 * SCALE
   return treeview
 end
 
