@@ -8372,20 +8372,6 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
   AGView.super.on_mouse_pressed(self, button, mx, my, clicks)
   core.set_active_view(self)
 
-  -- Guardrail badge click toggle
-  if self._guardrail_badge_rect and button == "left" then
-    local r = self._guardrail_badge_rect
-    if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      if core.guardrails and core.guardrails.circuit_tripped then
-        core.guardrails.reset_circuit_breaker()
-      else
-        command.perform("guardrails:toggle-plugin-dev-mode")
-      end
-      core.redraw = true
-      return true
-    end
-  end
-
   -- Full isolation for Chat Memory Tree View (prevents any background click-through)
   if self.show_history_tree then
     local function open_history_thread(target_thread, checkpoint_id, topic, is_fork)
@@ -9071,6 +9057,20 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
         end
       end
       return true
+    end
+
+    -- Guardrail badge click toggle (only when no modal/tree overlay is open)
+    if self._guardrail_badge_rect then
+      local r = self._guardrail_badge_rect
+      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+        if core.guardrails and core.guardrails.circuit_tripped then
+          core.guardrails.reset_circuit_breaker()
+        else
+          command.perform("guardrails:toggle-plugin-dev-mode")
+        end
+        core.redraw = true
+        return true
+      end
     end
 
     if self.hover_cloud_tools then
@@ -11483,14 +11483,26 @@ function AGView:draw(...)
       renderer.draw_rect(x, y, 1, h, P.border)
       return
     end
+    self._guardrail_badge_rect = nil
+    self._ed_auto_rect = nil
     self._auto_rect = nil
     self._ro_rect = nil
     self._voice_rect = nil
     self._model_rect = nil
     self._input_rect = nil
+    self._send_rect = nil
+    self._attach_rect = nil
     self._hitl_rects = nil
     self._insert_rects = nil
     self._starter_card_rects = nil
+    self._quick_action_rects = nil
+    self._cloud_ctrl_rects = nil
+    self._queue_run_rects = nil
+    self._queue_del_rects = nil
+    self._copy_rects = nil
+    self._link_rects = nil
+    self.tab_rects = nil
+    self.tab_stop_rects = nil
     local pad = 10 * SCALE
     local sf = style.font
     local tf = style.big_font or style.font
