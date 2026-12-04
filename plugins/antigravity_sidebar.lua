@@ -2256,7 +2256,7 @@ function AGView:submit(prompt, is_auto_continuation)
     self:state().has_session = true
     self:state().status = "idle"
     local tool_name = (tool and tool.name) or "Aether Engine"
-    local help_text = "Built-in commands:\n  `/help` - Show this message\n  `/reload` - Hot-reload MCP tools, servers & skills (zero restart)\n  `/clear` - Clear chat history & active swarm\n  `/api` - Manage API Keys & MCP Tools\n  `/team clear` - Disband active swarm (keeps chat history)\n  `/usage` - Show model usage\n  `/resume` - Resume a past conversation\n  `/prune` - Prune dead branches & compact memory tree"
+    local help_text = "Built-in commands:\n  `/help` - Show this message\n  `/reload` - Refresh MCP servers & skills from disk (zero pings)\n  `/reload test` - Run live stdio handshake test on all MCP servers\n  `/clear` - Clear chat history & active swarm\n  `/api` - Manage API Keys & MCP Tools\n  `/team clear` - Disband active swarm (keeps chat history)\n  `/usage` - Show model usage\n  `/resume` - Resume a past conversation\n  `/prune` - Prune dead branches & compact memory tree"
     core.add_thread(function()
       self:reload_tools_and_skills(true)
       local p = process.start({resolve_python_bin(), USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py", "--get-installed-skills"})
@@ -2442,8 +2442,39 @@ function AGView:submit(prompt, is_auto_continuation)
   if prompt_text == "/reload" or prompt_text == "/refresh" then
     self:state().input = ""
     self:_add_session("user", prompt_text)
+    local summary = self:reload_tools_and_skills(true)
+    if (self.installed_tools_count or 0) > 0 then
+      self.enable_tools = true
+    end
+    local lines = { string.format("⚡ **Refreshed %d MCP server(s)** and **%d skill(s)** from disk (zero idle handshakes):", summary.tools_count, summary.skills_count) }
+    local srv_names = {}
+    for srv_id, _ in pairs(self.installed_tools_map or {}) do
+      table.insert(srv_names, srv_id)
+    end
+    table.sort(srv_names)
+    for _, srv_id in ipairs(srv_names) do
+      local st = self.tool_health_map and self.tool_health_map[srv_id]
+      local status = st and st.status or "on_demand"
+      local icon = (status == "connected") and "🟢" or ((status == "needs_auth") and "🟡" or ((status == "error") and "🔴" or "⚡"))
+      local desc = (st and st.message) or "Ready on-demand"
+      table.insert(lines, string.format("- %s `%s`: %s", icon, srv_id, desc))
+    end
+    if #srv_names == 0 then
+      table.insert(lines, "- No MCP servers configured in `mcp_config.json`.")
+    else
+      table.insert(lines, "\n_(Run `/reload test` anytime to verify live stdio handshakes manually.)_")
+    end
+    self:_add_session("ai", table.concat(lines, "\n"))
+    self:state().scroll_to_bottom = true
+    core.redraw = true
+    return
+  end
+
+  if prompt_text == "/reload test" or prompt_text == "/refresh test" then
+    self:state().input = ""
+    self:_add_session("user", prompt_text)
     local summary = self:reload_tools_and_skills(false, function(results)
-      local lines = { "**Hot-Reload Complete (No Restart Needed):**" }
+      local lines = { "**Live MCP Handshake Check Complete:**" }
       for _, srv_res in ipairs(results) do
         local icon = (srv_res.status == "connected") and "🟢" or "⚠️"
         table.insert(lines, string.format("- %s `%s`: %s", icon, srv_res.id, srv_res.message or srv_res.status))
@@ -2460,7 +2491,7 @@ function AGView:submit(prompt, is_auto_continuation)
     if (self.installed_tools_count or 0) > 0 then
       self.enable_tools = true
     end
-    self:_add_session("ai", string.format("🔄 Hot-reloaded **%d MCP server(s)** and **%d skill(s)** from disk. Verifying server handshakes...", summary.tools_count, summary.skills_count))
+    self:_add_session("ai", string.format("🔄 Testing live handshakes for **%d MCP server(s)** and **%d skill(s)**...", summary.tools_count, summary.skills_count))
     self:state().scroll_to_bottom = true
     core.redraw = true
     return
@@ -3700,6 +3731,17 @@ function AGView:reload_tools_and_skills(quiet, on_all_tested)
       end
     end
 
+    local cat_cache = {}
+    local f_cc = io.open(USERDIR .. PATHSEP .. "scripts/mcp_catalog_cache.json", "r")
+    if f_cc then
+      local cc_raw = f_cc:read("*a")
+      f_cc:close()
+      local ok_c, cc_data = pcall(json.decode, cc_raw)
+      if ok_c and type(cc_data) == "table" then
+        cat_cache = cc_data
+      end
+    end
+
     local f_mc = io.open(USERDIR .. PATHSEP .. "scripts/mcp_config.json", "r")
     if f_mc then
       local mc_raw = f_mc:read("*a")
@@ -3707,15 +3749,47 @@ function AGView:reload_tools_and_skills(quiet, on_all_tested)
       local ok_m, mc_data = pcall(json.decode, mc_raw)
       if ok_m and type(mc_data) == "table" and type(mc_data.mcpServers) == "table" then
         self._tool_cfg_sigs = self._tool_cfg_sigs or {}
+        self.tool_health_map = self.tool_health_map or {}
         for k, srv_cfg in pairs(mc_data.mcpServers) do
           tools_map[k] = true
           tools_count = tools_count + 1
           table.insert(srv_ids, k)
           local ok_e, sig = pcall(json.encode, srv_cfg)
-          if ok_e and self._tool_cfg_sigs[k] and self._tool_cfg_sigs[k] ~= sig and self.tool_health_map then
+          if ok_e and self._tool_cfg_sigs[k] and self._tool_cfg_sigs[k] ~= sig then
             self.tool_health_map[k] = nil
           end
           if ok_e then self._tool_cfg_sigs[k] = sig end
+
+          -- Seed non-intrusive static status from cache/config without spawning child processes
+          if not self.tool_health_map[k] then
+            local missing_env = {}
+            if type(srv_cfg) == "table" and type(srv_cfg.env) == "table" then
+              for ek, ev in pairs(srv_cfg.env) do
+                if tostring(ev or "") == "" then
+                  table.insert(missing_env, ek)
+                end
+              end
+              table.sort(missing_env)
+            end
+            local prof = type(cat_cache[k]) == "table" and cat_cache[k] or {}
+            local cnt = tonumber(prof.tool_count) or 0
+            if #missing_env > 0 then
+              self.tool_health_map[k] = {
+                status = "needs_auth",
+                missing_env = missing_env,
+                tool_count = cnt,
+                tools = prof.key_tools,
+                message = "Missing credential: " .. table.concat(missing_env, ", ")
+              }
+            else
+              self.tool_health_map[k] = {
+                status = "on_demand",
+                tool_count = cnt,
+                tools = prof.key_tools,
+                message = cnt > 0 and string.format("Ready on-demand (%d tools) — zero idle overhead", cnt) or "Ready on-demand — connects automatically when needed"
+              }
+            end
+          end
         end
       end
     end
@@ -3766,12 +3840,6 @@ function AGView:reload_tools_and_skills(quiet, on_all_tested)
         end)
       end
     end
-  elseif not quiet then
-    for _, srv_id in ipairs(srv_ids) do
-      if not self.tool_health_map or not self.tool_health_map[srv_id] then
-        self:test_tool_health(srv_id)
-      end
-    end
   end
 
   return { tools_count = tools_count, skills_count = skills_count }
@@ -3785,13 +3853,8 @@ function AGView:fetch_marketplace()
   core.add_thread(function()
       local ok_json, json = pcall(require, "plugins.lsp.json")
       
-      -- Synchronously reload installed skills & MCP maps so UI reflects live disk state immediately
+      -- Synchronously reload installed skills & MCP readiness maps (zero background handshake pings)
       self:reload_tools_and_skills(true)
-      for k, _ in pairs(self.installed_tools_map or {}) do
-        if not self.tool_health_map or not self.tool_health_map[k] then
-          self:test_tool_health(k)
-        end
-      end
 
       local bridge = USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py"
       local py_bin = resolve_python_bin()
@@ -3838,6 +3901,27 @@ function AGView:fetch_marketplace()
       if ok and type(res) == "table" then
         if self.show_installed_skills then
           self.marketplace_skills = res
+          if self.show_tools_tab then
+            self.tool_health_map = self.tool_health_map or {}
+            for _, item in ipairs(res) do
+              if item.id then
+                local cur = self.tool_health_map[item.id]
+                if not cur or (cur.status ~= "connected" and cur.status ~= "testing") then
+                  local st = item.status or ((item.missing_env and #item.missing_env > 0) and "needs_auth" or "on_demand")
+                  local cnt = tonumber(item.tool_count) or 0
+                  self.tool_health_map[item.id] = {
+                    status = st,
+                    tool_count = cnt,
+                    tools = item.key_tools,
+                    missing_env = item.missing_env,
+                    message = (st == "needs_auth" and item.missing_env and #item.missing_env > 0)
+                      and ("Missing credential: " .. table.concat(item.missing_env, ", "))
+                      or (cnt > 0 and string.format("Ready on-demand (%d tools) — zero idle overhead", cnt) or "Ready on-demand — connects automatically when needed")
+                  }
+                end
+              end
+            end
+          end
         else
           self.marketplace_skills = res.skills or res.data or {}
           self.market_total_pages = res.total_pages or 1
@@ -3874,11 +3958,12 @@ function AGView:open_tool_config(tool_item)
   local tool_title = (type(tool_item) == "table" and (tool_item.title or tool_item.name)) or tool_id
   local ok_json, json = pcall(require, "plugins.lsp.json")
 
+  local cached_health = self.tool_health_map and self.tool_health_map[tool_id]
   self.active_tool_config = {
     id = tool_id,
     title = tool_title,
     is_loading = true,
-    test_result = nil,
+    test_result = cached_health or { status = "on_demand", message = "Lazy on-demand ready — click Test Handshake to probe manually." },
     config = {
       command = "npx",
       args = (tool_id:find("^gh/") and {"-y", "github:" .. tool_id:sub(4)} or {"-y", tool_id}),
@@ -3907,7 +3992,9 @@ function AGView:open_tool_config(tool_item)
     end
     if self.active_tool_config and self.active_tool_config.id == tool_id then
       self.active_tool_config.is_loading = false
-      self:test_tool_health(tool_id)
+      if self.tool_health_map and self.tool_health_map[tool_id] then
+        self.active_tool_config.test_result = self.tool_health_map[tool_id]
+      end
     end
     core.redraw = true
   end)
@@ -4649,8 +4736,8 @@ function AGView:draw()
     renderer.draw_text(sf, skill_txt, sx + 6 * SCALE, h_btn_y + math.floor((30 * SCALE - sf:get_height()) / 2), P.fg)
     table.insert(self._cloud_ctrl_rects, {id="skill", x=sx, y=h_btn_y, w=sw, h=30 * SCALE})
     
-    -- Draw Tools toggle
-    local tool_txt = self.enable_tools and "MCP: ON" or "MCP: OFF"
+    -- Draw Tools toggle (Lazy On-Demand Auto mode)
+    local tool_txt = self.enable_tools and "MCP: Auto" or "MCP: OFF"
     local tw = sf:get_width(tool_txt) + 12 * SCALE
     local tx = sx - 4 * SCALE - tw
     local tcol = self.hover_cloud_tools and P.bg_btn_hl or P.bg_btn
@@ -5422,11 +5509,11 @@ function AGView:draw()
           if #ld_srv > 16 then ld_srv = ld_srv:sub(1, 13) .. "..." end
           return string.format("Connected %s (%s tools)", ld_srv, ld_cnt)
         end
-        local srv = st:match("^Loading MCP%s*%((.-)%)")
+        local srv = st:match("^Loading MCP%s*%((.-)%)") or st:match("^Connecting MCP%s*%((.-)%)")
         if srv then
           srv = srv:gsub("^@modelcontextprotocol/server%-", ""):gsub("^server%-", "")
           if #srv > 16 then srv = srv:sub(1, 13) .. "..." end
-          return string.format("Connecting %s", srv)
+          return string.format("Connecting MCP (%s)", srv)
         end
         if st:match("^Loading MCP tools") or st:match("^Connecting MCP tools") then
           return "Connecting MCP tools"
@@ -10117,14 +10204,14 @@ end
     local cur_y = cy + hdr_h + pad
     local inner_w = cw - 2 * pad
 
-    -- 1. Live Health Handshake Banner
+    -- 1. Health & On-Demand Status Banner
     local banner_h = 54 * SCALE
     local b_bg = P.bg_darker
     local b_border = P.border
-    local b_status_icon = "🔄"
-    local b_status_text = "Testing Handshake & Stdio Connection..."
-    local b_sub_text = "Verifying MCP protocol handshake..."
-    local b_color = P.fg_dim
+    local b_status_icon = "⚡"
+    local b_status_text = "Lazy On-Demand Ready"
+    local b_sub_text = "Auto-connects only when your prompt needs it (click ⚡ Test Handshake to probe)."
+    local b_color = P.fg_accent
 
     if test_res then
       if test_res.status == "connected" then
@@ -10143,6 +10230,36 @@ end
         end
         b_sub_text = tools_list ~= "" and tools_list or "Stdio process is responding normally."
         b_color = {76, 175, 80, 255}
+      elseif test_res.status == "needs_auth" then
+        b_bg = {210, 153, 34, 28}
+        b_border = {242, 201, 76, 200}
+        b_status_icon = "🟡"
+        b_status_text = "Credentials Required (On-Demand Paused)"
+        b_sub_text = test_res.message or "Set missing environment variable(s) below, then click ⚡ Test Handshake."
+        b_color = {242, 201, 76, 255}
+      elseif test_res.status == "testing" then
+        b_bg = P.bg_darker
+        b_border = P.border
+        b_status_icon = "🔄"
+        b_status_text = "Testing Handshake & Stdio Connection..."
+        b_sub_text = "Verifying MCP protocol handshake..."
+        b_color = P.fg_dim
+      elseif test_res.status == "on_demand" then
+        local count = tonumber(test_res.tool_count) or 0
+        b_bg = {30, 110, 140, 28}
+        b_border = {56, 189, 248, 170}
+        b_status_icon = "⚡"
+        b_status_text = count > 0 and string.format("Lazy On-Demand Ready — %d Cached Tools", count) or "Lazy On-Demand Ready"
+        local tools_list = ""
+        if test_res.tools and #test_res.tools > 0 then
+          local names = {}
+          for idx, t in ipairs(test_res.tools) do
+            if idx <= 4 then table.insert(names, type(t) == "table" and (t.name or t.id) or tostring(t)) end
+          end
+          tools_list = "Key tools: " .. table.concat(names, ", ") .. (#test_res.tools > 4 and "..." or "")
+        end
+        b_sub_text = tools_list ~= "" and tools_list or "Zero idle background pings. Connects automatically when needed."
+        b_color = P.fg_accent
       elseif test_res.status == "error" then
         b_bg = {218, 54, 51, 30}
         b_border = {248, 81, 73, 220}
@@ -10691,9 +10808,14 @@ end
             if self.show_tools_tab then
               local h_info = self.tool_health_map and self.tool_health_map[skill.id]
               if h_info and h_info.status == "connected" then
-                local b_txt = "🟢 Active"
+                local cnt = tonumber(h_info.tool_count) or 0
+                local b_txt = cnt > 0 and string.format("🟢 Active (%d)", cnt) or "🟢 Active"
                 local bw = mf:get_width(b_txt) + 14 * SCALE
                 draw_market_badge(sx + 12 * SCALE, footer_y, bw, 22 * SCALE, {35, 134, 54, 35}, {46, 160, 67, 255}, b_txt, mf, {76, 175, 80, 255})
+              elseif h_info and h_info.status == "needs_auth" then
+                local b_txt = "🟡 Needs Auth"
+                local bw = mf:get_width(b_txt) + 14 * SCALE
+                draw_market_badge(sx + 12 * SCALE, footer_y, bw, 22 * SCALE, {210, 153, 34, 35}, {242, 201, 76, 220}, b_txt, mf, {242, 201, 76, 255})
               elseif h_info and h_info.status == "error" then
                 local b_txt = "🔴 Needs Auth"
                 local bw = mf:get_width(b_txt) + 14 * SCALE
@@ -10703,8 +10825,10 @@ end
                 local bw = mf:get_width(b_txt) + 14 * SCALE
                 draw_market_badge(sx + 12 * SCALE, footer_y, bw, 22 * SCALE, P.bg_btn, P.border, b_txt, mf, P.fg_accent)
               else
-                local inst_badge_w = mf:get_width("✓ Installed") + 14 * SCALE
-                draw_market_badge(sx + 12 * SCALE, footer_y, inst_badge_w, 22 * SCALE, {76, 175, 80, 35}, {76, 175, 80, 255}, "✓ Installed", mf, {76, 175, 80, 255})
+                local cnt = (h_info and tonumber(h_info.tool_count)) or tonumber(skill.tool_count) or 0
+                local b_txt = cnt > 0 and string.format("⚡ Auto (%d)", cnt) or "⚡ Auto"
+                local bw = mf:get_width(b_txt) + 14 * SCALE
+                draw_market_badge(sx + 12 * SCALE, footer_y, bw, 22 * SCALE, {30, 110, 140, 35}, {56, 189, 248, 220}, b_txt, mf, P.fg_accent)
               end
             else
               local inst_badge_w = mf:get_width("✓ Installed") + 14 * SCALE

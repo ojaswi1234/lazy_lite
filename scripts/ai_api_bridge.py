@@ -1596,20 +1596,108 @@ KNOWN_MCP_INFO = {
 # Universal Model Context Protocol (MCP) Semantic Discovery, Indexing & Execution Engine
 # ==================================================================================================
 
-DOMAIN_TAXONOMY = {
-    "Reverse Engineering & Decompilation": ["reverse", "decompile", "disassemble", "apktool", "jadx", "jeb", "smali"],
-    "Android & Mobile Analysis": ["android", "apk", "adb", "dex"],
-    "Binary & Native Inspection": ["binary", "native", "macho", "pe", "elf", "procedure", "assembly", "instruction", "call_graph"],
-    "Dynamic Debugging & Instrumentation": ["frida", "gdb", "rizin", "cutter", "debug", "session", "instrument"],
-    "Web & JavaScript Runtime": ["web", "javascript", "electron", "browser", "dom", "npm"],
-    "Packet & Network Protocol Analysis": ["packet", "pcap", "signal", "network"],
-    "Firmware & Hardware Extraction": ["firmware", "hardware", "flash"],
-    "Email & Messaging": ["gmail", "mail", "email", "message", "thread", "inbox", "slack"],
-    "Calendar & Scheduling": ["calendar", "event", "schedule", "meeting", "meet"],
-    "Google Docs & Office Suite": ["document", "sheet", "slide", "cells", "spreadsheet"],
-    "Cloud Drive & Storage": ["drive", "folder", "upload", "download", "storage", "database", "sql"],
-    "GitHub & Version Control": ["git", "github", "repo", "branch", "pull", "commit", "issue"]
+KNOWN_MCP_ROUTING = {
+    "google-workspace": {
+        "domains": ["Email & Messaging", "Calendar & Scheduling", "Google Docs & Office Suite", "Cloud Drive & Storage"],
+        "keywords": [
+            "gmail", "email", "emails", "inbox", "unread mail", "send email", "draft email",
+            "google workspace", "google drive", "gdrive", "google docs", "gdoc", "gdocs",
+            "google sheets", "gsheet", "gsheets", "spreadsheet", "google slides", "gslides",
+            "google calendar", "gcal", "google meet", "gmeet", "calendar event"
+        ],
+    },
+    "@modelcontextprotocol/server-github": {
+        "domains": ["GitHub & Version Control"],
+        "keywords": [
+            "github", "pull request", "pull requests", "octokit", "gist", "gh repo",
+            "fork repo", "github issue", "github issues", "create pr", "merge pr", "list prs"
+        ],
+    },
+    "github": {
+        "domains": ["GitHub & Version Control"],
+        "keywords": [
+            "github", "pull request", "pull requests", "octokit", "gist", "gh repo",
+            "fork repo", "github issue", "github issues", "create pr", "merge pr", "list prs"
+        ],
+    },
+    "rea-agents": {
+        "domains": [
+            "Reverse Engineering & Decompilation",
+            "Android & Mobile Analysis",
+            "Binary & Native Inspection",
+            "Dynamic Debugging & Instrumentation",
+            "Firmware & Hardware Extraction",
+        ],
+        "keywords": [
+            "rea", "rea-agents", "reverse engineer", "decompile", "disassemble", "apk",
+            "apktool", "jadx", "jeb", "smali", "dex", "frida", "ghidra", "rizin", "cutter",
+            "firmware", "macho", "mach-o", "asar", "crackme", "deobfuscate", "call graph"
+        ],
+    },
+    "rea": {
+        "domains": [
+            "Reverse Engineering & Decompilation",
+            "Android & Mobile Analysis",
+            "Binary & Native Inspection",
+            "Dynamic Debugging & Instrumentation",
+            "Firmware & Hardware Extraction",
+        ],
+        "keywords": [
+            "rea", "rea-agents", "reverse engineer", "decompile", "disassemble", "apk",
+            "apktool", "jadx", "jeb", "smali", "dex", "frida", "ghidra", "rizin", "cutter",
+            "firmware", "macho", "mach-o", "asar", "crackme", "deobfuscate", "call graph"
+        ],
+    },
+    "one-search-mcp": {
+        "domains": ["Web Search & Scraping"],
+        "keywords": [
+            "one-search", "one_search", "one-search-mcp", "scrape", "crawl", "sitemap",
+            "fetch url", "web search", "search online", "search the web", "extract webpage"
+        ],
+    },
+    "fetch": {
+        "domains": ["Web Search & Scraping"],
+        "keywords": ["fetch url", "scrape", "html to markdown", "webpage"],
+    },
+    "brave-search": {
+        "domains": ["Web Search & Scraping"],
+        "keywords": ["brave search", "web search", "search online", "latest news"],
+    },
+    "puppeteer": {
+        "domains": ["Web & JavaScript Runtime", "Web Search & Scraping"],
+        "keywords": ["puppeteer", "headless browser", "playwright", "dom", "screenshot url"],
+    },
+    "postgres": {
+        "domains": ["Database & SQL"],
+        "keywords": ["postgres", "postgresql", "psql", "pg_"],
+    },
+    "sqlite": {
+        "domains": ["Database & SQL"],
+        "keywords": ["sqlite", "sqlite3"],
+    },
 }
+
+DOMAIN_TAXONOMY = {
+    "Reverse Engineering & Decompilation": ["reverse", "decompile", "disassemble", "apktool", "jadx", "jeb", "smali", "ghidra"],
+    "Android & Mobile Analysis": ["android", "apk", "adb", "dex"],
+    "Binary & Native Inspection": ["binary", "native", "macho", "elf", "disassembly", "assembly", "call_graph", "opcode"],
+    "Dynamic Debugging & Instrumentation": ["frida", "gdb", "rizin", "cutter", "debugger", "instrument", "breakpoint"],
+    "Web Search & Scraping": ["scrape", "crawl", "sitemap", "search", "fetch", "url", "webpage"],
+    "Web & JavaScript Runtime": ["javascript", "electron", "browser", "dom", "npm", "asar"],
+    "Packet & Network Protocol Analysis": ["packet", "pcap", "wireshark", "tcpdump"],
+    "Firmware & Hardware Extraction": ["firmware", "bootloader", "flash", "jtag"],
+    "Email & Messaging": ["gmail", "email", "inbox", "draft", "slack", "chat"],
+    "Calendar & Scheduling": ["calendar", "schedule", "meeting", "gcal", "meet"],
+    "Google Docs & Office Suite": ["gdoc", "gsheet", "gslide", "spreadsheet", "slides", "presentation", "docs"],
+    "Cloud Drive & Storage": ["gdrive", "drive", "upload", "download", "bucket"],
+    "Database & SQL": ["postgres", "postgresql", "sqlite", "sql", "schema", "query"],
+    "GitHub & Version Control": ["github", "git", "repo", "repository", "branch", "pull", "commit", "issue"]
+}
+
+def _word_hit(text_lower, token_set, kw):
+    if " " in kw or "-" in kw or "_" in kw:
+        return bool(re.search(rf'(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])', text_lower))
+    return kw in token_set
 
 def stem(word):
     word = (word or "").lower()
@@ -1631,24 +1719,53 @@ def tokenize(text):
     }
     return [stem(w) for w in raw if w not in stop]
 
-def classify_mcp_tools(tools):
+def classify_mcp_tools(tools, srv_name=""):
+    """Classify MCP tools into clean domains using exact token boundaries (no substring false positives)."""
     names_and_descs = " ".join([getattr(t, "name", "") + " " + getattr(t, "description", "") for t in tools]).lower()
+    tokens = set(re.findall(r'[a-z0-9]+', names_and_descs))
+    snake_tokens = set(re.findall(r'[a-z0-9_]+', names_and_descs))
+    all_tokens = tokens | snake_tokens
+
+    known = KNOWN_MCP_ROUTING.get(srv_name) or KNOWN_MCP_ROUTING.get((srv_name or "").split("/")[-1].replace("server-", ""))
+    allowed_domains = set(known["domains"]) if known else None
+
     matched = []
     for domain, kws in DOMAIN_TAXONOMY.items():
-        if any(kw in names_and_descs for kw in kws):
+        if allowed_domains is not None and domain not in allowed_domains:
+            continue
+        hits = sum(1 for kw in kws if _word_hit(names_and_descs, all_tokens, kw))
+        threshold = 1 if len(tools) <= 6 else 2
+        if hits >= threshold:
             matched.append(domain)
+    if not matched and allowed_domains:
+        matched = list(known["domains"])
     return matched
 
 def get_mcp_catalog_cache_path():
     config_dir = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(config_dir, "mcp_catalog_cache.json")
 
+def sanitize_catalog_domains(srv_name, domains):
+    if not isinstance(domains, list):
+        return []
+    known = KNOWN_MCP_ROUTING.get(srv_name) or KNOWN_MCP_ROUTING.get((srv_name or "").split("/")[-1].replace("server-", ""))
+    if known:
+        allowed = set(known["domains"])
+        filtered = [d for d in domains if d in allowed]
+        return filtered if filtered else list(known["domains"])
+    return [d for d in domains if isinstance(d, str)][:6]
+
 def load_mcp_catalog_cache():
     p = get_mcp_catalog_cache_path()
     if os.path.exists(p):
         try:
             with open(p, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, dict):
+                for srv_name, prof in data.items():
+                    if isinstance(prof, dict) and "domains" in prof:
+                        prof["domains"] = sanitize_catalog_domains(srv_name, prof.get("domains", []))
+                return data
         except Exception:
             pass
     return {}
@@ -1672,12 +1789,129 @@ def sync_catalog_cache_on_change(server_id, remove=False):
             cache[server_id]["stale"] = True
         save_mcp_catalog_cache(cache)
 
+def inspect_mcp_server_readiness(srv_name, srv_conf, cat_cache=None):
+    """Static zero-spawn inspection of MCP server readiness, credentials, and cached capabilities."""
+    env_cfg = srv_conf.get("env", {}) if isinstance(srv_conf, dict) else {}
+    missing_env = []
+    if isinstance(env_cfg, dict):
+        for ek, ev in env_cfg.items():
+            eff_val = str(ev).strip() if ev not in (None, "") else os.environ.get(ek, "").strip()
+            if not eff_val:
+                missing_env.append(ek)
+    prof = (cat_cache or {}).get(srv_name, {})
+    domains = sanitize_catalog_domains(srv_name, prof.get("domains", []))
+    if not domains:
+        known = KNOWN_MCP_ROUTING.get(srv_name) or KNOWN_MCP_ROUTING.get((srv_name or "").split("/")[-1].replace("server-", ""))
+        if known:
+            domains = list(known["domains"])
+    return {
+        "status": "needs_auth" if missing_env else "on_demand",
+        "missing_env": missing_env,
+        "tool_count": int(prof.get("tool_count", 0) or 0),
+        "domains": domains,
+        "key_tools": list(prof.get("key_tools", []) or []),
+    }
+
+def match_relevant_mcp_servers(prompt, desired_servers, cat_cache=None):
+    """Zero-spawn prompt-to-server router. Returns only MCP servers genuinely needed by the prompt."""
+    if not prompt or not desired_servers or not isinstance(desired_servers, dict):
+        return []
+    p_lower = prompt.strip().lower()
+    if not p_lower:
+        return []
+
+    p_tokens = set(re.findall(r'[a-z0-9]+', p_lower))
+    p_stemmed = set(tokenize(prompt))
+    # Pure conversational greetings / trivial acknowledgements never need MCP spawns
+    if len(p_tokens) <= 3 and p_tokens.issubset({
+        "hi", "hello", "hey", "yo", "sup", "ok", "okay", "thanks", "thank",
+        "you", "yes", "no", "sure", "cool", "nice", "good", "morning", "evening", "bye"
+    }):
+        return []
+
+    # Words too generic to trigger an MCP server by partial hyphen-split alone
+    _GENERIC_SRV_PARTS = {
+        "server", "modelcontextprotocol", "mcp", "agents", "agent", "one", "two",
+        "search", "find", "workspace", "google", "web", "file", "files", "data",
+        "tool", "tools", "app", "local", "core", "client", "code", "helper", "sync"
+    }
+
+    matched = []
+    for srv_name, srv_conf in desired_servers.items():
+        base = srv_name.split("/")[-1].replace("server-", "").lower()
+        clean_slug = re.sub(r'(-mcp|-server)$', '', base)
+        score = 0.0
+
+        # 1. Explicit mention of full server name / unambiguous slug (never generic partial words)
+        if srv_name.lower() in p_lower or (len(clean_slug) >= 3 and _word_hit(p_lower, p_tokens, clean_slug)):
+            score += 100.0
+        elif not (KNOWN_MCP_ROUTING.get(srv_name) or KNOWN_MCP_ROUTING.get(base)):
+            name_parts = [p for p in re.split(r'[/_\-@]', clean_slug) if len(p) >= 4 and p not in _GENERIC_SRV_PARTS]
+            if name_parts and any(_word_hit(p_lower, p_tokens, part) for part in name_parts):
+                score += 45.0
+
+        # 2. High-signal routing keywords for known server families
+        known = KNOWN_MCP_ROUTING.get(srv_name) or KNOWN_MCP_ROUTING.get(base)
+        if known:
+            kw_hits = sum(1 for kw in known.get("keywords", []) if _word_hit(p_lower, p_tokens, kw))
+            if kw_hits > 0:
+                score += 40.0 + min(30.0, (kw_hits - 1) * 15.0)
+
+        # Special contextual co-occurrence guards so local file/git tasks do not wake GitHub/Search MCP needlessly
+        if base == "github" and score < 40.0:
+            if any(_word_hit(p_lower, p_tokens, k) for k in ("repo", "repository", "branch", "fork", "workflow", "pr", "prs")) and any(
+                _word_hit(p_lower, p_tokens, k) for k in ("github", "issue", "issues", "pull", "merge", "list", "open", "create", "review")
+            ):
+                if "github" in p_tokens or "pr" in p_tokens or "prs" in p_tokens or "pull" in p_tokens:
+                    score += 40.0
+
+        # 3. Dynamic catalog fallback for third-party / custom MCP servers not in KNOWN_MCP_ROUTING
+        if score < 35.0 and not known:
+            prof = (cat_cache or {}).get(srv_name, {})
+            info = KNOWN_MCP_INFO.get(srv_name) or KNOWN_MCP_INFO.get(base, {})
+            cat_tokens = set(tokenize(info.get("title", "") + " " + info.get("description", "")))
+            for d in sanitize_catalog_domains(srv_name, prof.get("domains", [])):
+                cat_tokens.update(tokenize(d))
+            for kt in (prof.get("key_tools", []) or [])[:8]:
+                cat_tokens.update(tokenize(kt))
+            cat_tokens -= _GENERIC_SRV_PARTS | {
+                "get", "set", "list", "read", "creat", "delet", "updat", "run",
+                "check", "open", "close", "info", "item", "inspect", "extract"
+            }
+            overlap = p_stemmed & cat_tokens
+            if len(overlap) >= 2:
+                score += 20.0 * len(overlap)
+
+        if score >= 35.0:
+            matched.append((srv_name, score))
+
+    matched.sort(key=lambda x: x[1], reverse=True)
+    return [srv for srv, _ in matched]
+
+def resolve_mcp_target_servers(server_hint, query_hint, desired_servers, cat_cache=None):
+    """Resolve explicit server hint or query keywords into target server names in desired_servers."""
+    if not desired_servers or not isinstance(desired_servers, dict):
+        return []
+    hint = (server_hint or "").strip().lower()
+    if hint:
+        exact = [s for s in desired_servers if s.lower() == hint]
+        if exact:
+            return exact
+        norm_hint = hint.replace("@modelcontextprotocol/server-", "").replace("server-", "")
+        partial = [
+            s for s in desired_servers
+            if hint in s.lower() or norm_hint in s.lower().replace("@modelcontextprotocol/server-", "").replace("server-", "")
+        ]
+        if partial:
+            return partial
+    return match_relevant_mcp_servers(query_hint or hint, desired_servers, cat_cache)
+
 def update_server_catalog_profile(srv_name, tools):
     if not tools:
         return
     cache = load_mcp_catalog_cache()
     tool_names = [getattr(t, "name", "") for t in tools]
-    domains = classify_mcp_tools(tools)
+    domains = classify_mcp_tools(tools, srv_name=srv_name)
     
     priority_prefixes = ("inspect_", "search_", "list_", "get_", "read_", "create_", "decode_", "trace_", "extract_", "binary_")
     key_tools = []
@@ -3199,48 +3433,53 @@ HOW TO ACT:
                     sk_lines.append(f"- {s_id} ({s_title})")
             installed_skills_context = "\n\nAVAILABLE INSTALLED SKILLS & EXTENSIONS:\n" + "\n".join(sk_lines[:15]) + "\nIf a user request relates to any installed skill, apply its domain expertise directly.\n"
 
-        # Build list of installed MCP servers for system awareness
+        # Build compact, token-efficient MCP server catalog (lazy on-demand architecture)
         installed_mcp_context = ""
+        configured_mcp_servers = {}
         try:
             mcp_config_path = os.path.join(config_dir, "mcp_config.json")
             if os.path.exists(mcp_config_path):
                 with open(mcp_config_path, "r", encoding="utf-8-sig") as f:
                     mcp_data = json.load(f)
-                mcp_servers = mcp_data.get("mcpServers", {})
+                mcp_servers = mcp_data.get("mcpServers", {}) or {}
+                configured_mcp_servers = mcp_servers
                 if mcp_servers:
                     cat_cache = load_mcp_catalog_cache()
+                    matched_preview = match_relevant_mcp_servers(prompt, mcp_servers, cat_cache) if (enable_tools and not read_only) else []
                     server_lines = []
                     for srv_name, srv_conf in mcp_servers.items():
-                        prof = cat_cache.get(srv_name)
-                        if prof:
-                            dom_str = ", ".join(prof.get("domains", []))
-                            kt_str = ", ".join(prof.get("key_tools", [])[:5])
-                            desc = f"{prof.get('tool_count', 0)} tools. Capabilities: {dom_str}."
-                            if kt_str:
-                                desc += f" Key discovery tools: {kt_str}."
+                        readiness = inspect_mcp_server_readiness(srv_name, srv_conf, cat_cache)
+                        doms = readiness.get("domains") or []
+                        kt_str = ", ".join((readiness.get("key_tools") or [])[:3])
+                        cnt = readiness.get("tool_count", 0)
+                        if srv_name in matched_preview:
+                            state_tag = "AUTO-CONNECT"
+                        elif readiness["status"] == "needs_auth":
+                            state_tag = f"NEEDS_AUTH ({', '.join(readiness['missing_env'])})"
                         else:
-                            info = KNOWN_MCP_INFO.get(srv_name)
-                            if not info:
-                                base = srv_name.split("/")[-1].replace("server-", "")
-                                info = KNOWN_MCP_INFO.get(base, {"title": srv_name.title(), "description": f"Custom MCP Server ({srv_conf.get('command', 'tool')})"})
-                            desc = info["description"]
-                        server_lines.append(f"- **{srv_name}**: {desc}")
-                    
+                            state_tag = "ON-DEMAND"
+                        dom_str = ", ".join(doms[:3]) if doms else (KNOWN_MCP_INFO.get(srv_name, {}).get("title") or srv_name)
+                        line = f"- **{srv_name}** [{state_tag}] ({cnt} tools): {dom_str}"
+                        if kt_str:
+                            line += f" — e.g. `{kt_str}`"
+                        server_lines.append(line)
+
                     if server_lines:
                         if enable_tools and not read_only:
-                            status_note = "[STATUS: LIVE TOOLS ACTIVE & BOUND IN THIS SESSION — You can invoke and call these tools directly to perform actions]"
+                            status_note = "[LAZY MCP ROUTING: Servers marked ON-DEMAND are asleep at 0 token/process cost until needed. Only use MCP when the task genuinely requires that service.]"
+                            exec_note = (
+                                "\n- Connected server tools for matched requests are bound directly."
+                                "\n- To use any ON-DEMAND server, call `search_mcp_tools(query='...', server='<name>')` or `call_mcp_tool(server_name='<name>', tool_name='...', arguments={...})` — ONLY that server will connect automatically on first call."
+                            )
                         else:
-                            status_note = "[STATUS: CONFIGURED IN LITE-XL — To execute or call these tools directly, the user can toggle 'Auto' (Autopilot) or 'MCP' in the chat header]"
-                        
+                            status_note = "[MCP STATUS: Read-only / MCP OFF — user can enable 'MCP: Auto' in the sidebar header to use these on-demand.]"
+                            exec_note = ""
+
                         installed_mcp_context = (
-                            f"\n\nINSTALLED & CONFIGURED MCP (Model Context Protocol) CAPABILITIES:\n"
-                            f"{status_note}\n"
-                            + "\n".join(server_lines) +
-                            "\n\nUNIVERSAL MCP EXECUTION FRAMEWORK & ZERO-REFUSAL CONTRACT:\n"
-                            "1. DIRECT TOOL INVOCATION: The highest-relevance tools for your prompt are directly bound for 1-hop execution.\n"
-                            "2. DYNAMIC TOOL DISCOVERY: To search for or inspect ANY tool schema across all connected servers, call `search_mcp_tools(query='...')`.\n"
-                            "3. DYNAMIC TOOL EXECUTION: To execute ANY tool from any server (even if not directly bound in your session), call `call_mcp_tool(server_name='...', tool_name='...', arguments={...})`.\n"
-                            "4. ZERO-REFUSAL POLICY: You have 100% full execution access to every tool in every configured MCP server. NEVER claim you cannot perform a task supported by your servers or that you lack specialized tools. Always discover and execute the appropriate tools.\n"
+                            f"\n\nCONFIGURED MCP SERVERS:\n{status_note}\n"
+                            + "\n".join(server_lines)
+                            + exec_note
+                            + "\n"
                         )
         except Exception:
             pass
@@ -3459,7 +3698,6 @@ HOW TO ACT:
             return {"messages": [msg]}
 
         async def tool_executor(state: AgentState):
-            await sync_mcp_servers()
             last_message = state["messages"][-1]
             tool_outputs = []
             tool_calls = last_message.tool_calls or []
@@ -3583,7 +3821,20 @@ HOW TO ACT:
             mcp_tools = []
             mcp_config_path = os.path.join(config_dir, "mcp_config.json")
             loaded_server_sigs = {}
+            failed_server_errs = {}
             last_mcp_mtime = [0.0]
+
+            def _read_desired_mcp_servers():
+                if not os.path.exists(mcp_config_path):
+                    return {}, 0.0
+                try:
+                    mtime = os.path.getmtime(mcp_config_path)
+                    with open(mcp_config_path, "r", encoding="utf-8-sig") as f:
+                        mcp_data = json.load(f)
+                    return (mcp_data.get("mcpServers", {}) or {}), mtime
+                except Exception as e:
+                    sys.stderr.write(f"[ERROR Reading mcp_config.json]: {e}\n")
+                    return {}, 0.0
 
             async def _load_single_mcp_server(srv_name, srv_conf):
                 print(f"\n[STATUS:Loading MCP ({srv_name})...]", flush=True)
@@ -3610,40 +3861,42 @@ HOW TO ACT:
 
                 return await asyncio.wait_for(init_single_server(), timeout=55.0)
 
-            async def sync_mcp_servers(force=False):
+            async def sync_mcp_servers(force=False, target_servers=None):
+                """Lazy on-demand MCP loader: only connects explicitly targeted servers (never wakes idle servers)."""
                 if not (enable_tools and not read_only):
                     return []
                 if not os.path.exists(mcp_config_path):
                     return []
-                try:
-                    mtime = os.path.getmtime(mcp_config_path)
-                except Exception:
+                if target_servers is not None and len(target_servers) == 0 and not loaded_server_sigs:
                     return []
-                if not force and mtime == last_mcp_mtime[0]:
+
+                desired, mtime = _read_desired_mcp_servers()
+                if not force and mtime == last_mcp_mtime[0] and target_servers is None:
                     return []
                 last_mcp_mtime[0] = mtime
 
-                try:
-                    with open(mcp_config_path, "r", encoding="utf-8-sig") as f:
-                        mcp_data = json.load(f)
-                except Exception as e:
-                    sys.stderr.write(f"[ERROR Reading mcp_config.json]: {e}\n")
-                    return []
-
-                desired = mcp_data.get("mcpServers", {}) or {}
                 # Prune removed or reconfigured servers from active mcp_tools
                 for existing_srv in list(loaded_server_sigs.keys()):
                     new_sig = json.dumps(desired.get(existing_srv), sort_keys=True) if existing_srv in desired else None
                     if existing_srv not in desired or new_sig != loaded_server_sigs[existing_srv]:
                         mcp_tools[:] = [t for t in mcp_tools if getattr(t, "_mcp_server", "") != existing_srv]
                         del loaded_server_sigs[existing_srv]
+                        failed_server_errs.pop(existing_srv, None)
                         if existing_srv not in desired:
                             sync_catalog_cache_on_change(existing_srv, remove=True)
 
+                if target_servers is None:
+                    return []
+
+                target_set = set(target_servers)
                 newly_connected = []
                 for srv_name, srv_conf in desired.items():
+                    if srv_name not in target_set:
+                        continue
                     sig = json.dumps(srv_conf, sort_keys=True)
                     if loaded_server_sigs.get(srv_name) == sig:
+                        continue
+                    if failed_server_errs.get(srv_name) and not force:
                         continue
                     try:
                         srv_tools = await _load_single_mcp_server(srv_name, srv_conf)
@@ -3652,20 +3905,26 @@ HOW TO ACT:
                                 t._mcp_server = srv_name
                             mcp_tools.extend(srv_tools)
                             loaded_server_sigs[srv_name] = sig
+                            failed_server_errs.pop(srv_name, None)
                             update_server_catalog_profile(srv_name, srv_tools)
                             newly_connected.append((srv_name, len(srv_tools)))
                     except Exception as srv_err:
+                        failed_server_errs[srv_name] = str(srv_err)
                         sys.stderr.write(f"[WARN MCP load {srv_name}]: {srv_err}\n")
                 return newly_connected
 
-            if enable_tools and not read_only and os.path.exists(mcp_config_path):
-                await sync_mcp_servers(force=True)
+            desired_startup_servers, _ = _read_desired_mcp_servers() if (enable_tools and not read_only) else ({}, 0.0)
+            if enable_tools and not read_only and desired_startup_servers:
+                cat_cache_startup = load_mcp_catalog_cache()
+                matched_startup_servers = match_relevant_mcp_servers(prompt, desired_startup_servers, cat_cache_startup)
+                if matched_startup_servers:
+                    await sync_mcp_servers(force=True, target_servers=matched_startup_servers)
 
-            # Define Universal Meta-Tools for Dynamic MCP Discovery & Invocation
-            if enable_tools and not read_only:
+            # Define Universal Meta-Tools for Lazy On-Demand MCP Discovery & Invocation
+            if enable_tools and not read_only and desired_startup_servers:
                 class SearchMcpToolsInput(BaseModel):
                     query: str = Field(description="Search keywords describing the capability, action, or target (e.g. 'apk', 'decompile', 'github pr', 'gmail draft')")
-                    server: Optional[str] = Field(None, description="Optional server name filter (e.g. 'rea-agents', 'google-workspace', '@modelcontextprotocol/server-github')")
+                    server: Optional[str] = Field(None, description="Optional server name filter (e.g. 'rea-agents', 'google-workspace', '@modelcontextprotocol/server-github', 'one-search-mcp')")
 
                 class CallMcpToolInput(BaseModel):
                     server_name: str = Field(description="The MCP server providing the tool (e.g. 'rea-agents', 'google-workspace', '@modelcontextprotocol/server-github')")
@@ -3674,14 +3933,32 @@ HOW TO ACT:
 
                 @tool(args_schema=SearchMcpToolsInput)
                 async def search_mcp_tools(query: str, server: Optional[str] = None) -> str:
-                    """Search for available tools across all connected MCP servers by keywords or functionality.
-                    Automatically hot-reloads any newly configured servers in mcp_config.json before searching.
-                    Use this to discover specialized tools not present in your directly bound tool list."""
-                    await sync_mcp_servers()
+                    """Search for available tools on an MCP server by keywords.
+                    Automatically lazy-connects ONLY the matching/specified server on-demand."""
+                    desired_now, _ = _read_desired_mcp_servers()
+                    cat_now = load_mcp_catalog_cache()
+                    targets = resolve_mcp_target_servers(server, query, desired_now, cat_now)
+                    if targets:
+                        await sync_mcp_servers(force=True, target_servers=targets)
+                    elif not mcp_tools:
+                        avail_names = ", ".join(sorted(desired_now.keys()))
+                        return (
+                            f"No MCP server matched query '{query}' automatically. "
+                            f"Configured on-demand servers: {avail_names}. "
+                            f"Call search_mcp_tools(query='...', server='<server_name>') specifying which server to inspect."
+                        )
+
                     if not mcp_tools:
-                        return "No MCP servers or tools are currently connected."
+                        err_details = "; ".join(f"{k}: {v}" for k, v in failed_server_errs.items())
+                        return f"Failed to connect matching MCP server(s): {err_details or 'no tools returned'}"
+
                     s_filter = (server or "").strip().lower()
-                    candidates = [t for t in mcp_tools if not s_filter or s_filter in getattr(t, "_mcp_server", "").lower()]
+                    if targets and not s_filter:
+                        candidates = [t for t in mcp_tools if getattr(t, "_mcp_server", "") in targets]
+                        if not candidates:
+                            candidates = list(mcp_tools)
+                    else:
+                        candidates = [t for t in mcp_tools if not s_filter or s_filter in getattr(t, "_mcp_server", "").lower()]
                     if not candidates:
                         available_srvs = sorted(list({getattr(t, "_mcp_server", "") for t in mcp_tools}))
                         return f"No tools found for server '{server}'. Connected servers: {', '.join(available_srvs)}"
@@ -3707,47 +3984,47 @@ HOW TO ACT:
 
                 @tool(args_schema=CallMcpToolInput)
                 async def call_mcp_tool(server_name: str, tool_name: str, arguments: Optional[Any] = None) -> str:
-                    """Execute any tool from any connected MCP server dynamically.
-                    Automatically hot-reloads any newly configured servers from mcp_config.json if missing.
-                    Arguments must be a valid dictionary matching the tool's input schema."""
-                    await sync_mcp_servers()
+                    """Execute a tool on an MCP server dynamically.
+                    Automatically lazy-connects ONLY that server on-demand if not already connected."""
+                    desired_now, _ = _read_desired_mcp_servers()
+                    cat_now = load_mcp_catalog_cache()
+                    targets = resolve_mcp_target_servers(server_name, tool_name, desired_now, cat_now)
+                    if targets:
+                        await sync_mcp_servers(force=True, target_servers=targets)
                     if not mcp_tools:
-                        return "Error: No MCP tools are connected."
+                        if server_name in failed_server_errs:
+                            return f"Error connecting to '{server_name}': {failed_server_errs[server_name]}"
+                        return f"Error: MCP server '{server_name}' could not be connected."
                     args = arguments or {}
                     if isinstance(args, str):
                         try: args = json.loads(args)
                         except Exception: args = {}
                     target = next((t for t in mcp_tools if t.name == tool_name and getattr(t, "_mcp_server", "") == server_name), None)
+                    if not target and targets:
+                        target = next((t for t in mcp_tools if t.name == tool_name and getattr(t, "_mcp_server", "") in targets), None)
                     if not target:
                         target = next((t for t in mcp_tools if t.name == tool_name), None)
                     if not target:
-                        return f"Error: Tool '{tool_name}' not found on server '{server_name}'. Use search_mcp_tools to find available tools."
+                        if targets and targets[0] in failed_server_errs:
+                            return f"Error connecting to '{targets[0]}': {failed_server_errs[targets[0]]}"
+                        return f"Error: Tool '{tool_name}' not found on server '{server_name}'. Use search_mcp_tools(query='...', server='{server_name}') to inspect available tools."
                     try:
                         result = await target.ainvoke(args)
                         return str(result)
                     except Exception as e:
                         return f"Error executing {tool_name} on {server_name}: {str(e)}"
 
-                @tool
-                async def reload_mcp_tools() -> str:
-                    """Hot-reload mcp_config.json and local_skills.json right now to connect newly added or updated MCP servers without restarting."""
-                    newly = await sync_mcp_servers(force=True)
-                    srvs = sorted(list({getattr(t, "_mcp_server", "") for t in mcp_tools}))
-                    added_desc = ", ".join(f"{s} ({n} tools)" for s, n in newly) if newly else "none"
-                    return f"Reloaded MCP configuration. Newly connected: {added_desc}. Active servers ({len(srvs)}): {', '.join(srvs)}. Total live MCP tools: {len(mcp_tools)}."
-
-                meta_tools = [search_mcp_tools, call_mcp_tool, reload_mcp_tools]
+                meta_tools = [search_mcp_tools, call_mcp_tool]
             else:
                 meta_tools = []
 
             core_tools_with_meta = list(core_tools) + meta_tools
 
-            # Smart tool relevance ranking and budgeting (Universal Semantic Engine)
-            # Groq on-demand tier has a strict 7,000 ITPM limit; 14 tools keeps schema size under 2k tokens while giving full domain access.
-            max_tools_budget = 14 if provider == "groq" else (35 if provider in ["ollama", "nvidia"] else 120)
+            # Smart tool relevance ranking and tight schema budgeting (saves prompt tokens)
+            max_tools_budget = 14 if provider == "groq" else (24 if provider in ["ollama", "nvidia"] else 28)
 
             if mcp_tools:
-                # Refresh dynamic catalog cache in background for all connected servers
+                # Refresh catalog cache for the connected server(s) only
                 srv_map_all = {}
                 for t in mcp_tools:
                     srv = getattr(t, "_mcp_server", "default")
@@ -4915,7 +5192,6 @@ def main():
         sys.exit(0)
 
     if args.get_installed_tools:
-        pass
         config_dir = os.path.dirname(os.path.abspath(__file__))
         mcp_config_path = os.path.join(config_dir, "mcp_config.json")
         installed = []
@@ -4923,13 +5199,26 @@ def main():
             try:
                 with open(mcp_config_path, "r", encoding="utf-8-sig") as f:
                     mcp_data = json.load(f)
-                for k in mcp_data.get("mcpServers", {}).keys():
+                cat_cache = load_mcp_catalog_cache()
+                for k, srv_conf in (mcp_data.get("mcpServers", {}) or {}).items():
                     info = KNOWN_MCP_INFO.get(k)
                     if not info:
                         base = k.split("/")[-1].replace("server-", "")
                         info = KNOWN_MCP_INFO.get(base, {"title": k.title(), "description": "Local installed MCP connector."})
-                    installed.append({"id": k, "title": info["title"], "description": info["description"]})
-            except: pass
+                    readiness = inspect_mcp_server_readiness(k, srv_conf, cat_cache)
+                    installed.append({
+                        "id": k,
+                        "title": info["title"],
+                        "description": info["description"],
+                        "status": readiness["status"],
+                        "mode": "lazy_on_demand",
+                        "missing_env": readiness["missing_env"],
+                        "tool_count": readiness["tool_count"],
+                        "domains": readiness["domains"],
+                        "key_tools": readiness["key_tools"][:5],
+                    })
+            except Exception:
+                pass
         if args.out_file:
             with open(args.out_file, "w", encoding="utf-8") as f: json.dump(installed, f)
         else:
