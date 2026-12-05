@@ -692,8 +692,17 @@ def normalize_tool_call(name: str, args: dict, available_tools: list = None):
         "websearch": "web_search",
         "duckduckgo": "web_search",
         "google_search": "web_search",
+        "list_directory": "list_dir",
+        "listdir": "list_dir",
+        "list_files": "list_dir",
+        "readdir": "list_dir",
+        "find_files": "list_dir",
     }
     target_name = tool_map.get(n_lower, name)
+    if n_lower in ("ls", "dir") and available_tools:
+        has_list_dir = any(getattr(t, "name", "") == "list_dir" for t in available_tools)
+        is_shell_cmd = isinstance(args, dict) and any(k in args for k in ("command", "cmd", "script"))
+        target_name = "local_shell" if (is_shell_cmd or not has_list_dir) else "list_dir"
     if available_tools:
         matched = next((t for t in available_tools if getattr(t, "name", "").lower() == target_name.lower()), None)
         if not matched:
@@ -728,6 +737,12 @@ def normalize_tool_call(name: str, args: dict, available_tools: list = None):
             for k in ["contents", "text", "code", "body", "data"]:
                 if k in norm_args:
                     norm_args["content"] = norm_args[k]
+                    break
+    elif target_name == "list_dir":
+        if "path" not in norm_args:
+            for k in ["dir", "directory", "folder", "filepath", "file_path", "target", "name"]:
+                if k in norm_args:
+                    norm_args["path"] = norm_args[k]
                     break
     elif target_name == "web_search":
         if "query" not in norm_args:
@@ -2853,7 +2868,9 @@ def prune_memory_tree(db_path: str, max_threads: int = 40, max_milestones_per_th
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
-def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, workspace, thread_id, enable_tools=True, active_skill=None, skill_state=None, team_config_file=None, checkpoint_id=None, parent_thread=None, no_editor_automation=False):
+def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, workspace, thread_id, enable_tools=True, active_skill=None, skill_state=None, team_config_file=None, checkpoint_id=None, parent_thread=None, no_editor_automation=False, disable_tools=False):
+    enable_core_tools = not disable_tools
+    enable_mcp = bool(enable_tools and not read_only and enable_core_tools)
     async def _run_agent_async():
         try:
             from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, SystemMessage
@@ -2870,6 +2887,15 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
         def resolve_workspace_path(fpath: str) -> str:
             cleaned = (fpath or "").strip().strip("'\"`")
             cleaned = os.path.expanduser(os.path.expandvars(cleaned))
+            if cleaned.startswith("@"):
+                no_at = cleaned.lstrip("@").strip()
+                if no_at:
+                    abs_ws_chk = os.path.abspath(workspace) if workspace else os.getcwd()
+                    lit_chk = os.path.abspath(cleaned) if os.path.isabs(cleaned) else os.path.abspath(os.path.join(abs_ws_chk, cleaned))
+                    if not os.path.exists(lit_chk):
+                        cleaned = no_at
+            if not cleaned:
+                cleaned = "."
             if os.path.isabs(cleaned):
                 return os.path.abspath(cleaned)
             if not workspace:
@@ -2882,6 +2908,58 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
                 cleaned = cleaned[2:]
             return os.path.abspath(os.path.join(abs_ws, cleaned))
 
+        def format_dir_listing(dir_path: str, recursive: bool = False, max_entries: int = 200) -> str:
+            try:
+                entries = []
+                skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"}
+                if recursive:
+                    base_depth = dir_path.rstrip("\\/").count(os.sep)
+                    for root, dirs, files in os.walk(dir_path):
+                        dirs[:] = sorted([d for d in dirs if d not in skip_dirs])
+                        cur_depth = root.rstrip("\\/").count(os.sep) - base_depth
+                        if cur_depth >= 2:
+                            dirs[:] = []
+                        rel_root = os.path.relpath(root, dir_path)
+                        prefix = "" if rel_root == "." else rel_root + "/"
+                        for d in dirs:
+                            entries.append(f"[DIR]  {prefix}{d}/")
+                            if len(entries) >= max_entries:
+                                break
+                        for fn in sorted(files):
+                            if len(entries) >= max_entries:
+                                break
+                            fp = os.path.join(root, fn)
+                            try:
+                                sz = os.path.getsize(fp)
+                                entries.append(f"[FILE] {prefix}{fn} ({sz} B)")
+                            except Exception:
+                                entries.append(f"[FILE] {prefix}{fn}")
+                        if len(entries) >= max_entries:
+                            break
+                else:
+                    raw_names = os.listdir(dir_path)
+                    dirs = sorted([n for n in raw_names if os.path.isdir(os.path.join(dir_path, n))])
+                    files = sorted([n for n in raw_names if not os.path.isdir(os.path.join(dir_path, n))])
+                    for d in dirs:
+                        entries.append(f"[DIR]  {d}/")
+                        if len(entries) >= max_entries:
+                            break
+                    for fn in files:
+                        if len(entries) >= max_entries:
+                            break
+                        fp = os.path.join(dir_path, fn)
+                        try:
+                            sz = os.path.getsize(fp)
+                            entries.append(f"[FILE] {fn} ({sz} B)")
+                        except Exception:
+                            entries.append(f"[FILE] {fn}")
+                if not entries:
+                    return f"Directory '{dir_path}' is empty."
+                suffix = f"\n... (truncated at {max_entries} entries)" if len(entries) >= max_entries else ""
+                return f"Directory listing of '{dir_path}':\n" + "\n".join(entries) + suffix
+            except Exception as e:
+                return f"Error listing directory '{dir_path}': {str(e)}"
+
         def is_in_workspace(filepath: str) -> bool:
             return True
 
@@ -2890,6 +2968,10 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
 
         class LocalShellInput(BaseModel):
             command: str = Field(..., description="The shell command to execute. On Windows, runs via PowerShell. Use 'Get-ChildItem -Force' or 'dir' to explore directory contents, 'npm test' or 'git status' for dev tasks.")
+
+        class ListDirInput(BaseModel):
+            path: Optional[str] = Field(default=".", description="Directory path to list (relative to workspace or absolute). Defaults to workspace root '.'.")
+            recursive: Optional[bool] = Field(default=False, description="If true, also lists nested subdirectories up to 2 levels deep.")
 
         class ReadFileInput(BaseModel):
             filepath: str = Field(..., description="The path to the file to read (absolute path anywhere on the system, e.g. 'C:\\Users\\...\\Downloads\\app.xapk', or relative to workspace). Do not wrap in quotes.")
@@ -2981,7 +3063,7 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
             if any(p in cmd_lower for p in danger_patterns):
                 return "SECURITY EXCEPTION: Command blocked by safety guardrails."
             try:
-                cwd = workspace if workspace else os.getcwd()
+                cwd = workspace if (workspace and os.path.isdir(workspace)) else os.getcwd()
                 env = os.environ.copy()
                 env["GIT_PAGER"] = "cat"
                 env["PAGER"] = "cat"
@@ -3001,9 +3083,9 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
                         pipe_parts[0] = re.sub(r'(-recurse\b)', r'\1 -Depth 3', pipe_parts[0], flags=re.IGNORECASE)
                         norm_cmd = "|".join(pipe_parts)
 
-                    m_ls = re.match(r'^ls(?:\s+-[a-zA-Z]+)?(?:\s+(.*))?$', norm_cmd)
+                    m_ls = re.match(r'^ls((?:\s+-[a-zA-Z0-9]+)*)(?:\s+([^|;&]+))?$', norm_cmd)
                     if m_ls:
-                        target = m_ls.group(1) or ""
+                        target = (m_ls.group(2) or "").strip()
                         norm_cmd = f"Get-ChildItem -Force {target}".strip()
                     elif re.match(r'^which\s+(.*)$', norm_cmd):
                         target = re.match(r'^which\s+(.*)$', norm_cmd).group(1)
@@ -3014,6 +3096,12 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
                     elif re.match(r'^cat\s+(.*)$', norm_cmd):
                         target = re.match(r'^cat\s+(.*)$', norm_cmd).group(1)
                         norm_cmd = f"Get-Content {target}"
+                    elif re.match(r'^head\s+-n\s*(\d+)\s+(.*)$', norm_cmd):
+                        mh = re.match(r'^head\s+-n\s*(\d+)\s+(.*)$', norm_cmd)
+                        norm_cmd = f"Get-Content {mh.group(2)} -TotalCount {mh.group(1)}"
+                    elif re.match(r'^tail\s+-n\s*(\d+)\s+(.*)$', norm_cmd):
+                        mt = re.match(r'^tail\s+-n\s*(\d+)\s+(.*)$', norm_cmd)
+                        norm_cmd = f"Get-Content {mt.group(2)} -Tail {mt.group(1)}"
                     elif norm_cmd == "pwd":
                         norm_cmd = "Get-Location"
                     shell_cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", norm_cmd]
@@ -3034,12 +3122,26 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
             except Exception as e:
                 return f"Error executing command: {str(e)}"
 
+        @tool(args_schema=ListDirInput)
+        def list_dir(path: Optional[str] = ".", recursive: Optional[bool] = False) -> str:
+            """Lists files and subdirectories at a given path (workspace-relative or absolute)."""
+            resolved = resolve_workspace_path(path or ".")
+            if not os.path.exists(resolved):
+                return f"Error: Directory not found at '{path}' (resolved path: '{resolved}')."
+            if not os.path.isdir(resolved):
+                return f"Error: '{path}' is a file, not a directory. Use read_file to inspect it."
+            dname = os.path.basename(resolved.rstrip("\\/")) or resolved
+            print(f"\n[STATUS:Listing {dname}]", flush=True)
+            return format_dir_listing(resolved, recursive=bool(recursive))
+
         @tool(args_schema=ReadFileInput)
         def read_file(filepath: str, start_line: Optional[int] = None, end_line: Optional[int] = None) -> str:
-            """Reads the contents of a file. Supports global filesystem scope with absolute paths (e.g. C:\\Users\\...\\Downloads\\file.ext) or relative workspace paths."""
+            """Reads the contents of a file (or lists a directory if given a folder path). Supports global filesystem scope with absolute paths or relative workspace paths."""
             resolved = resolve_workspace_path(filepath)
             if not os.path.exists(resolved):
                 return f"Error: File not found at '{filepath}' (resolved path: '{resolved}')."
+            if os.path.isdir(resolved):
+                return format_dir_listing(resolved, recursive=False)
 
             fname = os.path.basename(resolved)
             if len(fname) > 20:
@@ -3137,22 +3239,103 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
 
         @tool(args_schema=WebSearchInput)
         def web_search(query: str) -> str:
-            """Searches the web for technical documentation or external information using DuckDuckGo."""
+            """Searches the web for technical documentation or external information."""
+            import warnings, html as _html, urllib.request, urllib.parse
+            q = (query or "").strip()
+            if not q:
+                return "Error: Empty search query."
+
+            # 1. Try modern ddgs package if installed (skip deprecated duckduckgo_search unless fallbacks fail)
             try:
-                import warnings
+                import importlib
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    mod = importlib.import_module("ddgs")
+                    DDGS_cls = getattr(mod, "DDGS", None)
+                    if DDGS_cls:
+                        results = list(DDGS_cls().text(q, max_results=5) or [])
+                        if results:
+                            return "\n".join([
+                                f"Title: {r.get('title', '')}\nSnippet: {r.get('body', r.get('snippet', ''))}\nURL: {r.get('href', r.get('link', ''))}\n"
+                                for r in results
+                            ])
+            except Exception:
+                pass
+
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+
+            # 2. Fast, ad-free Bing RSS XML (stdlib, no dependencies)
+            try:
+                import xml.etree.ElementTree as ET
+                bing_url = "https://www.bing.com/search?format=rss&q=" + urllib.parse.quote(q)
+                req = urllib.request.Request(bing_url, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    xml_bytes = resp.read()
+                root = ET.fromstring(xml_bytes)
+                items = root.findall("./channel/item")[:5]
+                if items:
+                    out_items = []
+                    for it in items:
+                        title = _html.unescape((it.findtext("title") or "").strip())
+                        desc = _html.unescape(re.sub(r'<[^>]+>', '', (it.findtext("description") or "").strip()))
+                        link = (it.findtext("link") or "").strip()
+                        out_items.append(f"Title: {title}\nSnippet: {desc}\nURL: {link}\n")
+                    return "\n".join(out_items)
+            except Exception:
+                pass
+
+            # 3. Fallback: DuckDuckGo Lite HTML (stdlib, skipping sponsored y.js ads)
+            try:
+                lite_url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote(q)
+                req = urllib.request.Request(lite_url, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    body = resp.read().decode("utf-8", errors="replace")
+                a_tags = re.findall(r'<a([^>]*class=["\'][^"\']*result-link[^"\']*["\'][^>]*)>([\s\S]*?)</a>', body, re.IGNORECASE)
+                snippets = re.findall(r'<td[^>]*class=["\'][^"\']*result-snippet[^"\']*["\'][^>]*>([\s\S]*?)</td>', body, re.IGNORECASE)
+                if a_tags:
+                    out_items = []
+                    for idx, (attrs, raw_title) in enumerate(a_tags):
+                        m_href = re.search(r'href=["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+                        if not m_href:
+                            continue
+                        href = _html.unescape(m_href.group(1)).strip()
+                        if "duckduckgo.com/y.js" in href or "ad_provider=" in href:
+                            continue
+                        title = _html.unescape(re.sub(r'<[^>]+>', '', raw_title)).strip()
+                        snip = _html.unescape(re.sub(r'<[^>]+>', '', snippets[idx])).strip() if idx < len(snippets) else ""
+                        if "duckduckgo.com/l/?" in href:
+                            m_uddg = re.search(r'[?&]uddg=([^&]+)', href)
+                            if m_uddg:
+                                href = urllib.parse.unquote(m_uddg.group(1))
+                        elif href.startswith("//"):
+                            href = "https:" + href
+                        out_items.append(f"Title: {title}\nSnippet: {snip}\nURL: {href}\n")
+                        if len(out_items) >= 5:
+                            break
+                    if out_items:
+                        return "\n".join(out_items)
+            except Exception:
+                pass
+
+            # 4. Legacy duckduckgo_search fallback
+            try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     from duckduckgo_search import DDGS
-                    results = DDGS().text(query, max_results=5)
-                if not results: return "No results found."
-                return "\n".join([f"Title: {r['title']}\nSnippet: {r['body']}\nURL: {r['href']}\n" for r in results])
+                    results = list(DDGS().text(q, max_results=5) or [])
+                    if results:
+                        return "\n".join([
+                            f"Title: {r.get('title', '')}\nSnippet: {r.get('body', r.get('snippet', ''))}\nURL: {r.get('href', r.get('link', ''))}\n"
+                            for r in results
+                        ])
             except Exception as e:
                 return f"Web search error: {str(e)}"
+            return "No results found."
                 
         if no_editor_automation:
-            core_tools = [read_file, web_search] if read_only else [local_shell, read_file, write_file, web_search]
+            core_tools = [list_dir, read_file, web_search] if read_only else [list_dir, local_shell, read_file, write_file, web_search]
         else:
-            core_tools = [read_file, web_search, litexl_pulse, litexl_do, litexl_discover] if read_only else [local_shell, read_file, write_file, web_search, litexl_pulse, litexl_do, litexl_discover]
+            core_tools = [list_dir, read_file, web_search, litexl_pulse, litexl_do, litexl_discover] if read_only else [list_dir, local_shell, read_file, write_file, web_search, litexl_pulse, litexl_do, litexl_discover]
         tools = list(core_tools)
         mcp_tools = []
 
@@ -3283,7 +3466,7 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
         except: pass
         attachments_context = f"\nLITE-XL ATTACHMENTS DIRECTORY (For saving/reading docx, pdf, media, etc.): {attachments_dir}\nIf asked to save, read, or modify a document/attachment, look for it in this folder first, and save it here.\n"
         
-        if not enable_tools:
+        if not enable_core_tools:
             host_block = (
                 "EDITOR AUTOMATION DISABLED: Do NOT attempt to automate or control Lite XL editor UI, tabs, splits, or panels, and do NOT emit [LITEXL:...] tags.\n"
                 if no_editor_automation else
@@ -3311,20 +3494,20 @@ Supported Subsystems:
 SYSTEM ENVIRONMENT: Windows. Shell commands are executed via PowerShell.
 {host_block}You are in conversational chat mode. Answer the user's questions directly, helpfully, and concisely using GitHub-flavored Markdown.
 When discussing code, provide code snippets formatted in appropriate markdown code blocks.
-If the user asks you to explore, read, or edit files, let them know they can toggle 'Auto' (Autopilot) mode using the button in the chat header so you can use tools to inspect or edit their workspace files directly.
-If the user asks about your MCP tools or capabilities, inform them about your configured MCP tools and that toggling 'Auto' or 'MCP' mode in the chat header activates live tool execution."""
+If tools are needed, make sure '--disable-tools' is not active."""
         elif read_only:
             ro_host_tools = (
                 "EDITOR AUTOMATION DISABLED: Do NOT automate or control Lite XL editor tabs, splits, or UI panels, and do NOT emit [LITEXL:...] tags.\n"
                 if no_editor_automation else
                 "- litexl_do(subsystem, action, params): Direct actuator for Lite XL. Controls YouTube player ('youtube:play'), editor splits ('editor:open_split', 'editor:open_file'), markdown preview ('markdown:preview'), git diffs ('git:open_diff'), git timeline ('git:open_timeline'), git status ('git:status'), PPTX, PDF, LeetCode, terminal, web preview, and voice typing. NEVER emit an HTML <iframe> when you can call litexl_do!\n- litexl_pulse(): Fetches ambient 20-token pulse of active buffer, tabs, and subsystem.\n- litexl_discover(subsystem): Inspects available Lite XL subsystems and actions on-demand.\n"
             )
-            ro_host_note = "read files and search the web" if no_editor_automation else "read files, actuate Lite XL views via litexl_do, and search the web"
+            ro_host_note = "list directories, read files, and search the web" if no_editor_automation else "list directories, read files, actuate Lite XL views via litexl_do, and search the web"
             system_prompt = f"""You are Aether, an advanced AI coding assistant running inside the Lite XL editor operating in strict READ-ONLY mode.
 You are STRICTLY FORBIDDEN from modifying, writing, creating, or deleting files, or running mutating commands.{ws_context}
 SYSTEM ENVIRONMENT: Windows. Shell commands are executed via PowerShell.
 AVAILABLE TOOLS:
-{ro_host_tools}- read_file(filepath, start_line, end_line): Read any file in the workspace. Relative paths are automatically resolved.
+{ro_host_tools}- list_dir(path, recursive): List files and folders in the workspace or any directory.
+- read_file(filepath, start_line, end_line): Read any file in the workspace. Relative paths are automatically resolved.
 - web_search(query): Search web documentation.
 CRITICAL INSTRUCTIONS:
 1. STRICT READ-ONLY MODE: Do NOT attempt to modify, create, or delete files, and do NOT execute modifying commands. You may {ro_host_note}, but NEVER edit code on disk.
@@ -3333,7 +3516,7 @@ CRITICAL INSTRUCTIONS:
 4. SYNTHESIZE & CONCLUDE: Avoid looping indefinitely. Read only the key files needed (at most 3-5 files), then synthesize your findings and present your complete answer in chat."""
         else:
             host_tools_block = (
-                "EDITOR AUTOMATION DISABLED: Do NOT automate or control Lite XL editor tabs, splits, UI panels, slideshows, or emit [LITEXL:...] tags. Perform all work directly via local_shell, read_file, write_file, web_search, and connected MCP tools.\n"
+                "EDITOR AUTOMATION DISABLED: Do NOT automate or control Lite XL editor tabs, splits, UI panels, slideshows, or emit [LITEXL:...] tags. Perform all work directly via list_dir, local_shell, read_file, write_file, web_search, and connected MCP tools.\n"
                 if no_editor_automation else
                 "- litexl_do(subsystem, action, params): Direct actuator for Lite XL. Controls editor files ('editor:create_file', 'editor:open_file', 'editor:open_split'), markdown preview ('markdown:preview'), YouTube player ('youtube:play'), PPTX presentation viewer ('pptx:next_slide', 'pptx:goto_slide'), PDF viewer ('pdf:next_page', 'pdf:goto_page'), LeetCode ('leetcode:fetch_problem'), terminal ('terminal:toggle'), Git version control ('git:stage', 'git:commit', 'git:push', 'git:open_diff', 'git:open_timeline', 'git:status'), web preview ('web_preview:start'), and voice typing ('voice:toggle'). NEVER instruct the user to run bash echo/cat to create files or output an HTML <iframe>; always invoke litexl_do directly!\n- litexl_pulse(): Fetches ambient 20-token pulse of active buffer, tabs, and subsystem.\n- litexl_discover(subsystem): Inspects available Lite XL subsystems and actions on-demand.\n"
             )
@@ -3343,12 +3526,13 @@ CRITICAL INSTRUCTIONS:
                 "   - When staging, committing, or pushing code: invoke litexl_do with subsystem 'git' ('git:stage', 'git:commit', 'git:push', 'git:open_diff') or invoke local_shell directly so the system executes it immediately!"
             )
             system_prompt = f"""You are Aether, an advanced AI coding assistant running inside the Lite XL editor. 
-You have full access to local shell execution, file editing, and web search.{ws_context}
+You have full access to built-in workspace, file, directory, local shell, and web search tools.{ws_context}
 SYSTEM ENVIRONMENT: Windows. Shell commands are executed via PowerShell.
 
 AVAILABLE TOOLS & INSTRUCTIONS:
-{host_tools_block}- local_shell(command): Execute PowerShell commands in the project root. Use 'Get-ChildItem -Force' or 'dir' to explore directory contents, 'npm test' or 'git status' for dev tasks.
-- read_file(filepath, start_line, end_line): Read file contents. You have global scope across the filesystem: absolute paths anywhere on the machine (e.g. 'C:\\Users\\...\\Downloads\\...') are read directly, while relative paths resolve to the workspace. For package archives (.xapk, .apk, .zip), read_file inspects the inner contents.
+{host_tools_block}- list_dir(path, recursive): List files and folders in the workspace or any directory cleanly.
+- local_shell(command): Execute PowerShell commands in the project root. Use 'Get-ChildItem -Force' or 'dir' to explore directory contents, 'npm test' or 'git status' for dev tasks.
+- read_file(filepath, start_line, end_line): Read file contents. You have global scope across the filesystem: absolute paths anywhere on the machine (e.g. 'C:\\Users\\...\\Downloads\\...') are read directly, while relative paths (or '@path/to/file') resolve to the workspace. For package archives (.xapk, .apk, .zip), read_file inspects the inner contents.
 - write_file(filepath, content): Create or overwrite files. ALWAYS provide the complete file content.
 - web_search(query): Search the web for up-to-date documentation or API references.
 
@@ -3445,7 +3629,7 @@ HOW TO ACT:
                 configured_mcp_servers = mcp_servers
                 if mcp_servers:
                     cat_cache = load_mcp_catalog_cache()
-                    matched_preview = match_relevant_mcp_servers(prompt, mcp_servers, cat_cache) if (enable_tools and not read_only) else []
+                    matched_preview = match_relevant_mcp_servers(prompt, mcp_servers, cat_cache) if enable_mcp else []
                     server_lines = []
                     for srv_name, srv_conf in mcp_servers.items():
                         readiness = inspect_mcp_server_readiness(srv_name, srv_conf, cat_cache)
@@ -3465,14 +3649,14 @@ HOW TO ACT:
                         server_lines.append(line)
 
                     if server_lines:
-                        if enable_tools and not read_only:
+                        if enable_mcp:
                             status_note = "[LAZY MCP ROUTING: Servers marked ON-DEMAND are asleep at 0 token/process cost until needed. Only use MCP when the task genuinely requires that service.]"
                             exec_note = (
                                 "\n- Connected server tools for matched requests are bound directly."
                                 "\n- To use any ON-DEMAND server, call `search_mcp_tools(query='...', server='<name>')` or `call_mcp_tool(server_name='<name>', tool_name='...', arguments={...})` — ONLY that server will connect automatically on first call."
                             )
                         else:
-                            status_note = "[MCP STATUS: Read-only / MCP OFF — user can enable 'MCP: Auto' in the sidebar header to use these on-demand.]"
+                            status_note = "[MCP STATUS: Read-only / MCP OFF — external MCP servers are asleep. Built-in file/dir/shell/web tools remain active. User can toggle 'MCP: Auto' in the sidebar header to use external MCP servers on-demand.]"
                             exec_note = ""
 
                         installed_mcp_context = (
@@ -3863,7 +4047,7 @@ HOW TO ACT:
 
             async def sync_mcp_servers(force=False, target_servers=None):
                 """Lazy on-demand MCP loader: only connects explicitly targeted servers (never wakes idle servers)."""
-                if not (enable_tools and not read_only):
+                if not enable_mcp:
                     return []
                 if not os.path.exists(mcp_config_path):
                     return []
@@ -3913,15 +4097,15 @@ HOW TO ACT:
                         sys.stderr.write(f"[WARN MCP load {srv_name}]: {srv_err}\n")
                 return newly_connected
 
-            desired_startup_servers, _ = _read_desired_mcp_servers() if (enable_tools and not read_only) else ({}, 0.0)
-            if enable_tools and not read_only and desired_startup_servers:
+            desired_startup_servers, _ = _read_desired_mcp_servers() if enable_mcp else ({}, 0.0)
+            if enable_mcp and desired_startup_servers:
                 cat_cache_startup = load_mcp_catalog_cache()
                 matched_startup_servers = match_relevant_mcp_servers(prompt, desired_startup_servers, cat_cache_startup)
                 if matched_startup_servers:
                     await sync_mcp_servers(force=True, target_servers=matched_startup_servers)
 
             # Define Universal Meta-Tools for Lazy On-Demand MCP Discovery & Invocation
-            if enable_tools and not read_only and desired_startup_servers:
+            if enable_mcp and desired_startup_servers:
                 class SearchMcpToolsInput(BaseModel):
                     query: str = Field(description="Search keywords describing the capability, action, or target (e.g. 'apk', 'decompile', 'github pr', 'gmail draft')")
                     server: Optional[str] = Field(None, description="Optional server name filter (e.g. 'rea-agents', 'google-workspace', '@modelcontextprotocol/server-github', 'one-search-mcp')")
@@ -4071,9 +4255,9 @@ HOW TO ACT:
                     tools = list(core_tools_with_meta) + mcp_tools
                     print(f"\n[STATUS:Ready with {len(mcp_tools)} MCP tools]", flush=True)
             else:
-                tools = list(core_tools_with_meta)
+                tools = list(core_tools_with_meta) if enable_core_tools else []
                 
-            if enable_tools and tools:
+            if enable_core_tools and tools:
                 llm_with_tools = llm.bind_tools(tools) if llm else None
                 for a in team_agents:
                     a["llm"] = a["base_llm"].bind_tools(tools)
@@ -5887,7 +6071,8 @@ def main():
             team_config_file=args.team_config,
             checkpoint_id=args.checkpoint_id,
             parent_thread=args.parent_thread,
-            no_editor_automation=args.no_editor_automation
+            no_editor_automation=args.no_editor_automation,
+            disable_tools=args.disable_tools
         )
 
 if __name__ == "__main__":

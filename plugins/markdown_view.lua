@@ -13,7 +13,8 @@ local common = require "core.common"
 
 local MarkdownView = View:extend()
 
--- Safely try to load emoji font
+-- Safely try to load emoji fonts (kept flat so renderer.font.group never receives nested groups)
+local emoji_fonts = {}
 local emoji_font = nil
 pcall(function()
   local candidates = {}
@@ -37,27 +38,50 @@ pcall(function()
     table.insert(candidates, USERDIR .. "/fonts/NotoColorEmoji.ttf")
   end
 
-  local loaded = {}
   for _, path in ipairs(candidates) do
     local f = io.open(path, "rb")
     if f then
       f:close()
       local ok, fnt = pcall(renderer.font.load, path, style.font:get_size())
       if ok and fnt then
-        table.insert(loaded, fnt)
-        if PLATFORM == "Windows" and #loaded >= 2 then break
-        elseif PLATFORM ~= "Windows" and #loaded >= 1 then break end
+        table.insert(emoji_fonts, fnt)
+        if PLATFORM == "Windows" and #emoji_fonts >= 2 then break
+        elseif PLATFORM ~= "Windows" and #emoji_fonts >= 1 then break end
       end
     end
   end
 
-  if #loaded > 1 then
-    local ok, grp = pcall(renderer.font.group, loaded)
-    emoji_font = (ok and grp) or loaded[1]
-  elseif #loaded == 1 then
-    emoji_font = loaded[1]
+  if #emoji_fonts == 1 then
+    emoji_font = emoji_fonts[1]
+  elseif #emoji_fonts > 1 then
+    local ok, grp = pcall(renderer.font.group, emoji_fonts)
+    emoji_font = (ok and grp) or emoji_fonts[1]
   end
 end)
+
+local function append_flat_fonts(out, f)
+  if not f then return end
+  if type(f) == "table" then
+    for _, sub in ipairs(f) do
+      append_flat_fonts(out, sub)
+    end
+  else
+    table.insert(out, f)
+  end
+end
+
+local function group_with_emoji(base_font, extra_fonts)
+  if not base_font then return base_font end
+  if not extra_fonts or #extra_fonts == 0 then return base_font end
+  local flat = {}
+  append_flat_fonts(flat, base_font)
+  for _, ef in ipairs(extra_fonts) do
+    append_flat_fonts(flat, ef)
+  end
+  if #flat <= 1 then return base_font end
+  local ok, grp = pcall(renderer.font.group, flat)
+  return (ok and grp) or base_font
+end
 
 function MarkdownView:new(doc)
   MarkdownView.super.new(self)
@@ -73,10 +97,7 @@ function MarkdownView:new(doc)
   
   local base_size = style.font:get_size()
   
-  local normal_font = style.font
-  if emoji_font then
-    normal_font = renderer.font.group({style.font, emoji_font})
-  end
+  local normal_font = group_with_emoji(style.font, emoji_fonts)
 
   self.fonts = {
     normal = normal_font,
@@ -94,10 +115,10 @@ function MarkdownView:new(doc)
   if not self.fonts.h3 then self.fonts.h3 = self.fonts.normal end
   
   -- Apply emoji fallback to headers as well if possible
-  if emoji_font then
-    pcall(function() self.fonts.h1 = renderer.font.group({self.fonts.h1, emoji_font}) end)
-    pcall(function() self.fonts.h2 = renderer.font.group({self.fonts.h2, emoji_font}) end)
-    pcall(function() self.fonts.h3 = renderer.font.group({self.fonts.h3, emoji_font}) end)
+  if #emoji_fonts > 0 then
+    self.fonts.h1 = group_with_emoji(self.fonts.h1, emoji_fonts)
+    self.fonts.h2 = group_with_emoji(self.fonts.h2, emoji_fonts)
+    self.fonts.h3 = group_with_emoji(self.fonts.h3, emoji_fonts)
   end
 end
 

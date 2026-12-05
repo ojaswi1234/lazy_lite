@@ -1677,6 +1677,7 @@ function AGView:new()
   self.hover_send = false
   self.hover_attach = false
   self.tick = 0
+  self.enable_tools = true
   self:_add_chat()
   -- Model picker state (per-tool caches stored in self.tool_model_lists)
   self.tool_model_lists  = {}    -- map: tool_id → [{name,limited}]
@@ -8402,7 +8403,6 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     local function open_history_thread(target_thread, checkpoint_id, topic, is_fork)
       self.show_history_tree = false
       self.show_skills_modal = false
-      self.enable_tools = false
       self.marketplace_skills = nil
       self:state().sessions = {}
       self:state().has_session = true
