@@ -38,6 +38,7 @@ end
 
 
 local TreeView = View:extend()
+local menu
 
 function TreeView:__tostring() return "TreeView" end
 
@@ -262,13 +263,16 @@ function TreeView:update()
     self.tooltip.alpha = 0
   end
 
-  self.item_icon_width = style.icon_font:get_width("D")
-  self.item_text_spacing = style.icon_font:get_width("f") / 2
+  if self._last_icon_font ~= style.icon_font then
+    self._last_icon_font = style.icon_font
+    self.item_icon_width = style.icon_font:get_width("D")
+    self.item_text_spacing = style.icon_font:get_width("f") / 2
+  end
 
-  -- this will make sure hovered_item is updated
+  -- this will make sure hovered_item is updated while scrolling (not idle after scroll settles)
   -- we don't want events when the thing is scrolling fast
   local dy = math.abs(self.scroll.to.y - self.scroll.y)
-  if self.scroll.to.y ~= 0 and dy < self:get_item_height() and not (menu and menu.show_context_menu) then
+  if dy > 0.05 and dy < self:get_item_height() and not (menu and menu.show_context_menu) then
     self:on_mouse_moved(self.cursor_pos.x, self.cursor_pos.y, 0, 0)
   end
 
@@ -484,7 +488,7 @@ if config.plugins.toolbarview ~= false and toolbar_plugin then
 end
 
 -- Add a context menu to the treeview
-local menu = ContextMenu()
+menu = ContextMenu()
 
 local on_root_mouse_pressed = RootView.on_mouse_pressed
 local on_mouse_moved = RootView.on_mouse_moved
