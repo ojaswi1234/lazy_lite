@@ -1,6 +1,7 @@
 import sys
 import urllib.request
 import os
+import json
 
 try:
     from PIL import Image
@@ -12,10 +13,17 @@ except ImportError:
 def image_to_lua_rects(img_path, out_path, max_width=250, max_height=250):
     temp_img = None
     try:
+        if img_path.lower().split("?")[0].endswith(".svg"):
+            with open(out_path, 'w', encoding='utf-8') as f:
+                f.write(f'return {{ error = {json.dumps("SVG vector image (preview link above)")} }}')
+            return
+
         # If it's a URL, download it first
         if img_path.startswith('http://') or img_path.startswith('https://'):
             temp_img = out_path + ".img"
-            urllib.request.urlretrieve(img_path, temp_img)
+            req = urllib.request.Request(img_path, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=10) as resp, open(temp_img, 'wb') as tf:
+                tf.write(resp.read())
             img_path = temp_img
 
         img = Image.open(img_path).convert('RGB')
@@ -46,7 +54,7 @@ def image_to_lua_rects(img_path, out_path, max_width=250, max_height=250):
                 x += run
                 
         # Write to Lua file
-        with open(out_path, 'w') as f:
+        with open(out_path, 'w', encoding='utf-8') as f:
             f.write("return {\n")
             f.write(f"  w={width}, h={height},\n")
             f.write("  rects={\n")
@@ -54,8 +62,8 @@ def image_to_lua_rects(img_path, out_path, max_width=250, max_height=250):
             f.write("\n  }\n}\n")
             
     except Exception as e:
-        with open(out_path, 'w') as f:
-            f.write(f'return {{ error = "{str(e)}" }}')
+        with open(out_path, 'w', encoding='utf-8') as f:
+            f.write(f'return {{ error = {json.dumps(str(e))} }}')
             
     finally:
         if temp_img and os.path.exists(temp_img):

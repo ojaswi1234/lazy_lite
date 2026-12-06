@@ -1473,6 +1473,239 @@ local function wrap_raw_text(font, text, max_w)
   return lines
 end
 
+local function wrap_cell_segments(segments, base_font, bold_font, code_font, max_w, is_header)
+  max_w = math.max(18 * (SCALE or 1), max_w or 60)
+  local base_f = is_header and (bold_font or base_font or style.font) or (base_font or style.font)
+  local bfont = bold_font or base_f
+  local cfont = code_font or style.code_font
+  local extra_pad_const = math.floor(4 * (SCALE or 1))
+
+  -- Split segments on explicit newline characters (\n / <br>) first
+  local raw_sublines = { {} }
+  for _, seg in ipairs(segments or {}) do
+    local txt = seg.text or ""
+    local first = true
+    for part in (txt .. "\n"):gmatch("([^\n]*)\n") do
+      if not first then
+        table.insert(raw_sublines, {})
+      end
+      first = false
+      if #part > 0 then
+        table.insert(raw_sublines[#raw_sublines], { text = part, type = seg.type, url = seg.url })
+      end
+    end
+  end
+
+  local wrapped_lines = {}
+  for _, sub_segs in ipairs(raw_sublines) do
+    local tokens = {}
+    for _, seg in ipairs(sub_segs) do
+      local ttype = is_header and (seg.type == "normal" and "bold" or seg.type) or seg.type
+      local f = base_f
+      if ttype == "code" or ttype == "code_link" then
+        f = get_ui_font(cfont)
+      elseif ttype == "bold" then
+        f = get_ui_font(bfont)
+      else
+        f = get_ui_font(base_f)
+      end
+      local extra_pad = (ttype == "code" or ttype == "code_link") and extra_pad_const or 0
+      if ttype == "code" or ttype == "code_link" then
+        table.insert(tokens, {
+          word = seg.text, type = ttype, font = f,
+          w = f:get_width(seg.text) + extra_pad, extra_pad = extra_pad,
+          is_ws = false, url = seg.url,
+        })
+      else
+        local lead = seg.text:match("^(%s+)")
+        if lead then
+          table.insert(tokens, {
+            word = lead, type = ttype, font = f,
+            w = f:get_width(lead), extra_pad = 0, is_ws = true, url = seg.url,
+          })
+        end
+        for word in seg.text:gmatch("%S+%s*") do
+          table.insert(tokens, {
+            word = word, type = ttype, font = f,
+            w = f:get_width(word), extra_pad = 0, is_ws = false, url = seg.url,
+          })
+        end
+      end
+    end
+
+    local sub_lines = wrap_word_tokens(tokens, max_w)
+    if #sub_lines == 0 then
+      table.insert(wrapped_lines, { tokens = {}, width = 0 })
+    else
+      for _, ln in ipairs(sub_lines) do
+        -- Strip trailing whitespace width on wrapped line end for neat alignment
+        local lw = 0
+        for ti, tok in ipairs(ln) do
+          if ti == #ln and tok.text then
+            local trimmed = tok.text:gsub("%s+$", "")
+            if trimmed ~= tok.text then
+              tok.text = trimmed
+              tok.width = tok.font:get_width(trimmed) + (tok.extra_pad or ((tok.type == "code" or tok.type == "code_link") and extra_pad_const or 0))
+            end
+          end
+          lw = lw + (tok.width or 0)
+        end
+        table.insert(wrapped_lines, { tokens = ln, width = lw })
+      end
+    end
+  end
+
+  if #wrapped_lines == 0 then
+    table.insert(wrapped_lines, { tokens = {}, width = 0 })
+  end
+  return wrapped_lines
+end
+
+local function layout_table_block(blk, max_w)
+  local nat_cols = blk._nat_col_widths
+  if not nat_cols or #nat_cols == 0 then return end
+  local num_cols = #nat_cols
+  local sc = SCALE or 1
+  local pad_x = blk.pad_x or math.floor(10 * sc)
+  local avail_w = math.max(math.floor(100 * sc), math.floor((max_w or 300) - 12 * sc))
+  local total_w = blk._nat_total_w or 0
+
+  blk.col_widths = blk.col_widths or {}
+  for c = 1, num_cols do blk.col_widths[c] = nat_cols[c] end
+
+  if total_w > 0 and total_w <= avail_w then
+    local diff = avail_w - total_w
+    for c = 1, num_cols do
+      blk.col_widths[c] = blk.col_widths[c] + math.floor(diff * (nat_cols[c] / total_w))
+    end
+    local sum = 0
+    for c = 1, num_cols do sum = sum + blk.col_widths[c] end
+    if sum < avail_w then
+      blk.col_widths[num_cols] = blk.col_widths[num_cols] + (avail_w - sum)
+    end
+    total_w = avail_w
+  elseif total_w > avail_w and total_w > 0 then
+    -- Elastic weighted compression: keep compact columns intact when possible,
+    -- squeeze wide prose columns proportionally, and strictly fit within avail_w.
+    local hard_min = math.max(math.floor(24 * sc), math.min(math.floor(46 * sc), math.floor(avail_w / num_cols * 0.65)))
+    local fixed = {}
+    local rem_w = avail_w
+    local rem_nat = 0
+    for c = 1, num_cols do
+      rem_nat = rem_nat + nat_cols[c]
+    end
+
+    local changed = true
+    while changed do
+      changed = false
+      local flex_nat = 0
+      for c = 1, num_cols do
+        if not fixed[c] then flex_nat = flex_nat + nat_cols[c] end
+      end
+      if flex_nat <= 0 then break end
+      local ratio = rem_w / flex_nat
+      for c = 1, num_cols do
+        if not fixed[c] then
+          local scaled = math.floor(nat_cols[c] * ratio)
+          local target_min = math.min(nat_cols[c], hard_min)
+          if scaled <= target_min then
+            fixed[c] = target_min
+            rem_w = math.max(0, rem_w - fixed[c])
+            changed = true
+          end
+        end
+      end
+    end
+
+    local flex_nat = 0
+    for c = 1, num_cols do
+      if not fixed[c] then flex_nat = flex_nat + nat_cols[c] end
+    end
+    local sum = 0
+    for c = 1, num_cols do
+      if fixed[c] then
+        blk.col_widths[c] = fixed[c]
+      elseif flex_nat > 0 then
+        blk.col_widths[c] = math.max(hard_min, math.floor(nat_cols[c] * (rem_w / flex_nat)))
+      else
+        blk.col_widths[c] = math.floor(avail_w / num_cols)
+      end
+      sum = sum + blk.col_widths[c]
+    end
+    -- Rebalance rounding / overflow strictly to avail_w so border never overflows
+    if sum > avail_w then
+      local excess = sum - avail_w
+      local guard = 0
+      while excess > 0 and guard < 200 do
+        guard = guard + 1
+        local best_c = 1
+        for c = 2, num_cols do
+          if blk.col_widths[c] > blk.col_widths[best_c] then best_c = c end
+        end
+        if blk.col_widths[best_c] <= hard_min and guard > num_cols then
+          blk.col_widths[best_c] = math.max(12 * sc, blk.col_widths[best_c] - 1)
+          excess = excess - 1
+        elseif blk.col_widths[best_c] > hard_min then
+          local take = math.min(excess, blk.col_widths[best_c] - hard_min)
+          blk.col_widths[best_c] = blk.col_widths[best_c] - take
+          excess = excess - take
+        else
+          blk.col_widths[best_c] = math.max(12 * sc, blk.col_widths[best_c] - 1)
+          excess = excess - 1
+        end
+      end
+    elseif sum < avail_w then
+      blk.col_widths[num_cols] = blk.col_widths[num_cols] + (avail_w - sum)
+    end
+    total_w = avail_w
+  end
+  blk.total_w = total_w
+
+  -- Wrap all cells at allocated column widths and compute dynamic row heights
+  local font = blk._font or style.font
+  local bfont = blk._bfont or font
+  local cfont = blk._cfont or style.code_font
+  local hdr_lh = math.floor(bfont:get_height() + 4 * sc)
+  local row_lh = math.floor(font:get_height() + 4 * sc)
+  local v_pad = math.floor(6 * sc)
+
+  blk.wrapped_headers = {}
+  local max_hdr_lines = 1
+  for c = 1, num_cols do
+    local inner_w = math.max(18 * sc, blk.col_widths[c] - 2 * pad_x)
+    local wlines = wrap_cell_segments(blk.parsed_headers[c], font, bfont, cfont, inner_w, true)
+    blk.wrapped_headers[c] = wlines
+    if #wlines > max_hdr_lines then max_hdr_lines = #wlines end
+  end
+  blk.hdr_line_h = hdr_lh
+  blk.hdr_v_pad = v_pad
+  blk.hdr_h = math.max(math.floor(bfont:get_height() + 14 * sc), max_hdr_lines * hdr_lh + 2 * v_pad)
+
+  blk.wrapped_rows = {}
+  blk.row_heights = {}
+  blk.row_offsets = {}
+  blk.row_line_h = row_lh
+  blk.row_v_pad = v_pad
+  local cur_y = 0
+  for r_idx, row_segs in ipairs(blk.parsed_rows or {}) do
+    local w_row = {}
+    local max_r_lines = 1
+    for c = 1, num_cols do
+      local inner_w = math.max(18 * sc, blk.col_widths[c] - 2 * pad_x)
+      local wlines = wrap_cell_segments(row_segs[c], font, bfont, cfont, inner_w, false)
+      w_row[c] = wlines
+      if #wlines > max_r_lines then max_r_lines = #wlines end
+    end
+    local rh = math.max(math.floor(font:get_height() + 12 * sc), max_r_lines * row_lh + 2 * v_pad)
+    blk.wrapped_rows[r_idx] = w_row
+    blk.row_heights[r_idx] = rh
+    blk.row_offsets[r_idx] = cur_y
+    cur_y = cur_y + rh
+  end
+  blk.row_h = blk.row_heights[1] or math.floor(font:get_height() + 12 * sc)
+  blk.total_h = blk.hdr_h + cur_y
+end
+
 local function parse_table_block(table_text, base_font, bold_font, code_font, max_w)
   local raw_lines = {}
   for line in (table_text .. "\n"):gmatch("([^\n]*)\n") do
@@ -1484,12 +1717,14 @@ local function parse_table_block(table_text, base_font, bold_font, code_font, ma
   if #raw_lines == 0 then return nil end
 
   local function split_row(line)
-    local inner = line
+    local inner = line:gsub("\\|", "\001")
     if inner:sub(1, 1) == "|" then inner = inner:sub(2) end
     if inner:sub(-1) == "|" then inner = inner:sub(1, -2) end
     local cells = {}
     for cell in (inner .. "|"):gmatch("(.-)|") do
-      table.insert(cells, cell:match("^%s*(.-)%s*$") or "")
+      local cleaned = (cell:match("^%s*(.-)%s*$") or ""):gsub("\001", "|")
+      cleaned = cleaned:gsub("<[bB][rR]%s*/?>", "\n")
+      table.insert(cells, cleaned)
     end
     return cells
   end
@@ -1551,18 +1786,38 @@ local function parse_table_block(table_text, base_font, bold_font, code_font, ma
   local bfont = bold_font or font
   local cfont = code_font or style.code_font
 
+  local function measure_cell_nat(segs, default_font)
+    local max_sub_w = 0
+    local cur_w = 0
+    for _, s in ipairs(segs) do
+      local sf = (s.type == "code" or s.type == "code_link") and cfont or ((s.type == "bold") and bfont or default_font)
+      local txt = s.text or ""
+      if txt:find("\n") then
+        local first = true
+        for part in (txt .. "\n"):gmatch("([^\n]*)\n") do
+          if not first then
+            if cur_w > max_sub_w then max_sub_w = cur_w end
+            cur_w = 0
+          end
+          first = false
+          cur_w = cur_w + sf:get_width(part)
+        end
+      else
+        local sw = sf:get_width(txt)
+        s._w = sw
+        cur_w = cur_w + sw
+      end
+    end
+    if cur_w > max_sub_w then max_sub_w = cur_w end
+    return max_sub_w
+  end
+
   local col_widths = {}
   local parsed_headers = {}
   local hdr_widths = {}
   for c = 1, num_cols do
     local segs = parse_inline(headers[c])
-    local w = 0
-    for _, s in ipairs(segs) do
-      local sf = (s.type == "code" or s.type == "code_link") and cfont or bfont
-      local sw = sf:get_width(s.text)
-      s._w = sw
-      w = w + sw
-    end
+    local w = measure_cell_nat(segs, bfont)
     col_widths[c] = math.max(col_widths[c] or 0, w)
     hdr_widths[c] = w
     parsed_headers[c] = segs
@@ -1570,18 +1825,12 @@ local function parse_table_block(table_text, base_font, bold_font, code_font, ma
 
   local parsed_rows = {}
   local row_widths = {}
-  for r_idx, r in ipairs(rows) do
+  for _, r in ipairs(rows) do
     local row_segs = {}
     local r_ws = {}
     for c = 1, num_cols do
       local segs = parse_inline(r[c])
-      local w = 0
-      for _, s in ipairs(segs) do
-        local sf = (s.type == "code" or s.type == "code_link") and cfont or ((s.type == "bold") and bfont or font)
-        local sw = sf:get_width(s.text)
-        s._w = sw
-        w = w + sw
-      end
+      local w = measure_cell_nat(segs, font)
       col_widths[c] = math.max(col_widths[c] or 0, w)
       row_segs[c] = segs
       r_ws[c] = w
@@ -1598,10 +1847,6 @@ local function parse_table_block(table_text, base_font, bold_font, code_font, ma
     nat_total_w = nat_total_w + nat_col_widths[c]
   end
 
-  local hdr_h = math.floor(bfont:get_height() + 14 * (SCALE or 1))
-  local row_h = math.floor(font:get_height() + 12 * (SCALE or 1))
-  local tbl_h = hdr_h + #rows * row_h
-
   local blk = {
     type = "table",
     headers = headers,
@@ -1613,84 +1858,23 @@ local function parse_table_block(table_text, base_font, bold_font, code_font, ma
     row_widths = row_widths,
     _nat_col_widths = nat_col_widths,
     _nat_total_w = nat_total_w,
+    _font = font,
+    _bfont = bfont,
+    _cfont = cfont,
     col_widths = {},
     total_w = 0,
-    total_h = tbl_h,
-    hdr_h = hdr_h,
-    row_h = row_h,
+    total_h = 0,
+    hdr_h = 0,
+    row_h = 0,
     pad_x = pad_x,
     raw_text = table_text,
   }
-  -- Scale column widths to max_w
-  local avail_w = math.max(100, max_w - math.floor(16 * (SCALE or 1)))
-  local total_w = nat_total_w
-  for c = 1, num_cols do blk.col_widths[c] = nat_col_widths[c] end
-  if total_w < avail_w and total_w > 0 then
-    local diff = avail_w - total_w
-    for c = 1, num_cols do
-      blk.col_widths[c] = blk.col_widths[c] + math.floor(diff * (nat_col_widths[c] / total_w))
-    end
-    local sum = 0
-    for c = 1, num_cols do sum = sum + blk.col_widths[c] end
-    if sum < avail_w and num_cols > 0 then
-      blk.col_widths[num_cols] = blk.col_widths[num_cols] + (avail_w - sum)
-    end
-    total_w = avail_w
-  elseif total_w > avail_w and total_w > 0 then
-    local min_col_w = math.floor(45 * (SCALE or 1))
-    local min_total = min_col_w * num_cols
-    if avail_w > min_total then
-      local ratio = avail_w / total_w
-      local sum = 0
-      for c = 1, num_cols do
-        blk.col_widths[c] = math.max(min_col_w, math.floor(nat_col_widths[c] * ratio))
-        sum = sum + blk.col_widths[c]
-      end
-      if sum < avail_w and num_cols > 0 then
-        blk.col_widths[num_cols] = blk.col_widths[num_cols] + (avail_w - sum)
-      end
-      total_w = avail_w
-    end
-  end
-  blk.total_w = total_w
+  layout_table_block(blk, max_w)
   return blk
 end
 
 local function rescale_table_block(blk, max_w)
-  local nat_cols = blk._nat_col_widths
-  if not nat_cols then return end
-  local num_cols = #nat_cols
-  local avail_w = math.max(100, max_w - math.floor(16 * (SCALE or 1)))
-  local total_w = blk._nat_total_w or 0
-  for c = 1, num_cols do blk.col_widths[c] = nat_cols[c] end
-  if total_w < avail_w and total_w > 0 then
-    local diff = avail_w - total_w
-    for c = 1, num_cols do
-      blk.col_widths[c] = blk.col_widths[c] + math.floor(diff * (nat_cols[c] / total_w))
-    end
-    local sum = 0
-    for c = 1, num_cols do sum = sum + blk.col_widths[c] end
-    if sum < avail_w and num_cols > 0 then
-      blk.col_widths[num_cols] = blk.col_widths[num_cols] + (avail_w - sum)
-    end
-    total_w = avail_w
-  elseif total_w > avail_w and total_w > 0 then
-    local min_col_w = math.floor(45 * (SCALE or 1))
-    local min_total = min_col_w * num_cols
-    if avail_w > min_total then
-      local ratio = avail_w / total_w
-      local sum = 0
-      for c = 1, num_cols do
-        blk.col_widths[c] = math.max(min_col_w, math.floor(nat_cols[c] * ratio))
-        sum = sum + blk.col_widths[c]
-      end
-      if sum < avail_w and num_cols > 0 then
-        blk.col_widths[num_cols] = blk.col_widths[num_cols] + (avail_w - sum)
-      end
-      total_w = avail_w
-    end
-  end
-  blk.total_w = total_w
+  layout_table_block(blk, max_w)
 end
 
 local function parse_blocks(text, base_font, code_font, max_w)
@@ -5822,35 +6006,34 @@ function AGView:draw()
             })
           end
 
-          -- Header columns
+          -- Header columns (multi-line wrapped)
           local cur_cx = tbl_x
+          local hdr_lh = blk.hdr_line_h or (bfont:get_height() + 4 * SCALE)
           for c = 1, #blk.col_widths do
             local cw = blk.col_widths[c]
             local align = blk.aligns[c] or "left"
-            local segs = blk.parsed_headers[c] or {}
-            
-            local seg_w = (blk.hdr_widths and blk.hdr_widths[c]) or 0
-            if not (blk.hdr_widths and blk.hdr_widths[c]) then
-              for _, s in ipairs(segs) do
-                local sf = (s.type == "code" or s.type == "code_link") and style.code_font or bfont
-                seg_w = seg_w + (s._w or sf:get_width(s.text))
-              end
-            end
-
-            local tx = cur_cx + pad_x
-            if align == "center" then
-              tx = cur_cx + math.floor((cw - seg_w) / 2)
-            elseif align == "right" then
-              tx = cur_cx + cw - seg_w - pad_x
-            end
+            local wlines = (blk.wrapped_headers and blk.wrapped_headers[c]) or { { tokens = blk.parsed_headers[c] or {}, width = (blk.hdr_widths and blk.hdr_widths[c]) or 0 } }
+            local block_h = #wlines * hdr_lh
+            local start_cy = line_y + math.max(blk.hdr_v_pad or math.floor(6 * SCALE), math.floor((hdr_h - block_h) / 2))
 
             core.push_clip_rect(cur_cx + 2 * SCALE, line_y, cw - 4 * SCALE, hdr_h)
-            local sx = tx
-            for _, s in ipairs(segs) do
-              local sf = (s.type == "code" or s.type == "code_link") and style.code_font or bfont
-              local scol = P.fg_accent
-              draw_text_emoji(sf, s.text, sx, line_y + math.floor((hdr_h - sf:get_height()) / 2), scol)
-              sx = sx + sf:get_width(s.text)
+            for li, wl in ipairs(wlines) do
+              local ly = start_cy + (li - 1) * hdr_lh
+              local seg_w = wl.width or 0
+              local tx = cur_cx + pad_x
+              if align == "center" then
+                tx = cur_cx + math.floor((cw - seg_w) / 2)
+              elseif align == "right" then
+                tx = cur_cx + cw - seg_w - pad_x
+              end
+              tx = math.max(cur_cx + 4 * SCALE, tx)
+              local sx = tx
+              for _, s in ipairs(wl.tokens or {}) do
+                local sf = s.font or ((s.type == "code" or s.type == "code_link") and style.code_font or bfont)
+                local scol = P.fg_accent
+                draw_text_emoji(sf, s.text, sx, ly + math.floor((hdr_lh - sf:get_height()) / 2), scol)
+                sx = sx + (s.width or sf:get_width(s.text))
+              end
             end
             core.pop_clip_rect()
 
@@ -5861,63 +6044,69 @@ function AGView:draw()
             cur_cx = cur_cx + cw
           end
 
-          -- Data rows
+          -- Data rows (dynamic heights + multi-line wrapped cells)
+          local r_lh = blk.row_line_h or (style.font:get_height() + 4 * SCALE)
           for r_idx, row_segs in ipairs(blk.parsed_rows) do
-            local ry = line_y + hdr_h + (r_idx - 1) * row_h
-            if ry + row_h >= chat_top and ry <= chat_bot then
+            local r_off = (blk.row_offsets and blk.row_offsets[r_idx]) or ((r_idx - 1) * row_h)
+            local rh = (blk.row_heights and blk.row_heights[r_idx]) or row_h
+            local ry = line_y + hdr_h + r_off
+            if ry + rh >= chat_top and ry <= chat_bot then
               -- Zebra striping (even rows have subtle contrast)
               if r_idx % 2 == 0 then
-                renderer.draw_rect(tbl_x, ry, tbl_w, row_h, { P.bg_darker[1], P.bg_darker[2], P.bg_darker[3], 70 })
+                renderer.draw_rect(tbl_x, ry, tbl_w, rh, { P.bg_darker[1], P.bg_darker[2], P.bg_darker[3], 70 })
               end
               -- Horizontal divider line between rows
               if r_idx < #blk.parsed_rows then
-                renderer.draw_rect(tbl_x, ry + row_h - 1, tbl_w, 1, { P.border[1], P.border[2], P.border[3], 60 })
+                renderer.draw_rect(tbl_x, ry + rh - 1, tbl_w, 1, { P.border[1], P.border[2], P.border[3], 60 })
               end
 
               local cur_cx = tbl_x
               for c = 1, #blk.col_widths do
                 local cw = blk.col_widths[c]
                 local align = blk.aligns[c] or "left"
-                local segs = row_segs[c] or {}
+                local wlines = (blk.wrapped_rows and blk.wrapped_rows[r_idx] and blk.wrapped_rows[r_idx][c]) or { { tokens = row_segs[c] or {}, width = (blk.row_widths and blk.row_widths[r_idx] and blk.row_widths[r_idx][c]) or 0 } }
+                local block_h = #wlines * r_lh
+                local start_cy = ry + math.max(blk.row_v_pad or math.floor(6 * SCALE), math.floor((rh - block_h) / 2))
 
-                local seg_w = (blk.row_widths and blk.row_widths[r_idx] and blk.row_widths[r_idx][c]) or 0
-                if not (blk.row_widths and blk.row_widths[r_idx] and blk.row_widths[r_idx][c]) then
-                  for _, s in ipairs(segs) do
-                    local sf = (s.type == "code" or s.type == "code_link") and style.code_font or ((s.type == "bold") and bfont or style.font)
-                    seg_w = seg_w + (s._w or sf:get_width(s.text))
+                core.push_clip_rect(cur_cx + 3 * SCALE, ry, cw - 6 * SCALE, rh)
+                for li, wl in ipairs(wlines) do
+                  local ly = start_cy + (li - 1) * r_lh
+                  if ly + r_lh >= chat_top and ly <= chat_bot then
+                    local seg_w = wl.width or 0
+                    local tx = cur_cx + pad_x
+                    if align == "center" then
+                      tx = cur_cx + math.floor((cw - seg_w) / 2)
+                    elseif align == "right" then
+                      tx = cur_cx + cw - seg_w - pad_x
+                    end
+                    tx = math.max(cur_cx + 4 * SCALE, tx)
+                    local sx = tx
+                    for _, s in ipairs(wl.tokens or {}) do
+                      local sf = s.font or ((s.type == "code" or s.type == "code_link") and style.code_font or ((s.type == "bold") and bfont or style.font))
+                      local scol = (s.type == "bold") and P.fg_accent or ((s.type == "link" or s.type == "code_link") and (style.syntax["function"] or P.fg_accent) or fg_col)
+                      local tok_w = s.width or sf:get_width(s.text)
+                      if s.type == "code" or s.type == "code_link" then
+                        local pill_pad = 2 * SCALE
+                        local pill_h = sf:get_height() + 2 * SCALE
+                        local pill_w = sf:get_width(s.text) + 2 * pill_pad
+                        local pill_y = ly + math.floor((r_lh - pill_h) / 2)
+                        renderer.draw_rect(sx - pill_pad, pill_y, pill_w, pill_h, P.bg_darker)
+                        draw_rect_outline(sx - pill_pad, pill_y, pill_w, pill_h, { P.border[1], P.border[2], P.border[3], 90 })
+                        scol = (s.type == "code_link") and (style.syntax["function"] or P.fg_accent) or (style.syntax["keyword"] or P.fg_accent)
+                      end
+                      draw_text_emoji(sf, s.text, sx, ly + math.floor((r_lh - sf:get_height()) / 2), scol)
+                      if s.url then
+                        table.insert(self._link_rects, { x = sx, y = math.max(chat_top, ly), w = tok_w, h = math.min(chat_bot, ly + r_lh) - math.max(chat_top, ly), url = s.url })
+                      end
+                      sx = sx + tok_w
+                    end
                   end
-                end
-
-                local tx = cur_cx + pad_x
-                if align == "center" then
-                  tx = cur_cx + math.floor((cw - seg_w) / 2)
-                elseif align == "right" then
-                  tx = cur_cx + cw - seg_w - pad_x
-                end
-
-                core.push_clip_rect(cur_cx + 4 * SCALE, ry, cw - 8 * SCALE, row_h)
-                local sx = tx
-                for _, s in ipairs(segs) do
-                  local sf = (s.type == "code" or s.type == "code_link") and style.code_font or ((s.type == "bold") and bfont or style.font)
-                  local scol = (s.type == "bold") and P.fg_accent or fg_col
-                  if s.type == "code" or s.type == "code_link" then
-                    -- Pill badge for inline code inside table cell
-                    local pill_pad = 2 * SCALE
-                    local pill_h = sf:get_height() + 2 * SCALE
-                    local pill_w = sf:get_width(s.text) + 2 * pill_pad
-                    local pill_y = ry + math.floor((row_h - pill_h) / 2)
-                    renderer.draw_rect(sx - pill_pad, pill_y, pill_w, pill_h, P.bg_darker)
-                    draw_rect_outline(sx - pill_pad, pill_y, pill_w, pill_h, { P.border[1], P.border[2], P.border[3], 90 })
-                    scol = style.syntax["keyword"] or P.fg_accent
-                  end
-                  draw_text_emoji(sf, s.text, sx, ry + math.floor((row_h - sf:get_height()) / 2), scol)
-                  sx = sx + sf:get_width(s.text)
                 end
                 core.pop_clip_rect()
 
                 -- Vertical divider line between columns
                 if c < #blk.col_widths then
-                  renderer.draw_rect(cur_cx + cw - 1, ry, 1, row_h, { P.border[1], P.border[2], P.border[3], 60 })
+                  renderer.draw_rect(cur_cx + cw - 1, ry, 1, rh, { P.border[1], P.border[2], P.border[3], 60 })
                 end
                 cur_cx = cur_cx + cw
               end
