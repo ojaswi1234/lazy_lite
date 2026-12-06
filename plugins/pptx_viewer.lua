@@ -66,8 +66,11 @@ local _COLOR_NOTES_BG      = { 22, 26, 32, 240 }
 local _COLOR_CARD_BG       = { 28, 32, 40 }
 local _COLOR_CARD_ACTIVE   = { 35, 45, 60 }
 
-local PYTHON_ENGINE = USERDIR .. PATHSEP .. "plugins/pptx_engine.py"
-local SNAP_BRIDGE   = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "snap_detector_bridge.py"
+local PYTHON_ENGINE    = USERDIR .. PATHSEP .. "plugins/pptx_engine.py"
+local SNAP_BRIDGE      = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "snap_detector_bridge.py"
+local PRESENTER_BRIDGE = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "pptx_presenter_bridge.py"
+local ok_pptx_json, _pptx_json = pcall(require, "plugins.lsp.json")
+local _ACTIVE_PPTX_VIEWS = setmetatable({}, { __mode = "k" })
 local HALF_BLOCK = "▀"
 
 local CACHE_DIR = USERDIR .. PATHSEP .. "tempfiles/pptx_cache"
@@ -255,6 +258,13 @@ function PptxView:new(filename)
   self.snap_forward_lock_until = 0
   self.snap_presenter_locked = false
   self.snap_ml_enabled = true
+
+  -- Private Capture-Hidden Presenter Window State (Fullscreen Slideshow)
+  self.presenter_active = false
+  self.presenter_proc = nil
+  self.presenter_session_id = 0
+  self.presenter_phone_url = nil
+  _ACTIVE_PPTX_VIEWS[self] = true
 
   -- Previous window state for restoring after fullscreen
   self.prev_window_mode = nil
@@ -528,6 +538,7 @@ function PptxView:goto_slide(slide_idx)
   self.blank_screen = nil
   self:request_slide(slide_idx)
   self:scroll_thumbnail_into_view(slide_idx)
+  self:sync_presenter_state()
   core.redraw = true
 end
 
@@ -606,12 +617,16 @@ function PptxView:start_slideshow()
 
   self:schedule_resolution_sync(0.05)
   self:prefetch_next_slide()
+  if self.show_notes then
+    self:start_presenter_window()
+  end
   core.redraw = true
-  core.log("[Slideshow] Fullscreen presentation active. Drag to pan, Ctrl+Wheel to zoom, Esc to exit.")
+  core.log("[Slideshow] Fullscreen presentation active. Press N for Private Presenter Notes, Esc to exit.")
 end
 
 function PptxView:exit_slideshow()
   self:stop_snap_detector(true)
+  self:stop_presenter_window(true)
   if self.slideshow_mode then
     self.slideshow_mode = false
     self.dragging_canvas = false
@@ -944,12 +959,155 @@ function PptxView:toggle_blank_screen(mode)
   else
     self.blank_screen = mode
   end
+  self:sync_presenter_state()
   core.redraw = true
+end
+
+function PptxView:sync_presenter_state()
+  if not self.presenter_active or not self.presenter_proc then return end
+  if not _pptx_json or not _pptx_json.encode then return end
+  local cur_meta = self.slides_meta and self.slides_meta[self.slide]
+  local next_meta = self.slides_meta and self.slides_meta[self.slide + 1]
+  local page_data = self.cache and self.cache[self.slide .. "_" .. self.mode]
+  local notes_txt = (page_data and page_data.notes) or ""
+  local payload = {
+    event = "state",
+    slide = self.slide,
+    total = math.max(1, self.slide_count or 1),
+    title = (cur_meta and cur_meta.title) or ("Slide " .. tostring(self.slide)),
+    notes = notes_txt,
+    next_title = next_meta and next_meta.title or "",
+    blank = (self.blank_screen ~= nil),
+  }
+  local ok_enc, encoded = pcall(_pptx_json.encode, payload)
+  if ok_enc and encoded then
+    pcall(function() self.presenter_proc:write(encoded .. "\n") end)
+  end
+end
+
+function PptxView:start_presenter_window()
+  if self.presenter_active then return end
+  if not system.get_file_info(PRESENTER_BRIDGE) then
+    core.error("[Presenter] Bridge script not found: %s", PRESENTER_BRIDGE)
+    return
+  end
+
+  local py_cmd = (PLATFORM == "Windows") and "pythonw" or "python"
+  local cmd = {
+    py_cmd, PRESENTER_BRIDGE,
+    "--pptx", self.abs_filename or "",
+    "--slide", tostring(self.slide or 1),
+    "--total", tostring(math.max(1, self.slide_count or 1)),
+  }
+  local proc = process.start(cmd, {
+    stdout = process.REDIRECT_PIPE,
+    stdin  = process.REDIRECT_PIPE,
+    stderr = process.REDIRECT_DISCARD,
+  })
+  if not proc and py_cmd == "pythonw" then
+    cmd[1] = "python"
+    proc = process.start(cmd, {
+      stdout = process.REDIRECT_PIPE,
+      stdin  = process.REDIRECT_PIPE,
+      stderr = process.REDIRECT_DISCARD,
+    })
+  end
+  if not proc then
+    core.error("[Presenter] Failed to launch Private Presenter Console.")
+    return
+  end
+
+  self.presenter_session_id = (self.presenter_session_id or 0) + 1
+  local session_id = self.presenter_session_id
+  self.presenter_proc = proc
+  self.presenter_active = true
+  self.show_slideshow_notes = false
+  self:sync_presenter_state()
+  core.redraw = true
+
+  core.add_thread(function()
+    local line_acc = ""
+    while self.presenter_active and self.presenter_session_id == session_id and self.presenter_proc == proc and proc:running() do
+      local chunk = proc:read_stdout(4096)
+      if chunk and #chunk > 0 then
+        line_acc = line_acc .. chunk
+        while line_acc:find("\n") do
+          local line, rest = line_acc:match("^(.-)\r?\n(.*)$")
+          line_acc = rest or ""
+          if line and #line > 2 and _pptx_json and _pptx_json.decode then
+            local ok_d, evt = pcall(_pptx_json.decode, line)
+            if ok_d and type(evt) == "table" then
+              local ev = evt.event
+              local act = evt.cmd or evt.action
+              if ev == "ready" then
+                if evt.protection == "capture_hidden" then
+                  core.log("[Presenter] Private Notes opened (Win32 Capture Shield ACTIVE — hidden from Zoom/Meet/Teams/OBS).")
+                else
+                  core.log("[Presenter] Private Notes window opened (%s).", tostring(evt.detail or evt.protection))
+                end
+              elseif ev == "phone_url" and evt.url then
+                self.presenter_phone_url = evt.url
+                core.log("[Presenter] Phone Companion active at %s", evt.url)
+              elseif ev == "closed" then
+                self:stop_presenter_window(true)
+                return
+              elseif act == "next" then
+                self:next_slide()
+              elseif act == "prev" then
+                self:previous_slide()
+              elseif act == "blank" then
+                self:toggle_blank_screen("black")
+              elseif act == "goto" and tonumber(evt.slide) then
+                self:goto_slide(tonumber(evt.slide))
+              end
+            end
+          end
+        end
+      end
+      coroutine.yield(0.05)
+    end
+    if self.presenter_active and self.presenter_session_id == session_id then
+      self:stop_presenter_window(true)
+    end
+  end)
+end
+
+function PptxView:stop_presenter_window(silent)
+  if not self.presenter_active and not self.presenter_proc then return end
+  self.presenter_session_id = (self.presenter_session_id or 0) + 1
+  self.presenter_active = false
+  self.presenter_phone_url = nil
+  if self.presenter_proc then
+    local p = self.presenter_proc
+    self.presenter_proc = nil
+    pcall(function() p:write('{"event":"quit"}\n') end)
+    pcall(function() p:kill() end)
+  end
+  if not silent then
+    core.log("[Presenter] Private Presenter Notes closed.")
+  end
+  core.redraw = true
+end
+
+function PptxView:toggle_presenter_window()
+  if self.presenter_active then
+    self:stop_presenter_window(false)
+  else
+    self:start_presenter_window()
+  end
+end
+
+function PptxView:try_close(do_close)
+  self:stop_snap_detector(true)
+  self:stop_presenter_window(true)
+  PptxView.super.try_close(self, do_close)
 end
 
 function PptxView:toggle_notes()
   if self.slideshow_mode then
-    self.show_slideshow_notes = not self.show_slideshow_notes
+    -- Never draw speaker notes on top of audience slideshow canvas; use private capture-hidden OS window!
+    self.show_slideshow_notes = false
+    self:toggle_presenter_window()
   else
     self.show_notes = not self.show_notes
   end
@@ -1053,6 +1211,7 @@ function PptxView:update()
               if proc_type == "slide" or proc_type == "upgrade" then
                 self.loading = false
                 self.error_msg = nil
+                self:sync_presenter_state()
                 self:prefetch_next_slide()
               end
             end
@@ -1810,7 +1969,7 @@ function PptxView:draw_slideshow_hud(tx, ty, tw, th)
     { id = "hud_zoom_out", label = "-", active = false, extra_pad = 14 },
     { id = "hud_zoom_reset", label = string.format("%d%%", math.floor((self.zoom or 1.0) * 100 + 0.5)), active = math.abs((self.zoom or 1.0) - 1.0) > 0.01, extra_pad = 14 },
     { id = "hud_zoom_in", label = "+", active = false, extra_pad = 14 },
-    { id = "hud_notes", label = "Notes", active = self.show_slideshow_notes },
+    { id = "hud_notes", label = self.presenter_active and "Notes: Private" or "Notes", active = self.presenter_active },
     { id = "hud_blank", label = "Blank", active = (self.blank_screen ~= nil) },
     { id = "hud_snap", label = self.snap_active and "Snap: ON" or "Snap", active = self.snap_active },
     { id = "hud_exit", label = "Exit", active = false, accent = true },
@@ -2002,7 +2161,6 @@ function PptxView:draw_fullscreen(tx, ty, tw, th)
     end
   end
 
-  self:draw_slideshow_notes_overlay(tx, ty, tw, th)
   self:draw_slideshow_side_nav(tx, ty, tw, th)
   self:draw_slideshow_hud(tx, ty, tw, th)
   self:draw_slideshow_snap_badge(tx, ty, tw, th)
@@ -2305,31 +2463,15 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
       return true
     end
 
-    -- 3. Check notes overlay close button (even when hud auto-hides) & side arrows
+    -- 3. Check side arrows (speaker notes live in private OS Presenter Window, never on audience canvas)
     for i = #self.hud_buttons, 1, -1 do
       local btn = self.hud_buttons[i]
-      if ((btn.id == "notes_close") or (self.hud_visible and (btn.id == "side_prev" or btn.id == "side_next"))) and
+      if self.hud_visible and (btn.id == "side_prev" or btn.id == "side_next") and
          px >= btn.x and px <= btn.x + btn.w and py >= btn.y and py <= btn.y + btn.h then
         if button == "left" then
           if btn.id == "side_prev" then self:previous_slide()
-          elseif btn.id == "side_next" then self:next_slide()
-          elseif btn.id == "notes_close" then
-            self.show_slideshow_notes = false
-            core.redraw = true
-          end
+          elseif btn.id == "side_next" then self:next_slide() end
         end
-        return true
-      end
-    end
-
-    -- 4. If notes overlay is shown and click is inside its body, consume click (exact draw_slideshow_notes_overlay card_y)
-    if self.show_slideshow_notes then
-      local tw = system.get_window_size()
-      local card_w = math.min(tw - 60 * SCALE, 740 * SCALE)
-      local card_h = 170 * SCALE
-      local card_x = (tw - card_w) / 2
-      local card_y = 30 * SCALE
-      if px >= card_x and px <= card_x + card_w and py >= card_y and py <= card_y + card_h then
         return true
       end
     end
@@ -2478,7 +2620,16 @@ function PptxView:on_mouse_released(button, px, py)
     end
     return true
   end
-  return PptxView.super.on_mouse_released(self, button, px, py)
+  local old_pptx_quit = core.quit
+function core.quit(force)
+  for v in pairs(_ACTIVE_PPTX_VIEWS) do
+    pcall(function() v:stop_snap_detector(true) end)
+    pcall(function() v:stop_presenter_window(true) end)
+  end
+  if old_pptx_quit then return old_pptx_quit(force) end
+end
+
+return PptxView.super.on_mouse_released(self, button, px, py)
 end
 
 function PptxView:on_mouse_wheel(y, x)
@@ -2937,5 +3088,14 @@ keymap.add {
   ["alt+p"]          = "pptx:open-file",
   ["ctrl+alt+p"]     = "pptx:open-file",
 }
+
+local old_pptx_quit = core.quit
+function core.quit(force)
+  for v in pairs(_ACTIVE_PPTX_VIEWS) do
+    pcall(function() v:stop_snap_detector(true) end)
+    pcall(function() v:stop_presenter_window(true) end)
+  end
+  if old_pptx_quit then return old_pptx_quit(force) end
+end
 
 return PptxView
