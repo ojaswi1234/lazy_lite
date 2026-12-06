@@ -3637,7 +3637,13 @@ function AGView:update()
   local dest = self.visible and self.target_size or 0
   self:move_towards(self.size, "x", dest, nil, "antigravity")
 
-  if self.voice_active or (self._drop_flash_until and system.get_time() <= self._drop_flash_until + 0.05) or self:_active_drag_info() then
+  if self.voice_active then
+    local now_v = system.get_time()
+    if not self._last_voice_redraw or (now_v - self._last_voice_redraw) >= 0.066 then
+      self._last_voice_redraw = now_v
+      core.redraw = true
+    end
+  elseif (self._drop_flash_until and system.get_time() <= self._drop_flash_until + 0.05) or self:_active_drag_info() then
     core.redraw = true
   end
 
@@ -3740,24 +3746,35 @@ function AGView:update()
     if is_active_process or is_typing or tab.pending_completion_check then
       local dirty = false
 
-      -- Read stdout and stderr if process is alive
+      -- Read stdout and stderr if process is alive (bounded chunks per frame to avoid main-thread stalls)
       if is_active_process then
-        core.redraw = true
-        while true do
+        local max_chunks = 8
+        local chunks_read = 0
+        local out_parts = {}
+        while chunks_read < max_chunks do
           local out = tab.process:read_stdout(65536)
           if not out or #out == 0 then break end
+          chunks_read = chunks_read + 1
           out = sanitize_ai_output(out, tab)
-          if not tab._ai_buf or tab._ai_buf == "" then
+          if (not tab._ai_buf or tab._ai_buf == "") and #out_parts == 0 then
             out = out:gsub("^\r?\n+", "")
           end
           if #out > 0 then
-            tab._ai_buf = (tab._ai_buf or "") .. out
+            out_parts[#out_parts + 1] = out
           end
         end
-        while true do
+        if #out_parts > 0 then
+          tab._ai_buf = (tab._ai_buf or "") .. table.concat(out_parts)
+          core.redraw = true
+        end
+        local err_parts = {}
+        for _ = 1, 4 do
           local out = tab.process:read_stderr(65536)
           if not out or #out == 0 then break end
-          tab._err_buf = (tab._err_buf or "") .. out
+          err_parts[#err_parts + 1] = out
+        end
+        if #err_parts > 0 then
+          tab._err_buf = (tab._err_buf or "") .. table.concat(err_parts)
         end
 
         local rc = tab.process:returncode()
@@ -3969,10 +3986,16 @@ function AGView:update()
         dirty = true
       end
       
-      -- Update text if dirty
+      -- Update text if dirty (rate-limit full block cache invalidation while streaming)
       if dirty and tab.sessions[#tab.sessions] and tab.sessions[#tab.sessions].role == "ai" then
-        tab.sessions[#tab.sessions].text = utf8_safe_sub(tab._ai_buf, 1, tab._ai_displayed_chars or 0)
-        tab.sessions[#tab.sessions].blocks = nil -- invalidate cache
+        local last_s = tab.sessions[#tab.sessions]
+        last_s.text = utf8_safe_sub(tab._ai_buf, 1, tab._ai_displayed_chars or 0)
+        local now_b = system.get_time()
+        local finished = (tab.process == nil) and ((tab._ai_displayed_chars or 0) >= (tab._ai_buf and #tab._ai_buf or 0))
+        if finished or not last_s._last_blk_inv or (now_b - last_s._last_blk_inv) >= 0.066 then
+          last_s._last_blk_inv = now_b
+          last_s.blocks = nil -- invalidate cache
+        end
         tab.sessions[#tab.sessions]._stream_done = (not is_active_process and tab._ai_displayed_chars >= ai_len)
         tab.scroll_to_bottom = true
         core.redraw = true
@@ -5897,10 +5920,15 @@ function AGView:draw()
 
             local hdr_top = math.max(chat_top, line_y)
             local hdr_bot = math.min(chat_bot, line_y + hdr_h)
+            local raw_code = blk._raw_source or blk._joined_raw
+            if not raw_code then
+              raw_code = table.concat(blk.raw_lines, "\n")
+              blk._joined_raw = raw_code
+            end
             if hdr_bot > hdr_top then
               table.insert(self._copy_rects, {
                 x = c_x - 4 * SCALE, y = hdr_top, w = cw + 8 * SCALE, h = hdr_bot - hdr_top,
-                text = table.concat(blk.raw_lines, "\n"), idx = c_id
+                text = raw_code, idx = c_id
               })
             end
 
@@ -5924,7 +5952,7 @@ function AGView:draw()
             if hdr_bot > hdr_top then
               table.insert(self._insert_rects, {
                 x = i_x - 4 * SCALE, y = hdr_top, w = iw + 8 * SCALE, h = hdr_bot - hdr_top,
-                text = table.concat(blk.raw_lines, "\n"), idx = ins_id
+                text = raw_code, idx = ins_id
               })
             end
           end
@@ -6803,7 +6831,14 @@ function AGView:draw()
     end
     
     self._usage_links = {}
-    for _, line in ipairs(wrap_raw_text(style.code_font, self.usage_text or "", mw - 2 * pad)) do
+    local u_src = self.usage_text or ""
+    local u_w = mw - 2 * pad
+    if self._usage_wrap_src ~= u_src or self._usage_wrap_w ~= u_w or not self._usage_wrap_lines then
+      self._usage_wrap_src = u_src
+      self._usage_wrap_w = u_w
+      self._usage_wrap_lines = wrap_raw_text(style.code_font, u_src, u_w)
+    end
+    for _, line in ipairs(self._usage_wrap_lines) do
       local active_font = style.code_font
       local is_bold = false
       
@@ -7021,15 +7056,19 @@ function AGView:_active_drag_info()
     end
   end
 
-  -- 2. Dragging file/folder from TreeView Explorer
-  if rv.root_node then
-    for _, v in ipairs(rv.root_node:get_children()) do
-      if v.is_dragging and v.dnd_item then
-        local it = v.dnd_item
-        local is_d = (it.type == "dir")
-        return { kind_label = is_d and "Folder" or "File", label = it.name or "item", is_dir = is_d }
-      end
+  -- 2. Dragging file/folder from TreeView Explorer (cached TreeView lookup, avoid get_children() every frame)
+  local tv = self._cached_tv
+  if not tv then
+    local ok_tv, mod_tv = pcall(require, "plugins.treeview")
+    if ok_tv and mod_tv then
+      self._cached_tv = mod_tv
+      tv = mod_tv
     end
+  end
+  if tv and tv.is_dragging and tv.dnd_item then
+    local it = tv.dnd_item
+    local is_d = (it.type == "dir")
+    return { kind_label = is_d and "Folder" or "File", label = it.name or "item", is_dir = is_d }
   end
   return nil
 end
@@ -7182,7 +7221,6 @@ function AGView:on_paste(text)
   if is_long then
     local tmp_dir = USERDIR .. PATHSEP .. "tempfiles"
     pcall(system.mkdir, tmp_dir)
-    os.execute('mkdir "' .. tmp_dir:gsub("/", "\\") .. '" 2>nul')
     local filename = os.date("pasted_text_%Y%m%d_%H%M%S.txt")
     local filepath = tmp_dir .. PATHSEP .. filename
     local f = io.open(filepath, "wb")
@@ -7612,27 +7650,24 @@ function AGView:on_mouse_moved(mx, my, ...)
 
   -- 1. Full isolation for API Management View (prevent any background click-through or hovers)
   if self.show_api_view then
-    if ag_point_in(self._api_close_rect, mx, my) then
+    local hit_close = ag_point_in(self._api_close_rect, mx, my)
+    if hit_close then
       self._api_hover_close = true
-      system.set_cursor("hand")
-      core.redraw = true
-      return
-    end
-
-    if self._api_btns then
+    elseif self._api_btns then
       for _, btn in ipairs(self._api_btns) do
         if ag_point_in(btn, mx, my) then
           self._api_hover_btn = btn.p
           self._api_hover_action = btn.action
-          system.set_cursor("hand")
-          core.redraw = true
-          return
+          break
         end
       end
     end
-
-    system.set_cursor("arrow")
-    core.redraw = true
+    local sig = "api:" .. tostring(self._api_hover_close) .. ":" .. tostring(self._api_hover_btn) .. ":" .. tostring(self._api_hover_action)
+    core.request_cursor((self._api_hover_close or self._api_hover_btn) and "hand" or "arrow")
+    if sig ~= self._last_hover_sig then
+      self._last_hover_sig = sig
+      core.redraw = true
+    end
     return
   end
 
@@ -7704,8 +7739,15 @@ function AGView:on_mouse_moved(mx, my, ...)
         end
       end
 
-      system.set_cursor(is_hand and "hand" or "arrow")
-      core.redraw = true
+      core.request_cursor(is_hand and "hand" or "arrow")
+      local sig = "cfg:" .. tostring(is_hand) .. ":" .. tostring(self.hover_cfg_close) .. ":" .. tostring(self.hover_cfg_cancel)
+                  .. ":" .. tostring(self.hover_cfg_test) .. ":" .. tostring(self.hover_cfg_save) .. ":" .. tostring(self.hover_cfg_auth)
+                  .. ":" .. tostring(self.hover_cfg_add_var) .. ":" .. tostring(self.hover_cfg_edit_cmd)
+                  .. ":" .. tostring(self.hover_cfg_env_edit) .. ":" .. tostring(self.hover_cfg_env_clear)
+      if sig ~= self._last_hover_sig then
+        self._last_hover_sig = sig
+        core.redraw = true
+      end
       return
     end
 
@@ -7784,8 +7826,22 @@ function AGView:on_mouse_moved(mx, my, ...)
       end
     end
 
-    system.set_cursor(is_hand and "hand" or "arrow")
-    core.redraw = true
+    core.request_cursor(is_hand and "hand" or "arrow")
+    local sig = "mkt:" .. tostring(self.hover_preview_close) .. ":" .. tostring(self.hover_preview_cancel)
+                .. ":" .. tostring(self.hover_preview_config) .. ":" .. tostring(self.hover_preview_install)
+                .. ":" .. tostring(self.hover_preview_uninstall) .. ":" .. tostring(self.hover_preview_repo)
+                .. ":" .. tostring(self.hover_market_close) .. ":" .. tostring(self.hover_market_tab)
+                .. ":" .. tostring(self.hover_market_view) .. ":" .. tostring(self.hover_market_ref)
+                .. ":" .. tostring(self.hover_market_add) .. ":" .. tostring(self.hover_market_search_clear)
+                .. ":" .. tostring(self.hover_market_search) .. ":" .. tostring(self.hover_market_add_repo)
+                .. ":" .. tostring(self.hover_market_prev) .. ":" .. tostring(self.hover_market_next)
+                .. ":" .. tostring(self.hover_market_clr_filters) .. ":" .. tostring(self.hover_market_source)
+                .. ":" .. tostring(self.hover_market_cat) .. ":" .. tostring(self.hover_market_action)
+                .. ":" .. tostring(self.hover_market_skill)
+    if sig ~= self._last_hover_sig then
+      self._last_hover_sig = sig
+      core.redraw = true
+    end
     return
   end
 
@@ -7793,19 +7849,23 @@ function AGView:on_mouse_moved(mx, my, ...)
   if self.show_usage_view then
     local hovering = ag_point_in(self._usage_close_rect, mx, my)
     if hovering then
-      system.set_cursor("hand")
+      core.request_cursor("hand")
     elseif self._usage_links then
       for _, link in ipairs(self._usage_links) do
         if ag_point_in(link, mx, my) then
           self._usage_links_hover = link.url
-          system.set_cursor("hand")
+          core.request_cursor("hand")
           hovering = true
-          core.redraw = true
           break
         end
       end
     end
-    if not hovering then system.set_cursor("arrow") end
+    if not hovering then core.request_cursor("arrow") end
+    local sig = "usg:" .. tostring(hovering) .. ":" .. tostring(self._usage_links_hover)
+    if sig ~= self._last_hover_sig then
+      self._last_hover_sig = sig
+      core.redraw = true
+    end
     return
   end
 
@@ -7866,13 +7926,16 @@ function AGView:on_mouse_moved(mx, my, ...)
       end
     end
 
-    if self.hover_hist_btn or self.hover_prune_btn or self.hover_hist_action
-       or self.hover_hist_bough or self.hover_hist_leaf or self.hover_hist_node then
-      system.set_cursor("hand")
-    else
-      system.set_cursor("arrow")
+    local is_hist_hand = (self.hover_hist_btn or self.hover_prune_btn or self.hover_hist_action
+       or self.hover_hist_bough or self.hover_hist_leaf or self.hover_hist_node)
+    core.request_cursor(is_hist_hand and "hand" or "arrow")
+    local sig = "hist:" .. tostring(self.hover_hist_btn) .. ":" .. tostring(self.hover_prune_btn)
+                .. ":" .. tostring(self.hover_hist_action) .. ":" .. tostring(self.hover_hist_bough)
+                .. ":" .. tostring(self.hover_hist_leaf) .. ":" .. tostring(self.hover_hist_node)
+    if sig ~= self._last_hover_sig then
+      self._last_hover_sig = sig
+      core.redraw = true
     end
-    core.redraw = true
     return
   end
 
@@ -7886,8 +7949,12 @@ function AGView:on_mouse_moved(mx, my, ...)
         break
       end
     end
-    system.set_cursor(hand and "hand" or "arrow")
-    core.redraw = true
+    core.request_cursor(hand and "hand" or "arrow")
+    local sig = "mnt:" .. tostring(self:state().mention_idx) .. ":" .. tostring(hand)
+    if sig ~= self._last_hover_sig then
+      self._last_hover_sig = sig
+      core.redraw = true
+    end
     return
   end
 
@@ -7905,8 +7972,12 @@ function AGView:on_mouse_moved(mx, my, ...)
         end
       end
     end
-    system.set_cursor(hand and "hand" or "arrow")
-    core.redraw = true
+    core.request_cursor(hand and "hand" or "arrow")
+    local sig = "mpk:" .. tostring(self.hover_model_idx) .. ":" .. tostring(hand)
+    if sig ~= self._last_hover_sig then
+      self._last_hover_sig = sig
+      core.redraw = true
+    end
     return
   end
 
@@ -8093,16 +8164,17 @@ function AGView:on_mouse_moved(mx, my, ...)
   if mx >= self.position.x and mx <= self.position.x + self.size.x
      and my >= self.position.y and my <= self.position.y + self.size.y then
     if any_hand then
-      system.set_cursor("hand")
+      core.request_cursor("hand")
     elseif ag_point_in(self._input_rect, mx, my) then
-      system.set_cursor("ibeam")
+      core.request_cursor("ibeam")
     else
-      system.set_cursor("arrow")
+      core.request_cursor("arrow")
     end
   end
 
-  -- Only trigger redraw when hover state actually changed (prevents 60fps forced redraws on every mouse move)
+  -- Only trigger redraw when hover state actually changed (prevents 144fps forced redraws on every mouse move)
   local new_sig = tostring(self.hover_btn) .. tostring(self.hover_send) .. tostring(self.hover_attach)
+                  .. tostring(self.hover_attach_chip_idx) .. tostring(self.hover_attach_chip_del_idx)
                   .. tostring(self.hover_hist_node) .. tostring(self.hover_hist_action) .. tostring(self.hover_hist_btn) .. tostring(self.hover_prune_btn)
                   .. tostring(self.hover_model_btn) .. tostring(self.hover_model_idx)
                   .. tostring(self.hover_copy_idx) .. tostring(self.hover_insert_idx) .. tostring(self.hover_starter_idx) .. tostring(self.hover_hitl)
@@ -11714,10 +11786,15 @@ end
     end
     ty = chip_y + chip_h + 12 * SCALE
     
-    -- Handle loading state with animated spider crawler
+    -- Handle loading state with animated spider crawler (throttle animation, never spin on error state)
     if type(self.marketplace_skills) == "string" then
       if self.marketplace_skills == "loading" then
         self:draw_crawler_loader(mx, ty, mw, (my + mh) - ty)
+        local now_m = system.get_time()
+        if not self._last_mkt_redraw or (now_m - self._last_mkt_redraw) >= 0.066 then
+          self._last_mkt_redraw = now_m
+          core.redraw = true
+        end
       else
         local err_box_w = 400 * SCALE
         local err_box_h = 100 * SCALE
@@ -11728,7 +11805,6 @@ end
         renderer.draw_text(style.font, "Unable to reach remote marketplace registry.", ex + 20 * SCALE, ey + 48 * SCALE, P.fg_dim)
         renderer.draw_text(style.font, "Check internet connection or click Refresh.", ex + 20 * SCALE, ey + 68 * SCALE, P.fg_muted)
       end
-      core.redraw = true
       return
     end
     

@@ -35,7 +35,10 @@ function Terminal.new(cols, rows)
   self.param_val = 0
   self.has_param = false
   self.conpty_clear_lines = 0
-  
+  self._version = 1
+  self._cached_h_ver = 0
+  self._cached_h_val = 1
+
   return self
 end
 
@@ -351,10 +354,18 @@ function Terminal:dispatch_csi(action)
 end
 
 function Terminal:clear_cell(x, y)
-  local cell = self.grid[y][x]
+  local row = self.grid[y]
+  local cell = row and row[x]
   if cell then
     cell.char = ' '
-    cell.attr = { fg = self.attr.fg, bg = self.attr.bg, bold = self.attr.bold }
+    local a = cell.attr
+    if a then
+      a.fg = self.attr.fg
+      a.bg = self.attr.bg
+      a.bold = self.attr.bold
+    else
+      cell.attr = { fg = self.attr.fg, bg = self.attr.bg, bold = self.attr.bold }
+    end
   end
 end
 
@@ -380,6 +391,10 @@ function Terminal:get_absolute_line(y)
 end
 
 function Terminal:get_content_height()
+  local cur_ver = (self._version or 0) + #self.scrollback + (self.cursor_y or 1)
+  if self._cached_h_ver == cur_ver and self._cached_h_val then
+    return self._cached_h_val
+  end
   local last_y = self.cursor_y or 1
   for y = self.rows, 1, -1 do
     local row = self.grid[y]
@@ -398,7 +413,10 @@ function Terminal:get_content_height()
       end
     end
   end
-  return #self.scrollback + last_y
+  local h = #self.scrollback + last_y
+  self._cached_h_ver = cur_ver
+  self._cached_h_val = h
+  return h
 end
 
 return Terminal

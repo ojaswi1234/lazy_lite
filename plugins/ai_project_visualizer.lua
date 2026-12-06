@@ -286,10 +286,12 @@ function LayoutEngine.force_directed(nodes, edges, width, height, iterations)
       end
     end
 
-    -- Attraction
+    -- Attraction (O(1) id->index lookup instead of O(V) per edge per iteration)
+    local id_to_idx = {}
+    for i, n in ipairs(nodes) do id_to_idx[n.id] = i end
     for _, e in ipairs(edges) do
-      local si = node_index(nodes, e.from)
-      local ti = node_index(nodes, e.to)
+      local si = id_to_idx[e.from]
+      local ti = id_to_idx[e.to]
       if si and ti then
         local ni = nodes[si]
         local nj = nodes[ti]
@@ -4040,8 +4042,11 @@ local function draw_nodes(nodes, edges, pan_x, pan_y, scale, hovered_node, font,
     local sx, sy = DiagramRenderer.world_to_screen(n.x, n.y, pan_x, pan_y, scale)
     local sw = (n.w or BASE_NODE_W) * scale
     local sh = (n.h or BASE_NODE_H) * scale
-
-    if sw >= 2 and sh >= 2 then
+    local vx = view and view.position and view.position.x or 0
+    local vy = view and view.position and view.position.y or 0
+    local vw = view and view.size and view.size.x or 4096
+    local vh = view and view.size and view.size.y or 4096
+    if sw >= 2 and sh >= 2 and sx + sw >= vx and sx <= vx + vw and sy + sh >= vy and sy <= vy + vh then
       if is_dimmed then
       local fill = node_color(n.type, false)
       local dim_fill   = { math.floor(fill[1]*0.25), math.floor(fill[2]*0.25), math.floor(fill[3]*0.25), 65 }
@@ -6459,7 +6464,15 @@ function DiagramRenderer.draw_ai_insight_banner(view, insight, bx, by, bw, bh, m
     local max_text_w = card_w - (pad_x * 2) - 18 -- reserve 18px for right scrollbar
 
     local line_h        = font:get_height() + 5
-    local compiled_body = DiagramRenderer.compile_rich_markdown(insight.text, font, fsmall, max_text_w)
+    local compiled_body
+    if view._cached_insight_text == insight.text and view._cached_insight_w == max_text_w and view._cached_insight_compiled then
+      compiled_body = view._cached_insight_compiled
+    else
+      compiled_body = DiagramRenderer.compile_rich_markdown(insight.text, font, fsmall, max_text_w)
+      view._cached_insight_text = insight.text
+      view._cached_insight_w = max_text_w
+      view._cached_insight_compiled = compiled_body
+    end
     local total_text_h  = math.max(compiled_body.total_h, line_h)
 
     local header_h = 44
@@ -6815,9 +6828,19 @@ function DiagramRenderer.draw_enlarged_audit_finding_card(view, finding, bx, by,
   local max_text_w = card_w - (pad_x * 2) - 18 -- reserve 18px for right scrollbar
 
   local desc, impact, rec = DiagramRenderer.get_finding_details(finding)
-  local desc_compiled   = DiagramRenderer.compile_rich_markdown(desc, font, fsmall, max_text_w)
-  local impact_compiled = DiagramRenderer.compile_rich_markdown(impact, font, fsmall, max_text_w)
-  local rec_compiled    = DiagramRenderer.compile_rich_markdown(rec, font, fsmall, max_text_w)
+  local cache_key = tostring(finding.id or "") .. ":" .. tostring(finding.title or "") .. ":" .. tostring(max_text_w)
+  local desc_compiled, impact_compiled, rec_compiled
+  if view._cached_audit_key == cache_key and view._cached_audit_compiled then
+    desc_compiled   = view._cached_audit_compiled.d
+    impact_compiled = view._cached_audit_compiled.i
+    rec_compiled    = view._cached_audit_compiled.r
+  else
+    desc_compiled   = DiagramRenderer.compile_rich_markdown(desc, font, fsmall, max_text_w)
+    impact_compiled = DiagramRenderer.compile_rich_markdown(impact, font, fsmall, max_text_w)
+    rec_compiled    = DiagramRenderer.compile_rich_markdown(rec, font, fsmall, max_text_w)
+    view._cached_audit_key = cache_key
+    view._cached_audit_compiled = { d = desc_compiled, i = impact_compiled, r = rec_compiled }
+  end
 
   local line_h       = font:get_height() + 5
   local sec_hdr_h    = fsmall:get_height() + 10
@@ -10945,11 +10968,17 @@ function VisualizerView:on_mouse_moved(px, py, dx, dy)
   end
 
   if visualizer_chrome_or_overlay_hit(self, px, py) then
+    local changed = false
     if self.hovered_node ~= nil or self.show_tooltip then
       self.hovered_node = nil
       self.show_tooltip = false
+      changed = true
     end
-    core.redraw = true
+    local now_m = system.get_time()
+    if changed or not self._last_chrome_redraw or (now_m - self._last_chrome_redraw) >= 0.04 then
+      self._last_chrome_redraw = now_m
+      core.redraw = true
+    end
     return true
   end
 

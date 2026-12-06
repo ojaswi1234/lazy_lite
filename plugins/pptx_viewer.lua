@@ -832,7 +832,7 @@ function PptxView:start_snap_detector()
           end
         end
       end
-      coroutine.yield(0.012)
+      coroutine.yield(0.035)
     end
     -- Drain final stderr if Python exited unexpectedly while still active
     if self.snap_active and self.snap_session_id == session_id then
@@ -1979,7 +1979,11 @@ function PptxView:draw_fullscreen(tx, ty, tw, th)
     local msg = self.loading_msg or "Loading slide..."
     local lh = style.font:get_height()
     common.draw_text(style.font, _COLOR_ACCENT, msg, "center", tx, ty + th / 2 - 20, tw, lh)
-    core.redraw = true
+    local now_p = system.get_time()
+    if not self._last_spin_redraw or (now_p - self._last_spin_redraw) >= 0.15 then
+      self._last_spin_redraw = now_p
+      core.redraw = true
+    end
   elseif self.error_msg then
     common.draw_text(style.font, _COLOR_ERROR, "Error: " .. self.error_msg, "center", tx, ty + th / 2 - 20, tw, 20)
   elseif page_data then
@@ -2051,7 +2055,11 @@ function PptxView:draw()
     local frame_idx = math.floor(system.get_time() * 6) % 4 + 1
     local display_text = spinner_frames[frame_idx] .. "  " .. msg
     common.draw_text(style.font, _COLOR_ACCENT, display_text, "center", stage_x, ty + stage_h / 2, stage_w, lh)
-    core.redraw = true
+    local now_p = system.get_time()
+    if not self._last_spin_redraw or (now_p - self._last_spin_redraw) >= 0.15 then
+      self._last_spin_redraw = now_p
+      core.redraw = true
+    end
   elseif self.error_msg then
     common.draw_text(style.font, _COLOR_ERROR, "Error: " .. self.error_msg, "center", stage_x, ty + stage_h / 2, stage_w, 20)
   elseif page_data then
@@ -2112,6 +2120,8 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
   self.last_mouse_y = py
 
   if self.slideshow_mode then
+    local was_hud = self.hud_visible
+    local prev_hovered = self.hovered_btn
     self.hud_visible = true
     self.hud_timer = 3.5
 
@@ -2129,8 +2139,6 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
       return true
     end
 
-    core.redraw = true
-
     self.hovered_btn = nil
     for i = #self.hud_buttons, 1, -1 do
       local btn = self.hud_buttons[i]
@@ -2138,6 +2146,10 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
         self.hovered_btn = btn.id
         break
       end
+    end
+
+    if not was_hud or self.hovered_btn ~= prev_hovered then
+      core.redraw = true
     end
 
     if self.hovered_btn then

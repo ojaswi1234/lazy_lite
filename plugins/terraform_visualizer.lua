@@ -1315,14 +1315,21 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
   local cfont = style.code_font or font
   local fh = font:get_height()
 
-  -- Subtle Blueprint Dot Grid
+local _COLOR_GRID_DOT = { 255, 255, 255, 20 }
+local _COLOR_EDGE_DIM = { 80, 90, 110, 140 }
+local _COLOR_EDGE_FADED = { 50, 55, 70, 40 }
+local _COLOR_CARD_DOWN = { 55, 35, 40, 255 }
+local _COLOR_CARD_UP = { 30, 45, 65, 255 }
+local _COLOR_CARD_FADED = { 28, 30, 38, 120 }
+
+-- Subtle Blueprint Dot Grid
   local grid_size = 40 * SCALE * self.zoom
   if grid_size > 8 then
     local ox = (self.pan.x * self.zoom) % grid_size
     local oy = (self.pan.y * self.zoom) % grid_size
     for gx = cx + ox, cx + cw, grid_size do
       for gy = cy + oy, cy + ch, grid_size do
-        renderer.draw_rect(gx, gy, 1.5 * SCALE, 1.5 * SCALE, c(255, 255, 255, 20))
+        renderer.draw_rect(gx, gy, 1.5 * SCALE, 1.5 * SCALE, _COLOR_GRID_DOT)
       end
     end
   end
@@ -1395,7 +1402,7 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
       local x1, y1 = self:world_to_screen(r1.x + rw1, r1.y + rh1 / 2)
       local x2, y2 = self:world_to_screen(r2.x, r2.y + rh2 / 2)
 
-      local edge_color = c(80, 90, 110, 140)
+      local edge_color = _COLOR_EDGE_DIM
       local edge_w = 1.5 * SCALE
 
       if self.selected_node_id then
@@ -1408,7 +1415,7 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
             edge_w = 2.5 * SCALE
           end
         else
-          edge_color = c(50, 55, 70, 40)
+          edge_color = _COLOR_EDGE_FADED
         end
       end
 
@@ -1439,12 +1446,12 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
             border_col = COLOR_ACCENT
           elseif self.blast_radius_ids[r.id] == "downstream" then
             border_col = COLOR_DIFF_DELETE
-            card_bg = c(55, 35, 40)
+            card_bg = _COLOR_CARD_DOWN
           elseif self.blast_radius_ids[r.id] == "upstream" then
             border_col = COLOR_GCP
-            card_bg = c(30, 45, 65)
+            card_bg = _COLOR_CARD_UP
           else
-            card_bg = c(28, 30, 38, 120)
+            card_bg = _COLOR_CARD_FADED
           end
         elseif is_hov then
           card_bg = COLOR_BG_HOVER

@@ -70,35 +70,31 @@ function TreeView:toggle(path)
   core.redraw = true
 end
 
--- Draw a single tree item
-local function draw_item(self, path, depth, x, y, w, h)
+-- Draw a single tree item (NEVER invoke network/disk readdir from draw)
+local function draw_item(self, path, depth, x, y, w, h, is_dir)
   local vfs = get_vfs()
   if not vfs or not vfs.active then return false end
-  
-  -- Convert path to relative
-  local rel_path = path:gsub(vfs.local_dir, "")
-  local name = rel_path:match("[^/]+$") or rel_path
-  
+
+  -- Convert path to relative cleanly without pattern-escaping pitfalls
+  local rel_path = path
+  if vfs.local_dir and path:sub(1, #vfs.local_dir) == vfs.local_dir then
+    rel_path = path:sub(#vfs.local_dir + 1)
+  end
+  local name = rel_path:match("[^/\\]+$") or rel_path
+
   -- Draw selection indicator behind text
   if self.selected and self.selected[path] then
     renderer.draw_rect(x, y, w, h, style.selection)
   end
 
-  -- Get file info
-  local is_dir = (self.expanded and self.expanded[path]) or false
-  local entries = get_directory_contents(path)
-  if entries and #entries > 0 then
-    is_dir = true
-  end
-  
-  -- Draw expand/collapse icon
+  -- Draw expand/collapse icon (use caller's entry.type instead of readdir during draw!)
   local icon = is_dir and (self.expanded[path] and "▼" or "▶") or " "
   renderer.draw_text(style.code_font, icon, x + depth * 20 * SCALE, y, style.dim)
-  
+
   -- Draw file name
   local name_x = x + (depth + 1) * 20 * SCALE
   renderer.draw_text(style.code_font, name, name_x, y, style.text)
-  
+
   return true
 end
 
@@ -106,43 +102,44 @@ end
 function TreeView:draw()
   local vfs = get_vfs()
   if not vfs or not vfs.active then return end
-  
+
   self:draw_background(style.background2)
   local x, y = self.position.x, self.position.y
   local w, h = self.size.x, self.size.y
+  local y_bot = y + h
   core.push_clip_rect(x, y, w, h)
 
   local line_h = style.code_font:get_height()
   local current_y = y - (self.scroll and self.scroll.y or 0)
-  
+
   -- Draw root
-  if draw_item(self, vfs.local_dir, 0, x, current_y, w, line_h) then
-    current_y = current_y + line_h
+  if current_y + line_h >= y and current_y < y_bot then
+    draw_item(self, vfs.local_dir, 0, x, current_y, w, line_h, true)
   end
-  
-  -- Recursively draw expanded directories
+  current_y = current_y + line_h
+
+  -- Recursively draw expanded directories using cache only
   local function draw_recursive(path, depth)
-    if current_y > y + h then return end
-    
-    local entries = get_directory_contents(path)
+    if current_y >= y_bot then return end
+
+    local cached = vfs.cache and vfs.cache.directories and vfs.cache.directories[path]
+    local entries = cached and cached.entries
     if not entries then return end
-    
+
     for _, entry in ipairs(entries) do
+      if current_y >= y_bot then break end
       local child_path = path .. PATHSEP .. entry.name
-      
-      if entry.type == "dir" and self.expanded[child_path] then
-        if draw_item(self, child_path, depth + 1, x, current_y, w, line_h) then
-          current_y = current_y + line_h
-          draw_recursive(child_path, depth + 1)
-        end
-      else
-        if draw_item(self, child_path, depth + 1, x, current_y, w, line_h) then
-          current_y = current_y + line_h
-        end
+      local entry_is_dir = (entry.type == "dir")
+      if current_y + line_h >= y then
+        draw_item(self, child_path, depth + 1, x, current_y, w, line_h, entry_is_dir)
+      end
+      current_y = current_y + line_h
+      if entry_is_dir and self.expanded[child_path] then
+        draw_recursive(child_path, depth + 1)
       end
     end
   end
-  
+
   if self.expanded[vfs.local_dir] then
     draw_recursive(vfs.local_dir, 0)
   end

@@ -87,6 +87,8 @@ end
 
 local old_root_draw = RootView.draw
 local last_toast_redraw = 0
+local _HEALER_SPIN_CHARS = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local _HEALER_PULSE_COL = { 180, 100, 255, 255 }
 function RootView:draw()
   old_root_draw(self)
   
@@ -109,23 +111,22 @@ function RootView:draw()
     -- Draw main background (dark glass)
     renderer.draw_rect(x, y, w, h, _COLOR_CACHE_2)
 
-    -- Pulse effect for the border (Neon Purple/Cyan)
+    -- Pulse effect for the border (reusing table to avoid per-frame allocs)
     local pulse = (math.sin(t * 4) + 1) / 2
-    local r, g, b = 180 + 75 * pulse, 100 + 50 * pulse, 255
+    _HEALER_PULSE_COL[1] = 180 + 75 * pulse
+    _HEALER_PULSE_COL[2] = 100 + 50 * pulse
     local border = 2 * SCALE
-    renderer.draw_rect(x, y, w, border, { r, g, b, 255 })
-    renderer.draw_rect(x, y + h - border, w, border, { r, g, b, 255 })
-    renderer.draw_rect(x, y, border, h, { r, g, b, 255 })
-    renderer.draw_rect(x + w - border, y, border, h, { r, g, b, 255 })
+    renderer.draw_rect(x, y, w, border, _HEALER_PULSE_COL)
+    renderer.draw_rect(x, y + h - border, w, border, _HEALER_PULSE_COL)
+    renderer.draw_rect(x, y, border, h, _HEALER_PULSE_COL)
+    renderer.draw_rect(x + w - border, y, border, h, _HEALER_PULSE_COL)
 
     -- Close indicator [x]
     renderer.draw_text(font, "✕", x + w - 24 * SCALE, y + 12 * SCALE, _COLOR_CACHE_1)
 
     -- Spinner
-    local spinner_chars = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
-    local spin_idx = (math.floor(t * 12) % #spinner_chars) + 1
-    
-    renderer.draw_text(font, spinner_chars[spin_idx], x + 15 * SCALE, y + 15 * SCALE, { r, g, b, 255 })
+    local spin_idx = (math.floor(t * 12) % #_HEALER_SPIN_CHARS) + 1
+    renderer.draw_text(font, _HEALER_SPIN_CHARS[spin_idx], x + 15 * SCALE, y + 15 * SCALE, _HEALER_PULSE_COL)
     
     -- Title
     local title_font = style.big_font or font
@@ -137,17 +138,17 @@ function RootView:draw()
     -- Fake progress bar (asymptotic to 99%)
     local progress = 0.99 * (1 - math.exp(-elapsed / 4))
     local bar_w = (w - 30 * SCALE) * progress
-    renderer.draw_rect(x + 15 * SCALE, y + 65 * SCALE, bar_w, 4 * SCALE, { r, g, b, 255 })
+    renderer.draw_rect(x + 15 * SCALE, y + 65 * SCALE, bar_w, 4 * SCALE, _HEALER_PULSE_COL)
     
     -- Draw % text
     local fixed_pct = math.floor(progress * 100)
     local flawed_pct = 100 - fixed_pct
     local pct_text = string.format("%d%% Fixed | %d%% Flawed", fixed_pct, flawed_pct)
     local pct_w = font:get_width(pct_text)
-    renderer.draw_text(font, pct_text, x + w - 15 * SCALE - pct_w, y + 15 * SCALE, { r, g, b, 255 })
+    renderer.draw_text(font, pct_text, x + w - 15 * SCALE - pct_w, y + 15 * SCALE, _HEALER_PULSE_COL)
 
-    -- Throttle redraw to 30 FPS to save CPU/GPU cycles while remaining silky smooth
-    if t - last_toast_redraw >= 0.033 then
+    -- Throttle redraw to ~15 FPS instead of spinning on every frame
+    if t - last_toast_redraw >= 0.066 then
       last_toast_redraw = t
       core.redraw = true
     end

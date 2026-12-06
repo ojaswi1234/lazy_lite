@@ -472,50 +472,28 @@ local function get_suggestions_rect(av)
 end
 
 local function wrap_line(line, max_chars)
-  if #line > max_chars then
-    local lines = {}
-    local line_len = #line
-    local new_line = ""
-    local prev_char = ""
-    local position = 0
-    local indent = line:match("^%s+")
-    if indent and #indent >= max_chars - 2 then
-      indent = ""
-    end
-    for char in line:gmatch(".") do
-      position = position + 1
-      if #new_line < max_chars then
-        new_line = new_line .. char
-        prev_char = char
-        if position >= line_len then
-          table.insert(lines, new_line)
-        end
-      else
-        local next_char = string.sub(line, position, position)
-        if
-          not prev_char:match("%s")
-          and
-          not next_char:match("%s")
-          and
-          position < line_len
-        then
-          new_line = new_line .. "-"
-        end
-        table.insert(lines, new_line)
-        if indent and #indent > 0 then
-          new_line = indent .. char
-        else
-          new_line = char
-        end
-        prev_char = char
-        if position >= line_len then
-          table.insert(lines, new_line)
-        end
+  if #line <= max_chars then return line end
+  local lines = {}
+  local pos = 1
+  local len = #line
+  local indent = line:match("^%s+") or ""
+  if #indent >= max_chars - 2 then indent = "" end
+  local step = math.max(1, max_chars - #indent)
+  while pos <= len do
+    local chunk_len = (pos == 1) and max_chars or step
+    local end_pos = math.min(len, pos + chunk_len - 1)
+    local seg = line:sub(pos, end_pos)
+    if end_pos < len then
+      local last_ch = seg:sub(-1)
+      local next_ch = line:sub(end_pos + 1, end_pos + 1)
+      if not last_ch:match("%s") and not next_ch:match("%s") then
+        seg = seg .. "-"
       end
     end
-    return lines
+    lines[#lines + 1] = (pos == 1) and seg or (indent .. seg)
+    pos = end_pos + 1
   end
-  return line
+  return lines
 end
 
 local previous_scale = SCALE
@@ -705,12 +683,15 @@ local function draw_suggestions_box(av)
   end
 end
 
+local _cached_assessment_mod = nil
+local _assessment_checked = false
 local function is_assessment_active()
-  local ok, assessment = pcall(require, "plugins.leetcode_assessment")
-  if ok and assessment and assessment.is_active and assessment.is_active() then
-    return true
+  if not _assessment_checked then
+    _assessment_checked = true
+    local ok, mod = pcall(require, "plugins.leetcode_assessment")
+    if ok and mod then _cached_assessment_mod = mod end
   end
-  return false
+  return _cached_assessment_mod ~= nil and _cached_assessment_mod.is_active and _cached_assessment_mod.is_active() or false
 end
 
 local function show_autocomplete()

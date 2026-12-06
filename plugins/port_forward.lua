@@ -313,6 +313,9 @@ function TunnelVisitorView:get_name() return "Tunnel Visitors" end
 
 function TunnelVisitorView:update()
   TunnelVisitorView.super.update(self)
+  local now = system.get_time()
+  if self._last_stat_check and (now - self._last_stat_check) < 1.0 then return end
+  self._last_stat_check = now
   local info = system.get_file_info(self.log_path)
   if info and info.modified > self.last_mtime then
     self.last_mtime = info.modified

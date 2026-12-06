@@ -12,20 +12,48 @@ local common  = require "core.common"
 -- ── Notification & Error/Warning Stream Listener ──────────────────────────────
 do
   local notif_log_path = USERDIR .. "/notifications_stream.log"
-  local function log_entry(level, text, trace)
+  local log_queue = {}
+  local last_flush_t = 0
+  local rotated_checked = false
+
+  local function flush_log_queue()
+    if #log_queue == 0 then return end
+    local payload = table.concat(log_queue)
+    log_queue = {}
+    last_flush_t = system and system.get_time and system.get_time() or 0
     pcall(function()
+      if not rotated_checked then
+        rotated_checked = true
+        local st = system and system.get_file_info and system.get_file_info(notif_log_path)
+        if st and st.size and st.size > 524288 then
+          os.rename(notif_log_path, notif_log_path .. ".old")
+        end
+      end
       local fp = io.open(notif_log_path, "a")
       if fp then
-        local timestamp = os.date("%Y-%m-%d %H:%M:%S")
-        fp:write(string.format("[%s] [%s] %s\n", timestamp, level, tostring(text)))
-        if trace and trace ~= "" then
-          fp:write(string.format("    Traceback:\n      %s\n", tostring(trace):gsub("\n", "\n      ")))
-        end
-        fp:flush()
+        fp:write(payload)
         fp:close()
       end
     end)
   end
+
+  local function log_entry(level, text, trace, immediate)
+    local timestamp = os.date("%Y-%m-%d %H:%M:%S")
+    log_queue[#log_queue + 1] = string.format("[%s] [%s] %s\n", timestamp, level, tostring(text))
+    if trace and trace ~= "" then
+      log_queue[#log_queue + 1] = string.format("    Traceback:\n      %s\n", tostring(trace):gsub("\n", "\n      "))
+    end
+    if immediate or #log_queue >= 16 then
+      flush_log_queue()
+    end
+  end
+
+  core.add_thread(function()
+    while true do
+      coroutine.yield(2.0)
+      if #log_queue > 0 then flush_log_queue() end
+    end
+  end)
 
   local orig_custom_log = core.custom_log
   function core.custom_log(level, show, backtrace, fmt, ...)
@@ -39,9 +67,9 @@ do
 
     if level == "WARN" or level == "ERROR" then
       local tb = backtrace and debug.traceback("", 2) or ""
-      log_entry(level, msg, tb)
+      log_entry(level, msg, tb, level == "ERROR")
     elseif show then
-      log_entry("NOTIFICATION", msg, nil)
+      log_entry("NOTIFICATION", msg, nil, false)
     end
 
     return orig_custom_log(level, show, backtrace, fmt, ...)
@@ -50,7 +78,7 @@ do
   local orig_on_error = core.on_error
   function core.on_error(err)
     local tb = debug.traceback("", 2)
-    log_entry("FATAL", tostring(err), tb)
+    log_entry("FATAL", tostring(err), tb, true)
     if orig_on_error then
       return orig_on_error(err)
     end
@@ -531,22 +559,23 @@ command.add(nil, {
 local Node = require "core.node"
 local old_draw = Node.draw_tabs
 local renderer = require "renderer"
+local real_draw_text = renderer.draw_text
+local hide_tab_arrows_active = false
+local function filtered_tab_draw_text(font, text, x, y, color)
+  if hide_tab_arrows_active and (text == "\u{f104}" or text == "\u{f105}" or text == "\u{f107}") then
+    return x
+  end
+  return real_draw_text(font, text, x, y, color)
+end
 
 function Node:draw_tabs(...)
-  local old_draw_text = renderer.draw_text
-  -- Intercept text rendering just for the tab bar
-  renderer.draw_text = function(font, text, x, y, color)
-    -- If it tries to draw the specific scroll/dropdown icons, skip them!
-    if text == "\u{f104}" or text == "\u{f105}" or text == "\u{f107}" then
-      return x
-    end
-    return old_draw_text(font, text, x, y, color)
-  end
-  
+  local prev_draw_text = renderer.draw_text
+  real_draw_text = prev_draw_text
+  hide_tab_arrows_active = true
+  renderer.draw_text = filtered_tab_draw_text
   local res = old_draw(self, ...)
-  
-  -- Restore the normal text renderer immediately after
-  renderer.draw_text = old_draw_text
+  hide_tab_arrows_active = false
+  renderer.draw_text = prev_draw_text
   return res
 end
 
@@ -652,8 +681,8 @@ config.animation_rate = 2.5
 -- Tune the Lua Garbage Collector for high-frequency game loop rendering.
 -- A lower pause (110 instead of 200) forces GC to run more frequently in tiny increments,
 -- completely eliminating microscopic frame-drop stutters during heavy text scrolling.
-collectgarbage("setpause", 110)
-collectgarbage("setstepmul", 200)
+collectgarbage("setpause", 150)
+collectgarbage("setstepmul", 160)
 
 -- Disable LSP autostart
 if not config.plugins.lsp then config.plugins.lsp = {} end

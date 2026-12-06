@@ -158,9 +158,13 @@ core.add_thread(function()
   local ok, json = pcall(require, "plugins.lsp.json")
   if not ok or not json then return end
 
+  local last_active_t = 0
   while true do
+    local had_work = false
     local f_info = system.get_file_info(MAILBOX_REQ)
     if f_info and f_info.size > 0 then
+      had_work = true
+      last_active_t = system.get_time()
       local fp = io.open(MAILBOX_REQ, "r")
       if fp then
         local lines = {}
@@ -204,7 +208,10 @@ core.add_thread(function()
         end
       end
     end
-    coroutine.yield(0.05) -- Check every 50ms without consuming CPU
+    local ag = rawget(_G, "AG_INSTANCE")
+    local ag_streaming = ag and ag.is_streaming
+    local burst = had_work or ag_streaming or ((system.get_time() - last_active_t) < 5)
+    coroutine.yield(burst and 0.05 or 0.4)
   end
 end)
 

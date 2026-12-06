@@ -333,9 +333,10 @@ function ActivityBar:on_mouse_moved(x, y)
   if not self.visible or self.size.x <= 1
      or x < self.position.x or x >= self.position.x + self.size.x
      or y < self.position.y or y >= self.position.y + self.size.y then
-    if self.mouse_x or self.mouse_y then
+    if self.mouse_x or self.mouse_y or self._hover_target then
       self.mouse_x = nil
       self.mouse_y = nil
+      self._hover_target = nil
       core.redraw = true
     end
     return
@@ -343,24 +344,32 @@ function ActivityBar:on_mouse_moved(x, y)
 
   self.mouse_x = x
   self.mouse_y = y
-  core.redraw = true
 
   local cell = 48 * SCALE
   local auth_y_top = self.position.y + self.size.y - cell
   local items_bottom_y = self.position.y + (#self.items * cell)
+  local new_hover = nil
   if y >= auth_y_top and y < self.position.y + self.size.y and auth_y_top > items_bottom_y then
+    new_hover = "auth"
     core.request_cursor("hand")
-    return true
-  end
-  local rel_y = y - self.position.y
-  if y < self.position.y + (#self.items * cell) then
-    local idx = math.floor(rel_y / cell) + 1
-    if self.items[idx] then
-      core.request_cursor("hand")
-      return true
+  else
+    local rel_y = y - self.position.y
+    if y < items_bottom_y then
+      local idx = math.floor(rel_y / cell) + 1
+      if self.items[idx] then
+        new_hover = idx
+        core.request_cursor("hand")
+      else
+        core.request_cursor("arrow")
+      end
+    else
+      core.request_cursor("arrow")
     end
   end
-  core.request_cursor("arrow")
+  if new_hover ~= self._hover_target then
+    self._hover_target = new_hover
+    core.redraw = true
+  end
   return true
 end
 
@@ -428,8 +437,26 @@ local function is_node_in_tree(root, target)
   return is_node_in_tree(root.a, target) or is_node_in_tree(root.b, target)
 end
 
+local function find_sidebar_node_recursive(node)
+  if not node then return nil end
+  if node.type == "leaf" then
+    if node.views then
+      for _, view in ipairs(node.views) do
+        if is_sidebar_view(view) then return node end
+      end
+    end
+    return nil
+  end
+  return find_sidebar_node_recursive(node.a) or find_sidebar_node_recursive(node.b)
+end
+
+local _last_sidebar_miss_t = 0
 rawset(_G, "get_sidebar_node", function(dont_create)
   if not activity_bar then return nil end
+  if dont_create and not sidebar_node and not rawget(_G, "_ag_sidebar_node") then
+    local now_s = system.get_time()
+    if (now_s - _last_sidebar_miss_t) < 0.25 then return nil end
+  end
   local ab_node = core.root_view.root_node:get_node_for_view(activity_bar)
   if not ab_node then return nil end
   
@@ -463,14 +490,8 @@ rawset(_G, "get_sidebar_node", function(dont_create)
     return apply_monkey_patch(sidebar_node)
   end
   
-  -- Dynamically search for any existing custom sidebar in the tree
-  local found_sidebar = nil
-  for _, view in ipairs(core.root_view.root_node:get_children()) do
-    if is_sidebar_view(view) then
-      found_sidebar = core.root_view.root_node:get_node_for_view(view)
-      break
-    end
-  end
+  -- Zero-allocation recursive search for any existing custom sidebar node in the tree
+  local found_sidebar = find_sidebar_node_recursive(core.root_view.root_node)
   
   if found_sidebar then
     sidebar_node = found_sidebar
@@ -478,8 +499,7 @@ rawset(_G, "get_sidebar_node", function(dont_create)
     return apply_monkey_patch(sidebar_node)
   end
   
-  -- Return nil so the caller (antigravity:toggle) can do split with the actual view.
-  -- This avoids ever creating an empty sidebar node with no set_target_size on its EmptyView.
+  _last_sidebar_miss_t = system.get_time()
   if dont_create then return nil end
   return nil
 end)

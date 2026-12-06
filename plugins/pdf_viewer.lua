@@ -1155,7 +1155,11 @@ function PdfView:draw()
     local spinner = spinner_frames[frame_idx]
     local display_text = spinner .. "  " .. msg
     common.draw_text(style.font, style.accent or _COLOR_CACHE_3, display_text, "center", tx, ty + th / 2 - 20, tw, lh)
-    core.redraw = true
+    local now_p = system.get_time()
+    if not self._last_spin_redraw or (now_p - self._last_spin_redraw) >= 0.15 then
+      self._last_spin_redraw = now_p
+      core.redraw = true
+    end
   elseif self.error_msg then
     local lh = style.font:get_height()
     common.draw_text(style.font, _COLOR_CACHE_19, "Error: " .. self.error_msg, "center", tx, ty + th / 2 - 20, tw, lh)

@@ -307,8 +307,15 @@ local function refresh_companies_list()
   end)
 end
 
--- Refresh companies immediately on plugin load
-refresh_companies_list()
+local companies_loaded = false
+-- Refresh companies lazily after editor startup finishes so boot isn't blocked
+core.add_thread(function()
+  coroutine.yield(2.0)
+  if not companies_loaded then
+    companies_loaded = true
+    refresh_companies_list()
+  end
+end)
 
 
 -- -- Drawing utilities (defined early so ResultView can use them) -----------------
@@ -508,9 +515,13 @@ function LeetCodeResultView:draw()
       cx + card_w + card_gap + card_pad, cy + card_pad + lh + 4 * SCALE, style.accent)
     cy = cy + card_h + section_gap
 
-    -- -- Complexity graph --------------------------------------------------
-    local ok2, complexity = pcall(require, "plugins.complexity")
-    if ok2 and complexity.draw_graph then
+    -- -- Complexity graph (cached require) ----------------------------------
+    if self._complexity_mod == nil then
+      local ok2, mod = pcall(require, "plugins.complexity")
+      self._complexity_mod = ok2 and mod or false
+    end
+    local complexity = self._complexity_mod
+    if complexity and complexity.draw_graph then
       complexity.draw_graph(cx, cy, math.min(320*SCALE, cw - 6*SCALE), 120*SCALE, res.est_tc or "O(?)")
       cy = cy + 120*SCALE + section_gap
     end
@@ -1392,31 +1403,31 @@ start_assessment_flow = function(track_info)
     -- Phase 1: Harvesting Data (~1.2s)
     add_loader_log(string.format("[Harvesting] Sourcing %s interview frequencies & recency velocity (30d @ 3x)...", is_comp_track and comp_display or "curated"))
     local t0 = system.get_time()
-    while system.get_time() - t0 < 0.60 do coroutine.yield() end
+    while system.get_time() - t0 < 0.60 do coroutine.yield(0.05) end
     if loader.aborted then return end
 
     add_loader_log("[Harvesting] Sourced problem bank frequency distributions and verified zero-orphan integrity.")
     loader.target_progress = 0.20
     t0 = system.get_time()
-    while system.get_time() - t0 < 0.60 do coroutine.yield() end
+    while system.get_time() - t0 < 0.60 do coroutine.yield(0.05) end
     if loader.aborted then return end
     
     -- Phase 2: Analyzing Trends (~1.3s)
     set_loader_phase(2, 0.35, "[Regression] Fitting multi-variable linear regression y = mx + c (volume, recency, IDF)...")
     t0 = system.get_time()
-    while system.get_time() - t0 < 0.65 do coroutine.yield() end
+    while system.get_time() - t0 < 0.65 do coroutine.yield(0.05) end
     if loader.aborted then return end
 
     add_loader_log("[IDF Weighting] Calculating inverse document frequencies & topic velocity gradients...")
     loader.target_progress = 0.45
     t0 = system.get_time()
-    while system.get_time() - t0 < 0.65 do coroutine.yield() end
+    while system.get_time() - t0 < 0.65 do coroutine.yield(0.05) end
     if loader.aborted then return end
 
     -- Phase 3: ML Predicting (~1.5s)
     set_loader_phase(3, 0.58, "[K-Means] Partitioning problem vectors into cognitive domain archetypes...")
     t0 = system.get_time()
-    while system.get_time() - t0 < 0.50 do coroutine.yield() end
+    while system.get_time() - t0 < 0.50 do coroutine.yield(0.05) end
     if loader.aborted then return end
 
     add_loader_log("[K-Means] Converging Lloyd's centroids across 50 algorithmic dimensions...")
@@ -1443,14 +1454,14 @@ start_assessment_flow = function(track_info)
             if #clusters > 0 then
               add_loader_log(string.format("[K-Means] Archetype #1: '%s' (%s velocity, score %.1f)", clusters[1].name or "Algorithms", clusters[1].velocity or "+15%", clusters[1].centroid_score or 80.0))
               local t_sub = system.get_time()
-              while system.get_time() - t_sub < 0.35 do coroutine.yield() end
+              while system.get_time() - t_sub < 0.35 do coroutine.yield(0.05) end
               if loader.aborted then return end
             end
             if insights.surging_topics and #insights.surging_topics > 0 then
               local st = insights.surging_topics[1]
               add_loader_log(string.format("[Trends] Detected Surging Topic: #%s (%s velocity gradient)", st.tag, st.velocity or "+25%"))
               local t_sub = system.get_time()
-              while system.get_time() - t_sub < 0.35 do coroutine.yield() end
+              while system.get_time() - t_sub < 0.35 do coroutine.yield(0.05) end
               if loader.aborted then return end
             end
 
@@ -1463,7 +1474,7 @@ start_assessment_flow = function(track_info)
               add_loader_log(string.format("[Curated Q%d] [%s] %s | %s", i, q.difficulty or "Medium", q.slug or q.title, reason_short))
               table.insert(sampled_slugs, q)
               local t_sub = system.get_time()
-              while system.get_time() - t_sub < 0.30 do coroutine.yield() end
+              while system.get_time() - t_sub < 0.30 do coroutine.yield(0.05) end
               if loader.aborted then return end
             end
 
@@ -4165,7 +4176,12 @@ function LeetCodeView:draw_assessment_loading(cx, cy, cw, ch)
     ldr.progress = math.min(target_prog, cur_prog + 0.015)
   end
 
-  core.redraw = true -- drive 60 FPS animation
+  -- Throttle assessment loader animation to ~20 FPS
+  local now_al = system.get_time()
+  if not self._last_al_redraw or (now_al - self._last_al_redraw) >= 0.05 then
+    self._last_al_redraw = now_al
+    core.redraw = true
+  end
 
   local pulse = (math.sin(os.clock() * 4.5) + 1) * 0.5
   local orig_cx, orig_cy, orig_cw, orig_ch = cx, cy, cw, ch
@@ -4373,14 +4389,17 @@ function LeetCodeView:draw()
   local cx, cy = x + pad, y + 14 * SCALE
   local cw = w - 2 * pad
 
-  local rem_run = 3 - (os.time() - (last_run_time or 0))
-  local rem_sub = 10 - (os.time() - (last_submit_time or 0))
+  local now_s = os.time()
+  local rem_run = 3 - (now_s - (last_run_time or 0))
+  local rem_sub = 10 - (now_s - (last_submit_time or 0))
   local cd_msg = nil
   if rem_sub > 0 then
     cd_msg = string.format("Submit Cooldown: %02d:%02d", math.floor(rem_sub / 60), rem_sub % 60)
-    core.redraw = true
   elseif rem_run > 0 then
     cd_msg = string.format("Run Cooldown: %02d:%02d", math.floor(rem_run / 60), rem_run % 60)
+  end
+  if cd_msg and self._last_cd_sec ~= now_s then
+    self._last_cd_sec = now_s
     core.redraw = true
   end
   
@@ -4773,7 +4792,11 @@ function LeetCodeView:draw()
       self.max_scroll = math.max(0, inner_cy - (cy - self.scroll_y) - scroll_area_h + 50*SCALE)
       core.pop_clip_rect()
     end
-    core.redraw = true
+    local cur_sec = os.time()
+    if self._last_as_tick ~= cur_sec then
+      self._last_as_tick = cur_sec
+      core.redraw = true
+    end
 
   -- =========================================================================
   -- STATE 3: ASSESSMENT SCORECARD
@@ -5528,7 +5551,6 @@ function LeetCodeView:draw()
     renderer.draw_rect(mx, my, mw, 1*SCALE, style.accent)
     renderer.draw_rect(mx, my + mh - 1*SCALE, mw, 1*SCALE, style.accent)
     renderer.draw_text(style.font, msg, mx + 15*SCALE, my + 12*SCALE, style.accent)
-    core.redraw = true
 
   -- =========================================================================
   -- STATE 8: UPDATE IN PROGRESS

@@ -233,14 +233,46 @@ local function update_ghost(doc)
   end
 end
 
+-- Debounced document change scheduling so rapid typing doesn't spawn a thread + scan maps per char
+local ghost_gen = 0
+local ghost_pending_doc = nil
+local ghost_pending_time = 0
+local ghost_worker_running = false
+
+local function schedule_ghost_update(doc)
+  ghost_gen = ghost_gen + 1
+  ghost_pending_doc = doc
+  ghost_pending_time = system.get_time() + 0.12
+  if not ghost_worker_running then
+    ghost_worker_running = true
+    core.add_thread(function()
+      while ghost_pending_doc do
+        local wait = ghost_pending_time - system.get_time()
+        if wait > 0 then
+          coroutine.yield(wait)
+        else
+          local d = ghost_pending_doc
+          local my_gen = ghost_gen
+          ghost_pending_doc = nil
+          if d and core.active_view and core.active_view.doc == d and is_editor_doc(d) then
+            update_ghost(d)
+          end
+          if ghost_gen == my_gen and not ghost_pending_doc then
+            break
+          end
+        end
+      end
+      ghost_worker_running = false
+    end)
+  end
+end
+
 -- Hook Document changes to update ghost text
 local doc_raw_insert = Doc.raw_insert
 function Doc:raw_insert(line, col, text, undo_stack, time)
   doc_raw_insert(self, line, col, text, undo_stack, time)
   if is_editor_doc(self) and self == (core.active_view and core.active_view.doc) then
-    core.add_thread(function()
-      update_ghost(self)
-    end)
+    schedule_ghost_update(self)
   end
 end
 
@@ -248,9 +280,7 @@ local doc_raw_remove = Doc.raw_remove
 function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
   doc_raw_remove(self, line1, col1, line2, col2, undo_stack, time)
   if is_editor_doc(self) and self == (core.active_view and core.active_view.doc) then
-    core.add_thread(function()
-      update_ghost(self)
-    end)
+    schedule_ghost_update(self)
   end
 end
 

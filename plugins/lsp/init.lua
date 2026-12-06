@@ -2189,8 +2189,8 @@ core.add_thread(function()
     end
 
     if servers_running then
-      local wait = 0.01
-      if config.plugins.lsp.more_yielding then wait = 0 end
+      local wait = 0.03
+      if config.plugins.lsp.more_yielding then wait = 0.05 end
       coroutine.yield(wait)
     else
       coroutine.yield(2)

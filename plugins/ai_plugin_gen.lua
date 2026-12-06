@@ -327,8 +327,14 @@ local AGY_MODELS = {
 
 local _cloud_models_cache = {}
 local _cloud_models_fetching = false
+local _cached_providers = nil
+local _cached_providers_time = 0
 
 local function get_configured_providers()
+  local now_t = system.get_time()
+  if _cached_providers and (now_t - _cached_providers_time) < 5.0 then
+    return _cached_providers
+  end
   local providers = { "groq", "nvidia", "ollama", "gemini", "openai", "anthropic", "deepseek", "openrouter" }
   local configured = {}
   local k_path = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "ai_api_keys.json"
@@ -343,9 +349,12 @@ local function get_configured_providers()
     end
   end
   if #configured == 0 then
-    return { "groq", "nvidia", "ollama", "gemini" }
+    _cached_providers = { "groq", "nvidia", "ollama", "gemini" }
+  else
+    _cached_providers = configured
   end
-  return configured
+  _cached_providers_time = now_t
+  return _cached_providers
 end
 
 local function fetch_cloud_models(provider, callback)
@@ -748,7 +757,6 @@ function AIPluginGen:draw_describe()
       local hov_row = self.hovered == ("plug_"..i)
       if hov_row then renderer.draw_rect(cx, cy, w-pad*2, rh, style.line_highlight or c(80,80,80,60)) end
 
-      local exists = system.get_file_info(plug.file) ~= nil
       local dw,ow = sp(64), sp(64)
       local del_x = x + w - pad - dw
       local opn_x = del_x - ow - sp(4)
@@ -765,8 +773,6 @@ function AIPluginGen:draw_describe()
       cy = cy + rh + sp(2)
     end
   end
-
-  core.redraw = true
 end
 
 -- ── State: LOADING ────────────────────────────────────────────────────────────
@@ -859,7 +865,10 @@ function AIPluginGen:draw_loading(mode)
   cy = cy + sp(16)
   draw_icon_text(style.font, "\u{f05a}  agy is "..fl, cx, cy, style.dim)
 
-  core.redraw = true
+  if not self._last_load_redraw or (t - self._last_load_redraw) >= 0.066 then
+    self._last_load_redraw = t
+    core.redraw = true
+  end
 end
 
 -- ── State: PLAN PAGE ──────────────────────────────────────────────────────────
@@ -1208,8 +1217,6 @@ function AIPluginGen:draw_plan()
     renderer.draw_rect(sbx, y, sbw, content_h, style.background2 or c(40,40,40))
     renderer.draw_rect(sbx, sby, sbw, sbh, style.accent)
   end
-
-  core.redraw = true
 end
 
 -- ── State: SUCCESS ────────────────────────────────────────────────────────────
@@ -1249,7 +1256,10 @@ function AIPluginGen:draw_success()
   draw_btn(bx+bw+sp(12), cy, bw, bh, "Done",              hov_c)
   table.insert(self.buttons, {x=bx,         y=cy, w=bw, h=bh, id="open_result"})
   table.insert(self.buttons, {x=bx+bw+sp(12), y=cy, w=bw, h=bh, id="done_success"})
-  core.redraw = true
+  if not self._last_succ_redraw or (t - self._last_succ_redraw) >= 0.05 then
+    self._last_succ_redraw = t
+    core.redraw = true
+  end
 end
 
 -- ── State: ERROR ──────────────────────────────────────────────────────────────
@@ -1286,7 +1296,6 @@ function AIPluginGen:draw_error()
   local hov    = self.hovered == "back_error"
   draw_btn(bx, cy, bw, bh, "\u{f060}  Go Back", hov)
   table.insert(self.buttons, {x=bx, y=cy, w=bw, h=bh, id="back_error"})
-  core.redraw = true
 end
 -- ── Main draw & update ────────────────────────────────────────────────────────
 function AIPluginGen:update()
@@ -1310,10 +1319,9 @@ function AIPluginGen:set_target_size(axis, value)
 end
 
 function AIPluginGen:draw()
-  self:draw_background(style.background or c(38,38,38))
   local x,y,w,h = self.position.x,self.position.y,self.size.x,self.size.y
   if w<=0 or h<=0 then return false end
-  renderer.draw_rect(x,y,w,h, style.background or c(38,38,38))
+  self:draw_background(style.background or c(38,38,38))
 
   if     self.state == STATE.DESCRIBE  then self:draw_describe()
   elseif self.state == STATE.LOADING   then self:draw_loading("planning")

@@ -2347,29 +2347,19 @@ def cmd_company_list(params):
     company_problems = {}
     company_scores = {}
     
-    if os.path.exists(db_path):
-        try:
-            with open(db_path, "r", encoding="utf-8") as f:
-                c_db = json.load(f)
-                for slug, cos in c_db.items():
-                    for c in cos:
-                        c_clean = c.lower().strip()
-                        if c_clean:
-                            company_problems.setdefault(c_clean, set()).add(slug)
-        except Exception:
-            pass
+    c_db = get_cached_company_tags()
+    for slug, cos in c_db.items():
+        for c in cos:
+            c_clean = c.lower().strip()
+            if c_clean:
+                company_problems.setdefault(c_clean, set()).add(slug)
 
-    if os.path.exists(scores_path):
-        try:
-            with open(scores_path, "r", encoding="utf-8") as f:
-                s_db = json.load(f)
-                for slug, cos in s_db.items():
-                    for c, sc in cos.items():
-                        c_clean = c.lower().strip()
-                        if c_clean:
-                            company_scores[c_clean] = company_scores.get(c_clean, 0.0) + float(sc)
-        except Exception:
-            pass
+    s_db = get_cached_company_scores()
+    for slug, cos in s_db.items():
+        for c, sc in cos.items():
+            c_clean = c.lower().strip()
+            if c_clean:
+                company_scores[c_clean] = company_scores.get(c_clean, 0.0) + float(sc)
 
     PRIORITY_CO = {
         "amazon": 1000, "google": 990, "meta": 980, "facebook": 980, "microsoft": 970,
@@ -2601,8 +2591,25 @@ def cmd_auth_check(params):
 
 _local_db_cache = None
 _local_db_mtime = 0
+_scores_db_cache = None
+_scores_db_mtime = 0
 _tags_db_cache = None
 _tags_db_mtime = 0
+
+def get_cached_company_scores():
+    global _scores_db_cache, _scores_db_mtime
+    scores_path = os.path.join(USERDIR, "plugins", "company_scores.json")
+    try:
+        if os.path.exists(scores_path):
+            mtime = os.path.getmtime(scores_path)
+            if _scores_db_cache is None or mtime != _scores_db_mtime:
+                with open(scores_path, "r", encoding="utf-8") as f:
+                    _scores_db_cache = json.load(f)
+                _scores_db_mtime = mtime
+            return _scores_db_cache
+    except Exception:
+        pass
+    return _scores_db_cache or {}
 
 def get_cached_company_tags():
     global _local_db_cache, _local_db_mtime

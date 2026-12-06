@@ -53,42 +53,42 @@ local function async_exec(cmd_args, on_result)
       else
         cmd_str = cmd_args
       end
-      local function file_log(msg)
-        local f = io.open("C:\\Users\\ojasw\\Desktop\\podman_debug.txt", "a")
-        if f then f:write(tostring(msg) .. "\n"); f:close() end
-      end
-      
-      file_log("Podman executing: " .. tostring(cmd_str))
       local p, err = process.start({"cmd.exe", "/c", cmd_str}, { stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if p then
-        local out = ""
-        local err_str = ""
+        local out_parts = {}
+        local err_parts = {}
+        local reads_without_yield = 0
         while true do
           local chunk = p:read_stdout(4096)
           local err_chunk = p.read_stderr and p:read_stderr(4096) or ""
           local has_data = false
           if chunk and #chunk > 0 then
-            out = out .. chunk
+            out_parts[#out_parts + 1] = chunk
             has_data = true
           end
           if err_chunk and #err_chunk > 0 then
-            err_str = err_str .. err_chunk
+            err_parts[#err_parts + 1] = err_chunk
             has_data = true
           end
           if not has_data then
             if not p:running() then
               break
             else
+              reads_without_yield = 0
               coroutine.yield(0.05)
+            end
+          else
+            reads_without_yield = reads_without_yield + 1
+            if reads_without_yield >= 8 then
+              reads_without_yield = 0
+              coroutine.yield(0)
             end
           end
         end
-        file_log("Podman success. Out len: " .. tostring(#out) .. " Err len: " .. tostring(#err_str))
-        if #out < 200 then file_log("Output snippet: " .. out) end
-        if #err_str > 0 then file_log("Err snippet: " .. err_str) end
+        local out = table.concat(out_parts)
+        local err_str = table.concat(err_parts)
         if on_result then on_result(out, err_str, 0) end
       else
-        file_log("Podman failed to start: " .. tostring(err))
         if on_result then on_result(nil, "Failed to start process: " .. tostring(err)) end
       end
     else

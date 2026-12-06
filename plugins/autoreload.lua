@@ -34,7 +34,10 @@ local function get_project_doc_watch(doc)
 end
 
 local function update_time(doc)
-  times[doc] = system.get_file_info(doc.filename).modified
+  local info = doc and doc.filename and system.get_file_info(doc.filename)
+  if info then
+    times[doc] = info.modified
+  end
 end
 
 local function reload_doc(doc)
@@ -64,7 +67,8 @@ local function delayed_reload(doc, mtime)
     -- to determine if a file has changed, and on many systems it has a
     -- resolution of 1 second.
     while diff < 1 do
-      coroutine.yield(diff)
+      coroutine.yield(math.max(0.05, 1 - diff))
+      if not timers[doc] then return end
       diff = system.get_time() - timers[doc].last_trigger
     end
     timers[doc] = nil

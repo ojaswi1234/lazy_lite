@@ -1018,9 +1018,10 @@ core.add_thread(function()
       local term = find_term(core.root_view.root_node)
       if term then
         inject_into_term(term)
+        break
       end
     end
-    coroutine.yield(0.5)
+    coroutine.yield(1.5)
   end
 end)
 

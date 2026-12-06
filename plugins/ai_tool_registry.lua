@@ -1039,6 +1039,9 @@ M.REGISTRY = {
 -- ── Detection (must be called inside a coroutine) ─────────────────────────────
 function M.detect_all()
   local found = {}
+  local pending_probes = {}
+  local probe_cmd = PLATFORM == "Windows" and "where.exe" or "which"
+
   for _, tool in ipairs(M.REGISTRY) do
     local bin_path = nil
 
@@ -1049,32 +1052,57 @@ function M.detect_all()
       if f then f:close(); bin_path = p; break end
     end
 
-    -- Try PATH
-    if not bin_path then
-      for _, name in ipairs(tool.bins) do
-        local cmd = PLATFORM == "Windows" and { "where.exe", name } or { "which", name }
-        local ok, p2 = pcall(process.start, cmd, {
-          stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE
+    if bin_path and #bin_path > 0 then
+      found[tool.id] = { bin = bin_path }
+    elseif tool.bins and #tool.bins > 0 then
+      -- Spawn all candidate bin probes concurrently in parallel instead of waiting sequentially
+      local handles = {}
+      for idx, name in ipairs(tool.bins) do
+        local ok, p2 = pcall(process.start, { probe_cmd, name }, {
+          stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_DISCARD, stdin = process.REDIRECT_DISCARD
         })
         if ok and p2 then
-          coroutine.yield(0.05)
-          local out = ""
-          for _ = 1, 30 do
-            local chunk = p2:read_stdout(512)
-            if chunk and #chunk > 0 then out = out .. chunk end
-            if p2:returncode() ~= nil then break end
-            coroutine.yield(0.02)
+          handles[#handles + 1] = { idx = idx, proc = p2, chunks = {} }
+        end
+      end
+      if #handles > 0 then
+        pending_probes[#pending_probes + 1] = { id = tool.id, handles = handles }
+      end
+    end
+  end
+
+  -- Wait once concurrently across all spawned probes (bounded ~1s max)
+  if #pending_probes > 0 then
+    local deadline = system.get_time() + 1.2
+    while system.get_time() < deadline do
+      local any_running = false
+      for _, entry in ipairs(pending_probes) do
+        for _, h in ipairs(entry.handles) do
+          local chunk = h.proc:read_stdout(512)
+          if chunk and #chunk > 0 then h.chunks[#h.chunks + 1] = chunk end
+          if h.proc:returncode() == nil then any_running = true end
+        end
+      end
+      if not any_running then break end
+      coroutine.yield(0.03)
+    end
+    for _, entry in ipairs(pending_probes) do
+      for _, h in ipairs(entry.handles) do
+        local chunk = h.proc:read_stdout(512)
+        if chunk and #chunk > 0 then h.chunks[#h.chunks + 1] = chunk end
+        if h.proc:returncode() == nil then pcall(function() h.proc:kill() end) end
+        local line = table.concat(h.chunks):match("^([^\r\n]+)")
+        if line then
+          local trimmed = line:match("^%s*(.-)%s*$")
+          if trimmed and #trimmed > 0 then
+            found[entry.id] = { bin = trimmed }
+            break
           end
-          local line = out:match("^([^\r\n]+)")
-          if line then bin_path = line:match("^%s*(.-)%s*$"); break end
         end
       end
     end
-
-    if bin_path and #bin_path > 0 then
-      found[tool.id] = { bin = bin_path }
-    end
   end
+
   return found
 end
 

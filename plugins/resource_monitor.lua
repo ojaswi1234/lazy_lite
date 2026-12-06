@@ -7,6 +7,8 @@ local _COLOR_CACHE_0 = { 100, 255, 100, 255 }
 local style = require "core.style"
 local common = require "core.common"
 local config = require "core.config"
+local _COLOR_CACHE_RAM = { common.color "#FC9867" }
+local _COLOR_CACHE_CPU = { common.color "#A9DC76" }
 local process = require "process"
 local system = require "system"
 
@@ -124,11 +126,9 @@ core.add_thread(function()
         end
       end
       if p:returncode() ~= nil then
-        local out = ""
         while true do
           local data = p:read_stdout(4096)
           if not data or data == "" then break end
-          out = out .. data
         end
         -- Backoff delay to prevent tight spawn loops if process crashes instantly
         coroutine.yield(2)
@@ -185,8 +185,8 @@ function TitleView:draw()
   end
 
   local is_cloud = core.active_codespace ~= nil
-  draw_chart(ram_history, current_ram, is_cloud and "CLOUD RAM" or "RAM", { common.color "#FC9867" })
-  draw_chart(cpu_history, current_cpu, is_cloud and "CLOUD CPU" or "CPU", { common.color "#A9DC76" })
+  draw_chart(ram_history, current_ram, is_cloud and "CLOUD RAM" or "RAM", _COLOR_CACHE_RAM)
+  draw_chart(cpu_history, current_cpu, is_cloud and "CLOUD CPU" or "CPU", _COLOR_CACHE_CPU)
 
   if is_cloud and core.active_codespace.start_time then
     local elapsed = system.get_time() - core.active_codespace.start_time

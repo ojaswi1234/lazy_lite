@@ -105,17 +105,24 @@ lintplus.add("rust") {
   procedure = {
 
     init = function (filename, context)
-      local process = lintplus.ipc.start_process({
+      local proc = lintplus.ipc.start_process({
         "cargo", "locate-project", "--workspace"
       }, lintplus.fs.parent_directory(filename))
+      local deadline = (system and system.get_time and system.get_time() or 0) + 3.0
+      local can_yield = coroutine.running() ~= nil
       while true do
-        local exit, _ = process:poll(function (line)
+        local exit, _ = proc:poll(function (line)
           local ok, process_result = pcall(json.decode, line)
-          if not ok then return end
+          if not ok or type(process_result) ~= "table" or not process_result.root then return end
           context.workspace_root =
             lintplus.fs.parent_directory(process_result.root)
         end)
         if exit ~= nil then break end
+        if system and system.get_time and system.get_time() > deadline then
+          pcall(function() if proc.popen then proc.popen:kill() end end)
+          break
+        end
+        if can_yield then coroutine.yield(0.02) end
       end
     end,
 

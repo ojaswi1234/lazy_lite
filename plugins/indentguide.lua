@@ -202,13 +202,27 @@ local function get_cached_active_scope(doc)
   return a, b, c
 end
 
--- Helper to get palette-aware subtle colors
+-- Helper to get palette-aware subtle colors (cached to avoid per-line table allocs)
+local _ig_col_key = nil
+local _ig_norm_col = nil
+local _ig_act_col = nil
+local _ig_last_font = nil
+local _ig_space_w = 8
+
 local function get_guide_colors()
   local bg = style.background or _COLOR_CACHE_0
-  local is_dark = (bg[1] + bg[2] + bg[3]) < (128 * 3)
+  local acc = style.accent
   local norm_op = (config.plugins.indentguide.normal_opacity or 10) / 100
   local act_op  = (config.plugins.indentguide.active_opacity or 38) / 100
+  local key = string.format("%d:%d:%d:%d:%d:%d:%.3f:%.3f",
+    bg[1], bg[2], bg[3],
+    acc and acc[1] or -1, acc and acc[2] or -1, acc and acc[3] or -1,
+    norm_op, act_op)
+  if key == _ig_col_key and _ig_norm_col and _ig_act_col then
+    return _ig_norm_col, _ig_act_col
+  end
 
+  local is_dark = (bg[1] + bg[2] + bg[3]) < (128 * 3)
   local norm_alpha = math.max(4, math.min(255, math.floor(norm_op * 255)))
   local act_alpha  = math.max(10, math.min(255, math.floor(act_op * 255)))
 
@@ -217,21 +231,24 @@ local function get_guide_colors()
 
   if is_dark then
     normal_color = {220, 230, 225, norm_alpha}
-    if style.accent then
-      active_color = {style.accent[1], style.accent[2], style.accent[3], act_alpha}
+    if acc then
+      active_color = {acc[1], acc[2], acc[3], act_alpha}
     else
       active_color = {180, 215, 170, act_alpha}
     end
   else
     -- Light theme (Everforest Light, etc.) - soft dark tint with reduced brightness
     normal_color = {40, 50, 42, norm_alpha}
-    if style.accent then
-      active_color = {math.floor(style.accent[1] * 0.7), math.floor(style.accent[2] * 0.7), math.floor(style.accent[3] * 0.7), act_alpha}
+    if acc then
+      active_color = {math.floor(acc[1] * 0.7), math.floor(acc[2] * 0.7), math.floor(acc[3] * 0.7), act_alpha}
     else
       active_color = {60, 95, 65, act_alpha}
     end
   end
 
+  _ig_col_key = key
+  _ig_norm_col = normal_color
+  _ig_act_col = active_color
   return normal_color, active_color
 end
 
@@ -260,7 +277,11 @@ local function draw_indent_guides(dv, line, x, y)
   if max_level <= 0 then return end
 
   local font = dv:get_font()
-  local space_w = font:get_width(" ")
+  if font ~= _ig_last_font then
+    _ig_last_font = font
+    _ig_space_w = font:get_width(" ")
+  end
+  local space_w = _ig_space_w
   local lh = dv:get_line_height()
   local gw = math.max(1, math.floor((config.plugins.indentguide.width or 1) * SCALE))
 

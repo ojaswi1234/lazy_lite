@@ -219,14 +219,15 @@ function YTView:ensure_backend()
   end
 end
 
+local ok_json_top, _cached_lsp_json = pcall(require, "plugins.lsp.json")
+
 function YTView:send(data)
   if not self.backend_proc or not self.backend_proc:running() then
     self:start_backend()
   end
   if self.backend_proc and self.backend_proc:running() then
-    local ok_json, json = pcall(require, "plugins.lsp.json")
-    if not ok_json or not json then return end
-    local ok_enc, encoded = pcall(json.encode, data)
+    if not _cached_lsp_json then return end
+    local ok_enc, encoded = pcall(_cached_lsp_json.encode, data)
     if ok_enc and encoded then
       local write_ok = pcall(function()
         self.backend_proc:write(encoded .. "\n")
@@ -239,9 +240,8 @@ function YTView:send(data)
 end
 
 function YTView:handle_backend_msg(line)
-  local ok_json, json = pcall(require, "plugins.lsp.json")
-  if not ok_json or not json then return end
-  local ok, msg = pcall(json.decode, line)
+  if not _cached_lsp_json then return end
+  local ok, msg = pcall(_cached_lsp_json.decode, line)
   if not ok or type(msg) ~= "table" then return end
   
   if msg.event == "search_results" then
@@ -305,7 +305,7 @@ function YTView:handle_backend_msg(line)
       end
     end
 
-    if os.time() - (self.last_save_os_time or 0) >= 2 then
+    if os.time() - (self.last_save_os_time or 0) >= 10 then
       if self.playing_title and not self.playing_title:match("^%(Recently Played%)") then
         self:save_history()
       end
@@ -485,9 +485,13 @@ function YTView:draw()
   -- Status message / Pagination
   local disp_msg = self.status_msg or ""
   if disp_msg:match("Searching") or disp_msg:match("Loading") or disp_msg:match("Extracting") then
-    local dots = string.rep(".", math.floor(system.get_time() * 3) % 4)
+    local now_yt = system.get_time()
+    local dots = string.rep(".", math.floor(now_yt * 3) % 4)
     disp_msg = disp_msg:gsub("%.%.%.", "") .. dots
-    core.redraw = true
+    if not self._last_spin_redraw or (now_yt - self._last_spin_redraw) >= 0.30 then
+      self._last_spin_redraw = now_yt
+      core.redraw = true
+    end
   end
   renderer.draw_text(font, disp_msg, x, y, style.dim)
   

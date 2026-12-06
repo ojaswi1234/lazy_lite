@@ -62,6 +62,27 @@ local function strip_ansi(text)
   return text:gsub("\027%[[%?0-9;]*[A-Za-z]", "")
 end
 
+local ANSI_COLS_30 = {
+  [30] = {common.color("#282828")},
+  [31] = {common.color("#CC241D")},
+  [32] = {common.color("#98971A")},
+  [33] = {common.color("#D79921")},
+  [34] = {common.color("#458588")},
+  [35] = {common.color("#B16286")},
+  [36] = {common.color("#689D6A")},
+  [37] = {common.color("#A89984")},
+}
+local ANSI_COLS_90 = {
+  [90] = {common.color("#928374")},
+  [91] = {common.color("#FB4934")},
+  [92] = {common.color("#B8BB26")},
+  [93] = {common.color("#FABD2F")},
+  [94] = {common.color("#83A598")},
+  [95] = {common.color("#D3869B")},
+  [96] = {common.color("#8EC07C")},
+  [97] = {common.color("#EBDBB2")},
+}
+
 local function draw_ansi_text(font, text, x, y, default_color)
   if not text:find("\027%[") then
     return renderer.draw_text(font, text, x, y, default_color)
@@ -82,29 +103,9 @@ local function draw_ansi_text(font, text, x, y, default_color)
       local n = tonumber(code)
       if n == 0 then current_color = default_color
       elseif n >= 30 and n <= 37 then
-        local cols = {
-          [30] = {common.color("#282828")},
-          [31] = {common.color("#CC241D")},
-          [32] = {common.color("#98971A")},
-          [33] = {common.color("#D79921")},
-          [34] = {common.color("#458588")},
-          [35] = {common.color("#B16286")},
-          [36] = {common.color("#689D6A")},
-          [37] = {common.color("#A89984")}
-        }
-        current_color = cols[n] or default_color
+        current_color = ANSI_COLS_30[n] or default_color
       elseif n >= 90 and n <= 97 then
-        local cols = {
-          [90] = {common.color("#928374")},
-          [91] = {common.color("#FB4934")},
-          [92] = {common.color("#B8BB26")},
-          [93] = {common.color("#FABD2F")},
-          [94] = {common.color("#83A598")},
-          [95] = {common.color("#D3869B")},
-          [96] = {common.color("#8EC07C")},
-          [97] = {common.color("#EBDBB2")}
-        }
-        current_color = cols[n] or default_color
+        current_color = ANSI_COLS_90[n] or default_color
       end
     end
     last_pos = end_pos
@@ -399,20 +400,22 @@ function TermView:refresh_ports(s)
       local p2 = process.start({"cmd.exe", "/c", "netstat -ano | findstr LISTENING"}, { stdout = process.REDIRECT_PIPE })
       s.proc_p2 = p2
       if p2 then
-        local out = ""
+        local out_parts = {}
         local deadline = system.get_time() + 4
         while true do
           local chunk = p2:read_stdout(4096)
           if chunk and #chunk > 0 then
-            out = out .. chunk
+            out_parts[#out_parts + 1] = chunk
           elseif not p2:running() then
             break
           elseif system.get_time() > deadline then
+            p2:kill()
             break
           else
             coroutine.yield(0.05)
           end
         end
+        local out = table.concat(out_parts)
         for line in (out .. "\n"):gmatch("[^\n]+") do
           local proto, local_addr, foreign_addr, state, pid = line:match("%s*(%w+)%s+([%w%.%:%[%]]+)%s+([%w%.%:%[%]]+)%s+(%w+)%s+(%d+)")
           if proto and local_addr and pid and pid ~= "0" and pid ~= "4" then
@@ -981,49 +984,56 @@ function TermView:draw()
       -- Drastically reduce rendering loop by only calculating visible rows!
       local start_r = math.max(1, math.floor((out_top - text_y) / lh))
       local end_r = math.min(total_lines, math.ceil((out_top + out_h - text_y) / lh) + 1)
-      
+      local sel_fallback = style.selection or {common.color("#ffffff", 50)}
+
+      -- Hoist ANSI palette tables once per TermView:draw instead of per visible row
+      local ansi = {
+        [0] = style.background3 or {common.color("#333333")},
+        [1] = style.error or {common.color("#cc6666")},
+        [2] = style.accent or {common.color("#b5bd68")},
+        [3] = style.syntax.string or {common.color("#f0c674")},
+        [4] = style.syntax.keyword or {common.color("#81a2be")},
+        [5] = style.syntax.literal or {common.color("#b294bb")},
+        [6] = style.syntax.operator or {common.color("#8abeb7")},
+        [7] = style.text or {common.color("#c5c8c6")},
+      }
+      local ansi_bright = {
+        [0] = style.dim or {common.color("#666666")},
+        [1] = {common.color("#d54e53")},
+        [2] = {common.color("#b9ca4a")},
+        [3] = {common.color("#e7c547")},
+        [4] = {common.color("#7aa6da")},
+        [5] = {common.color("#c397d8")},
+        [6] = {common.color("#70c0b1")},
+        [7] = {common.color("#ffffff")},
+      }
+
+      local current_str_parts = {}
+      local cur_fg = nil
+      local cur_bg = nil
+      local str_start_x = cx
+      local cur_cy = 0
+      local function flush_chunk()
+        if #current_str_parts > 0 and cur_fg ~= nil then
+          local str = table.concat(current_str_parts)
+          local str_w = style.code_font:get_width(str)
+          if cur_bg then
+            renderer.draw_rect(str_start_x, cur_cy, str_w, lh, cur_bg)
+          end
+          renderer.draw_text(style.code_font, str, str_start_x, cur_cy, cur_fg)
+        end
+      end
+
       for r = start_r, end_r do
         local cy = text_y + (r - 1) * lh
         if cy + lh > out_top and cy < out_top + out_h then
           local row = s.term:get_absolute_line(r)
           if row then
-            local current_str_parts = {}
-            local cur_fg = nil
-            local cur_bg = nil
-            local str_start_x = cx
-            
-            -- Soft, theme-friendly ANSI palette
-            local ansi = {
-              [0] = style.background3 or {common.color("#333333")},
-              [1] = style.error or {common.color("#cc6666")},
-              [2] = style.accent or {common.color("#b5bd68")},
-              [3] = style.syntax.string or {common.color("#f0c674")},
-              [4] = style.syntax.keyword or {common.color("#81a2be")},
-              [5] = style.syntax.literal or {common.color("#b294bb")},
-              [6] = style.syntax.operator or {common.color("#8abeb7")},
-              [7] = style.text or {common.color("#c5c8c6")},
-            }
-            local ansi_bright = {
-              [0] = style.dim or {common.color("#666666")},
-              [1] = {common.color("#d54e53")},
-              [2] = {common.color("#b9ca4a")},
-              [3] = {common.color("#e7c547")},
-              [4] = {common.color("#7aa6da")},
-              [5] = {common.color("#c397d8")},
-              [6] = {common.color("#70c0b1")},
-              [7] = {common.color("#ffffff")},
-            }
-            
-            local function flush_chunk()
-              if #current_str_parts > 0 and cur_fg ~= nil then
-                local str = table.concat(current_str_parts)
-                local str_w = style.code_font:get_width(str)
-                if cur_bg then
-                  renderer.draw_rect(str_start_x, cy, str_w, lh, cur_bg)
-                end
-                renderer.draw_text(style.code_font, str, str_start_x, cy, cur_fg)
-              end
-            end
+            current_str_parts = {}
+            cur_fg = nil
+            cur_bg = nil
+            str_start_x = cx
+            cur_cy = cy
 
             for c = 1, s.term.cols do
               local cell = row[c]
@@ -1037,7 +1047,7 @@ function TermView:draw()
                 elseif r == sel_l2 then in_sel = (c < sel_c2)
                 end
                 if in_sel then
-                  renderer.draw_rect(cx, cy, cw, lh, style.selection or {common.color("#ffffff", 50)})
+                  renderer.draw_rect(cx, cy, cw, lh, sel_fallback)
                 end
               end
               
@@ -2191,6 +2201,7 @@ local last_session_ptr = nil
 
 function TermView:update(...)
     if old_termview_update then old_termview_update(self, ...) end
+    if not self.visible or (self.size and (self.size.x <= 1 or self.size.y <= 1)) then return end
     local s = self:state()
     if not s then return end
 

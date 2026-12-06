@@ -392,6 +392,7 @@ end
 
 
 function RootView:interpolate_drag_overlay(overlay)
+  if not overlay.visible and overlay.opacity == 0 then return end
   self:move_towards(overlay, "x", overlay.to.x, nil, "tab_drag")
   self:move_towards(overlay, "y", overlay.to.y, nil, "tab_drag")
   self:move_towards(overlay, "w", overlay.to.w, nil, "tab_drag")
@@ -450,13 +451,25 @@ end
 
 
 function RootView:update_drag_overlay()
-  if not (self.dragged_node and self.dragged_node.dragging) then return end
+  if not (self.dragged_node and self.dragged_node.dragging) then
+    self._last_tab_drop_key = nil
+    return
+  end
   local ag = rawget(_G, "AG_INSTANCE")
   local view = self.dragged_node.node and self.dragged_node.node.views and self.dragged_node.node.views[self.dragged_node.idx]
-  if view and ag and ag.accept_tab_drop and ag:accept_tab_drop(view, self.mouse.x, self.mouse.y, true) then
-    self:set_show_overlay(self.drag_overlay, false)
-    self:set_show_overlay(self.drag_overlay_tab, false)
-    return
+  if view and ag and ag.accept_tab_drop then
+    local key = tostring(view) .. ":" .. math.floor(self.mouse.x) .. ":" .. math.floor(self.mouse.y)
+    local accepted = self._last_tab_drop_result
+    if self._last_tab_drop_key ~= key then
+      self._last_tab_drop_key = key
+      accepted = ag:accept_tab_drop(view, self.mouse.x, self.mouse.y, true)
+      self._last_tab_drop_result = accepted
+    end
+    if accepted then
+      self:set_show_overlay(self.drag_overlay, false)
+      self:set_show_overlay(self.drag_overlay_tab, false)
+      return
+    end
   end
   local over = self.root_node:get_child_overlapping_point(self.mouse.x, self.mouse.y)
   if over and not over.locked then

@@ -922,6 +922,40 @@ Capabilities.register("diagnostics", {
   }
 })
 
+-- Shared non-blocking pipe drain helper to prevent 64KB OS pipe buffer deadlocks
+local function drain_process(proc, need_stderr, poll_step, timeout_sec)
+  local out_parts = {}
+  local err_parts = need_stderr and {} or nil
+  local step = poll_step or 0.05
+  local deadline = timeout_sec and (system.get_time() + timeout_sec) or nil
+  while true do
+    local got = false
+    local c = proc:read_stdout(8192)
+    if c and #c > 0 then
+      out_parts[#out_parts + 1] = c
+      got = true
+    end
+    if need_stderr then
+      local ec = proc:read_stderr(8192)
+      if ec and #ec > 0 then
+        err_parts[#err_parts + 1] = ec
+        got = true
+      end
+    end
+    if not proc:running() and not got then
+      break
+    end
+    if deadline and system.get_time() > deadline then
+      pcall(function() proc:kill() end)
+      break
+    end
+    if not got then coroutine.yield(step) end
+  end
+  local out_s = table.concat(out_parts)
+  local err_s = need_stderr and table.concat(err_parts) or ""
+  return out_s, err_s, proc:returncode()
+end
+
 -- ── 8. Register "git" Subsystem ───────────────────────────────────────────────
 Capabilities.register("git", {
   summary = "Git version control operations, stage, commit, push, diff viewer, history timeline",
@@ -964,9 +998,8 @@ Capabilities.register("git", {
 
       local proc = process.start(cmd, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git add.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local err_out = proc:read_stderr() or ""
-      if proc:returncode() ~= 0 and #err_out > 0 then
+      local _, err_out, rc = drain_process(proc, true, 0.05)
+      if rc ~= 0 and #err_out > 0 then
         error(err_out:match("^[^\r\n]+") or "Failed to stage files.")
       end
 
@@ -978,7 +1011,7 @@ Capabilities.register("git", {
       return (count == "all") and "Staged all changes." or string.format("Staged %d file(s).", count)
     end,
     add = function(p)
-      return Capabilities.actions.git.stage(p)
+      return Capabilities.actions.git.stage_files(p)
     end,
     unstage = function(p)
       local targets = p.files or p.path or p.file or p.target or p[1]
@@ -992,7 +1025,7 @@ Capabilities.register("git", {
       end
       local proc = process.start(cmd, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git restore --staged.") end
-      while proc:running() do coroutine.yield(0.05) end
+      drain_process(proc, true, 0.05)
       core.redraw = true
       return "Unstaged changes."
     end,
@@ -1009,7 +1042,7 @@ Capabilities.register("git", {
           for f in p.files:gmatch("%S+") do table.insert(stage_cmd, f) end
         end
         if #stage_cmd > 2 then
-          local sp = process.start(stage_cmd, { cwd = core.project_dir })
+          local sp = process.start(stage_cmd, { cwd = core.project_dir, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
           if sp then while sp:running() do coroutine.yield(0.05) end end
         end
       end
@@ -1017,10 +1050,7 @@ Capabilities.register("git", {
       local cmd = {"git", "commit", "-m", msg}
       local proc = process.start(cmd, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git commit.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local stdout = proc:read_stdout() or ""
-      local stderr = proc:read_stderr() or ""
-      local rc = proc:returncode()
+      local stdout, stderr, rc = drain_process(proc, true, 0.05)
 
       if rc ~= 0 then
         if stdout:find("nothing to commit") or stderr:find("nothing to commit") then
@@ -1032,8 +1062,8 @@ Capabilities.register("git", {
       local hash = "HEAD"
       local hproc = process.start({"git", "rev-parse", "--short", "HEAD"}, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE })
       if hproc then
-        while hproc:running() do coroutine.yield(0.02) end
-        local h = (hproc:read_stdout() or ""):match("^%s*(%x+)")
+        local hout = drain_process(hproc, false, 0.02)
+        local h = hout:match("^%s*(%x+)")
         if h then hash = h end
       end
 
@@ -1050,10 +1080,7 @@ Capabilities.register("git", {
       if branch ~= "" then table.insert(cmd, branch) end
       local proc = process.start(cmd, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git push.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local stdout = proc:read_stdout() or ""
-      local stderr = proc:read_stderr() or ""
-      local rc = proc:returncode()
+      local stdout, stderr, rc = drain_process(proc, true, 0.05)
       if rc ~= 0 then error(stderr ~= "" and stderr or stdout) end
       local target_desc = (branch ~= "") and (remote .. "/" .. branch) or remote
       return string.format("Pushed changes to %s successfully.", target_desc)
@@ -1065,15 +1092,14 @@ Capabilities.register("git", {
       if branch ~= "" then table.insert(cmd, branch) end
       local proc = process.start(cmd, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git pull.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local out = (proc:read_stdout() or "") .. (proc:read_stderr() or "")
-      return (proc:returncode() == 0) and ("Pulled changes:\n" .. out:sub(1, 300)) or error(out)
+      local stdout, stderr, rc = drain_process(proc, true, 0.05)
+      local out = stdout .. stderr
+      return (rc == 0) and ("Pulled changes:\n" .. out:sub(1, 300)) or error(out)
     end,
     status = function(p)
       local proc = process.start({"git", "status", "-s"}, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git status.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local out = proc:read_stdout() or ""
+      local out = drain_process(proc, false, 0.05)
       return #out > 0 and out or "Working tree clean. No changes."
     end,
     diff = function(p)
@@ -1083,8 +1109,7 @@ Capabilities.register("git", {
       if target_file ~= "" then table.insert(cmd, target_file) end
       local proc = process.start(cmd, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git diff.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local diff_out = proc:read_stdout() or ""
+      local diff_out = drain_process(proc, false, 0.05)
       return (diff_out ~= "") and diff_out or "No diff to show."
     end,
     open_diff = function(p)
@@ -1094,8 +1119,7 @@ Capabilities.register("git", {
       if target_file ~= "" then table.insert(cmd, target_file) end
       local proc = process.start(cmd, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git diff.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local diff_out = proc:read_stdout() or ""
+      local diff_out = drain_process(proc, false, 0.05)
       if diff_out == "" then return "Working tree clean. No diff to show." end
 
       local ok, GitDiffView = pcall(require, "plugins.git_diff_view")
@@ -1127,24 +1151,23 @@ Capabilities.register("git", {
       local limit = tonumber(p.limit or p.count or p.number) or 5
       local proc = process.start({"git", "log", string.format("-n%d", limit), "--oneline"}, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE })
       if not proc then error("Failed to execute git log.") end
-      while proc:running() do coroutine.yield(0.05) end
-      return proc:read_stdout() or "No commits found."
+      local out = drain_process(proc, false, 0.05)
+      return #out > 0 and out or "No commits found."
     end,
     branch = function(p)
       local name = p.name or p.branch or p[1]
       if not name or name == "" then
         local proc = process.start({"git", "branch", "--show-current"}, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE })
         if not proc then error("Failed to get current branch.") end
-        while proc:running() do coroutine.yield(0.05) end
-        local b = (proc:read_stdout() or ""):match("^%s*(%S+)")
+        local bout = drain_process(proc, false, 0.05)
+        local b = bout:match("^%s*(%S+)")
         return b and string.format("Current branch: %s", b) or "Detached HEAD or no branch."
       end
       local cmd = p.create and {"git", "checkout", "-b", name} or {"git", "checkout", name}
       local proc = process.start(cmd, { cwd = core.project_dir, stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if not proc then error("Failed to switch branch.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local rc = proc:returncode()
-      local err_out = proc:read_stderr() or proc:read_stdout() or ""
+      local out_s, err_s, rc = drain_process(proc, true, 0.05)
+      local err_out = (#err_s > 0) and err_s or out_s
       if rc ~= 0 then error(err_out) end
       return string.format("Switched to branch '%s'.", name)
     end
@@ -1248,8 +1271,7 @@ Capabilities.register("podman", {
       local cmd = PLATFORM == "Windows" and {"cmd.exe", "/c", "podman ps -a"} or {"podman", "ps", "-a"}
       local proc = process.start(cmd, { stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if not proc then error("Podman executable not found.") end
-      while proc:running() do coroutine.yield(0.05) end
-      local out = proc:read_stdout() or ""
+      local out = drain_process(proc, true, 0.05)
       return #out > 0 and out or "No containers running."
     end
   }
@@ -1268,8 +1290,7 @@ Capabilities.register("crewai", {
       local script = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "crewai_litexl_bridge.py"
       local proc = process.start({"python", script, "--task", task_desc}, { stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
       if not proc then error("Failed to launch crewai_litexl_bridge.py") end
-      while proc:running() do coroutine.yield(0.05) end
-      local out = proc:read_stdout() or ""
+      local out = drain_process(proc, true, 0.05)
       return #out > 0 and out or "Crew completed execution."
     end,
     pulse = function(p)

@@ -549,7 +549,11 @@ function Server:initialize(workspace, editor_name, editor_version)
           )
         end
 
-        while not server:notify('initialized') do end -- required by protocol
+        local attempts = 0
+        while not server:notify('initialized') and attempts < 50 do
+          attempts = attempts + 1
+          coroutine.yield(0.02)
+        end -- required by protocol
 
         -- We wait a few seconds to prevent initialization issues
         coroutine.yield(3)
@@ -1024,7 +1028,7 @@ function Server:process_raw()
     sent = true
     break
   end
-  if sent then collectgarbage("collect") end
+  if sent then collectgarbage("step", 200) end
 end
 
 ---Help controls the amount of requests sent to the lsp server per second

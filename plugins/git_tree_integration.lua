@@ -12,6 +12,7 @@ local treeview = require "plugins.treeview"
 
 -- Global state for git file statuses
 core.git_ghost_status = {}
+core.git_ghost_status_norm = {}
 core.git_ghost_files_cache = {}
 
 -- Store original methods
@@ -28,16 +29,9 @@ function treeview:get_cached(dir, item, dirname)
   
   if item.git_status then
     t.git_status = item.git_status
-  else
-    if t.abs_filename and core.git_ghost_status then
-      local t_abs = t.abs_filename:lower():gsub("[/\\]+", PATHSEP)
-      for g_path, status in pairs(core.git_ghost_status) do
-        if g_path:lower():gsub("[/\\]+", PATHSEP) == t_abs then
-          t.git_status = status
-          break
-        end
-      end
-    end
+  elseif t.abs_filename and core.git_ghost_status_norm and next(core.git_ghost_status_norm) ~= nil then
+    local t_abs = t.abs_filename:lower():gsub("[/\\]+", PATHSEP)
+    t.git_status = core.git_ghost_status_norm[t_abs]
   end
   return t
 end
@@ -204,6 +198,11 @@ function treeview:check_cache()
 
 function core.set_git_ghost_files(status_map, hash, p_dir)
   core.git_ghost_status = status_map or {}
+  local norm = {}
+  for g_path, status in pairs(core.git_ghost_status) do
+    norm[g_path:lower():gsub("[/\\]+", PATHSEP)] = status
+  end
+  core.git_ghost_status_norm = norm
   core.git_active_commit = hash
   core.git_project_dir = p_dir
   core.git_ghost_status_version = (core.git_ghost_status_version or 0) + 1
