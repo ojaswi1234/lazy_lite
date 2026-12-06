@@ -654,11 +654,13 @@ command.add(
       view:toggle_expand()
     else
       core.try(function()
+        local doc_filename = core.normalize_to_project_dir(item.abs_filename)
+        local doc = core.open_doc(doc_filename)
+        if not doc then return end
         if core.last_active_view and core.active_view == view then
           core.set_active_view(core.last_active_view)
         end
-        local doc_filename = core.normalize_to_project_dir(item.abs_filename)
-        core.root_view:open_doc(core.open_doc(doc_filename))
+        core.root_view:open_doc(doc)
       end)
     end
   end,

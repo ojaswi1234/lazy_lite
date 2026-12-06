@@ -98,6 +98,7 @@ end
 ---@param doc core.doc
 ---@return core.docview
 function RootView:open_doc(doc)
+  if not doc then return nil end
   local node = self:get_active_node_default()
   for i, view in ipairs(node.views) do
     if view.doc == doc then
@@ -356,7 +357,7 @@ function RootView:on_file_dropped(filename, x, y)
     end
   else
     local ok, doc = core.try(core.open_doc, filename)
-    if ok then
+    if ok and doc then
       local node = core.root_view.root_node:get_child_overlapping_point(x, y)
       node:set_active_view(node.active_view)
       core.root_view:open_doc(doc)

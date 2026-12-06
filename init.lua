@@ -122,6 +122,67 @@ function core.set_active_view(view)
   return orig_core_set_active_view(view)
 end
 
+-- Global Unreadable / Symlink / Directory Doc Guard
+-- Prevents fatal Lua assertions in core/doc/init.lua:69 (`assert(io.open(filename, "rb"))`)
+-- when clicking WSL symlinks (ReparsePoints like `.terraform/.../linux_amd64`), directories,
+-- or unreadable entries over Plan9 (`\\wsl.localhost\...`).
+do
+  local sys = require "system"
+  local Doc = require "core.doc"
+
+  local function probe_readable(path)
+    if not path or path == "" then return false, "empty path" end
+    local info = sys.get_file_info and sys.get_file_info(path)
+    if info and info.type == "dir" then
+      return false, "is a directory"
+    end
+    local fp, err = io.open(path, "rb")
+    if fp then
+      fp:close()
+      return true
+    end
+    return false, err or "unreadable"
+  end
+
+  local orig_doc_load = Doc.load
+  function Doc:load(filename, ...)
+    local ok, err = probe_readable(filename)
+    if not ok then
+      if core.warn then
+        core.warn("Cannot load %q: %s", tostring(filename), tostring(err))
+      end
+      self:reset()
+      self.new_file = true
+      return
+    end
+    return orig_doc_load(self, filename, ...)
+  end
+
+  local orig_open_doc = core.open_doc
+  function core.open_doc(filename, ...)
+    if filename and filename ~= "" then
+      local norm = core.normalize_to_project_dir and core.normalize_to_project_dir(filename) or filename
+      local abs = core.project_absolute_path and core.project_absolute_path(norm) or norm
+      local info = (sys.get_file_info and (sys.get_file_info(abs) or sys.get_file_info(filename)))
+      -- Only validate paths that exist on disk; genuinely non-existent paths remain new unsaved files.
+      if info then
+        local ok_abs, err_abs = probe_readable(abs)
+        local ok_rel = ok_abs
+        if not ok_abs and filename ~= abs then
+          ok_rel = probe_readable(filename)
+        end
+        if not ok_rel then
+          if core.warn then
+            core.warn("Cannot open %q: %s", tostring(filename), tostring(err_abs))
+          end
+          return nil
+        end
+      end
+    end
+    return orig_open_doc(filename, ...)
+  end
+end
+
 -- ── 1. Color scheme — Dynamic Theme Resolution ───────────────────────────────
 -- Dynamically loads user's saved theme from user_settings.lua to ensure
 -- persistence across restarts and eliminate hardcoded overrides.
