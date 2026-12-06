@@ -93,12 +93,72 @@ local system  = require "system"
 -- ── Dynamic contrast helpers (same system as mossy_statusbar / mossy_treeview) ─
 local function lum(r, g, b) return r*0.299 + g*0.587 + b*0.114 end
 
--- ── Emoji-aware rendering ─────────────────────────────────────────────────────
--- Lite XL's default fonts (FiraCode, etc.) have no emoji/symbol glyphs, so they
--- render as '?'. We discover and load vector outline symbol & emoji fonts,
--- combining them via renderer.font.group to guarantee clean rendering without
--- missing-glyph question marks.
+-- Load shared LaTeX / math symbol compiler
+local ok_math_renderer, math_renderer = pcall(require, "libraries.math_renderer")
+if not ok_math_renderer then math_renderer = nil end
+
+-- ── Emoji & Math-Symbol-aware rendering ───────────────────────────────────────
+-- Lite XL's default UI/mono fonts (FiraSans, JetBrainsMono, etc.) miss many math,
+-- arrow, Greek, superscript/subscript, and emoji glyphs, rendering them as '?'.
+-- We keep dedicated vector math/symbol fonts (Segoe UI Symbol + Cambria) separate
+-- from emoji pictographs (Segoe UI Emoji) and combine raw Font userdatas cleanly.
 local _emoji_fonts_cache = {}
+local _emoji_raw_fonts = {}
+local _symbol_fonts_cache = {}
+local _symbol_raw_fonts = {}
+
+local function load_font_group(candidates, target_sz, max_loaded)
+  local loaded = {}
+  for _, path in ipairs(candidates) do
+    local f = io.open(path, "rb")
+    if f then
+      f:close()
+      local ok, fnt = pcall(renderer.font.load, path, target_sz)
+      if ok and fnt then
+        table.insert(loaded, fnt)
+        if #loaded >= max_loaded then break end
+      end
+    end
+  end
+  local result = nil
+  if #loaded > 1 then
+    local ok, grp = pcall(renderer.font.group, loaded)
+    result = (ok and grp) or loaded[1]
+  elseif #loaded == 1 then
+    result = loaded[1]
+  end
+  return result, loaded
+end
+
+local function get_symbol_font(target_sz)
+  target_sz = target_sz or (style.font and (style.font.get_size and style.font:get_size() or style.font:get_height()) or 14)
+  if _symbol_fonts_cache[target_sz] ~= nil then
+    return _symbol_fonts_cache[target_sz] or nil
+  end
+  local candidates = {}
+  if PLATFORM == "Windows" then
+    local windir = os.getenv("WINDIR") or "C:\\Windows"
+    -- seguisym + cambria together cover arrows, math operators, Greek, sets, and super/subscripts with 0 gaps
+    table.insert(candidates, windir .. "\\Fonts\\seguisym.ttf")
+    table.insert(candidates, windir .. "\\Fonts\\cambria.ttc")
+    table.insert(candidates, windir .. "\\Fonts\\arialuni.ttf")
+  else
+    for _, p in ipairs({
+      "/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
+      "/System/Library/Fonts/Apple Symbols.ttf",
+      "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    }) do table.insert(candidates, p) end
+  end
+  local max_n = (PLATFORM == "Windows") and 2 or 2
+  local result, loaded = load_font_group(candidates, target_sz, max_n)
+  _symbol_raw_fonts[target_sz] = loaded
+  _symbol_fonts_cache[target_sz] = result or false
+  return result
+end
+
 local function get_emoji_font(target_sz)
   target_sz = target_sz or (style.font and (style.font.get_size and style.font:get_size() or style.font:get_height()) or 14)
   if _emoji_fonts_cache[target_sz] ~= nil then
@@ -127,48 +187,34 @@ local function get_emoji_font(target_sz)
     table.insert(candidates, USERDIR .. PATHSEP .. "fonts/NotoColorEmoji.ttf")
   end
 
-  local loaded = {}
-  for _, path in ipairs(candidates) do
-    local f = io.open(path, "rb")
-    if f then
-      f:close()
-      local ok, fnt = pcall(renderer.font.load, path, target_sz)
-      if ok and fnt then
-        table.insert(loaded, fnt)
-        -- On Windows, grouping seguiemj + seguisym covers both emoji pictographs and tech symbols
-        if PLATFORM == "Windows" and #loaded >= 2 then
-          break
-        elseif PLATFORM ~= "Windows" and #loaded >= 1 then
-          break
-        end
-      end
-    end
-  end
-
-  local result = nil
-  if #loaded > 1 then
-    local ok, grp = pcall(renderer.font.group, loaded)
-    result = (ok and grp) or loaded[1]
-  elseif #loaded == 1 then
-    result = loaded[1]
-  end
-
+  local max_n = (PLATFORM == "Windows") and 2 or 1
+  local result, loaded = load_font_group(candidates, target_sz, max_n)
+  _emoji_raw_fonts[target_sz] = loaded
   _emoji_fonts_cache[target_sz] = result or false
   return result
 end
 
--- Font grouping helper that binds a base font with emoji/symbol fallback
+-- Font grouping helper that binds a base font with vector symbol + emoji fallbacks.
+-- Passes flat raw Font userdatas to renderer.font.group (nested groups fail in Lite XL).
 local _grouped_font_cache = {}
 local function get_ui_font(base_f)
   base_f = base_f or style.font
   if not base_f then return style.font end
-  local sz = base_f.get_size and base_f:get_size() or base_f:get_height()
-  local ef = get_emoji_font(sz)
-  if not ef then return base_f end
   if _grouped_font_cache[base_f] then
     return _grouped_font_cache[base_f]
   end
-  local ok, grp = pcall(renderer.font.group, { base_f, ef })
+  local sz = base_f.get_size and base_f:get_size() or base_f:get_height()
+  get_symbol_font(sz)
+  get_emoji_font(sz)
+  local raw_list = { base_f }
+  for _, sf in ipairs(_symbol_raw_fonts[sz] or {}) do
+    table.insert(raw_list, sf)
+  end
+  for _, ef in ipairs(_emoji_raw_fonts[sz] or {}) do
+    table.insert(raw_list, ef)
+  end
+  if #raw_list <= 1 then return base_f end
+  local ok, grp = pcall(renderer.font.group, raw_list)
   if ok and grp then
     _grouped_font_cache[base_f] = grp
     return grp
@@ -176,9 +222,9 @@ local function get_ui_font(base_f)
   return base_f
 end
 
--- Returns true if the UTF-8 char starting at byte i in `s` is an emoji/symbol.
+-- Classifies the UTF-8 character starting at byte i in `s` as "emoji", "symbol", or false.
 -- Consumes trailing variation selectors (U+FE00-U+FE0F), ZWJs, and skin tone modifiers.
-local function is_emoji_char(s, i)
+local function classify_glyph(s, i)
   local b1 = s:byte(i)
   if not b1 then return false, i+1 end
   local seq_len, cp
@@ -204,18 +250,35 @@ local function is_emoji_char(s, i)
     return false, i+1
   end
 
-  -- Comprehensive Unicode emoji and symbol ranges
-  local emoji = (cp >= 0x1F300 and cp <= 0x1FAFF)   -- Misc Symbols / Pictographs / Emoticons / Supplemental / Transport
-             or (cp >= 0x1F000 and cp <= 0x1F2FF)   -- Tiles, cards, flags, enclosed
-             or (cp >= 0x2600  and cp <= 0x27BF)    -- Misc symbols, dingbats (✅, ❌, ⚡, ⚠️, ⚙, etc.)
-             or (cp >= 0x2B00  and cp <= 0x2BFF)    -- Misc symbols & arrows (⭐, ⬇, ⬡, etc.)
-             or (cp >= 0x25A0  and cp <= 0x25FF)    -- Geometric shapes (●, ■, ▲, etc.)
-             or (cp >= 0x2300  and cp <= 0x23FF)    -- Misc technical (⏱, ⌛, etc.)
-             or (cp >= 0x2190  and cp <= 0x21FF)    -- Arrows (←, ↑, →, ↓, ↗, etc.)
-             or (cp >= 0x2900  and cp <= 0x297F)    -- Supplemental arrows
-             or (cp >= 0x2000  and cp <= 0x206F)    -- General punctuation (• bullet, etc.)
-             or (cp >= 0x3000  and cp <= 0x303F)    -- CJK symbols & punctuation
-  if not emoji then return false, i + seq_len end
+  local kind = false
+  if (cp >= 0x1F300 and cp <= 0x1FAFF)    -- Misc Symbols / Pictographs / Emoticons / Supplemental / Transport
+     or (cp >= 0x1F000 and cp <= 0x1F2FF) -- Tiles, cards, flags, enclosed
+     or (cp >= 0x2600  and cp <= 0x27BF and cp ~= 0x2713 and cp ~= 0x2715 and cp ~= 0x2716 and cp ~= 0x2717) -- Pictograph dingbats (⚠, ✅, ❌, ⚡, ⚙)
+     or (cp >= 0x2B00  and cp <= 0x2BFF)  -- Misc symbols & arrows (⭐, ⬇, etc.)
+     or (cp >= 0x231A  and cp <= 0x231B)  -- Watch, hourglass
+     or (cp >= 0x23E9  and cp <= 0x23FA)  -- Media/clock symbols
+  then
+    kind = "emoji"
+  elseif (cp >= 0x0370 and cp <= 0x03FF)  -- Greek & Coptic (α..Ω)
+     or (cp == 0x00B0 or cp == 0x00B1 or (cp >= 0x00B2 and cp <= 0x00B3) or cp == 0x00B7 or cp == 0x00B9 or (cp >= 0x00BC and cp <= 0x00BE) or cp == 0x00AC or cp == 0x00D7 or cp == 0x00F7) -- Latin-1 math/fractions/signs
+     or (cp >= 0x02B0 and cp <= 0x02FF)   -- Spacing modifier letters (ʰ ʲ ʳ ʷ ʸ)
+     or (cp >= 0x1D2C and cp <= 0x1DBF)   -- Phonetic superscripts/subscripts (ᶜ ᶠ ᶻ ᵢ ᵣ ᵤ ᵥ)
+     or (cp == 0x2C7C)                    -- Latin subscript small letter j (ⱼ)
+     or (cp >= 0x2000 and cp <= 0x20CF)   -- General punctuation, superscripts/subscripts, currency symbols
+     or (cp >= 0x2100 and cp <= 0x21FF)   -- Letterlike (ℝ ℤ ℕ), Number forms (⅓ ⅔), Arrows (← → ↔ ⇒ ⇔)
+     or (cp >= 0x2200 and cp <= 0x22FF)   -- Mathematical operators (∀ ∂ ∃ ∅ ∇ ∈ ∑ ∏ √ ∞ ∧ ∨ ∩ ∪ ∫ ≈ ≡ ≠ ≤ ≥ ⊂ ⊆ ⊕ ⊗ ⋅)
+     or (cp >= 0x2300 and cp <= 0x23FF)   -- Misc technical (⌈ ⌉ ⌊ ⌋)
+     or (cp >= 0x2500 and cp <= 0x25FF)   -- Box drawing & geometric shapes (─ ● ■ ▲ ◆)
+     or (cp == 0x2713 or cp == 0x2715 or cp == 0x2716 or cp == 0x2717) -- Clean check/cross vector marks (✓ ✕ ✖ ✗)
+     or (cp >= 0x27C0 and cp <= 0x27FF)   -- Misc math symbols-A (⟨ ⟩) & Supplemental arrows-A (⟵ ⟶ ⟷ ⟹ ⟺ ⟼)
+     or (cp >= 0x2900 and cp <= 0x2AFF)   -- Supplemental arrows-B, Misc math symbols-B, Supplemental math ops
+     or (cp >= 0x3000 and cp <= 0x303F)   -- CJK symbols & punctuation
+     or (cp >= 0x1D400 and cp <= 0x1D7FF) -- Mathematical alphanumeric symbols
+  then
+    kind = "symbol"
+  end
+
+  if not kind then return false, i + seq_len end
 
   -- Consume trailing variation selectors (U+FE00-U+FE0F: \xEF\xB8[\x80-\x8F])
   -- or skin tone modifiers or zero-width joiners so they never leak into normal text as '?'
@@ -225,17 +288,20 @@ local function is_emoji_char(s, i)
     if nb1 == 0xEF and s:byte(next_i+1) == 0xB8 then
       local nb3 = s:byte(next_i+2)
       if nb3 and nb3 >= 0x80 and nb3 <= 0x8F then
+        if nb3 == 0x8F then kind = "emoji" end -- U+FE0F requests emoji presentation
         next_i = next_i + 3
       else
         break
       end
     elseif nb1 == 0xE2 and s:byte(next_i+1) == 0x80 and (s:byte(next_i+2) == 0x8D or s:byte(next_i+2) == 0x8C) then
+      kind = "emoji"
       next_i = next_i + 3
-      local is_sub, sub_next = is_emoji_char(s, next_i)
+      local is_sub, sub_next = classify_glyph(s, next_i)
       if is_sub then next_i = sub_next else break end
     elseif nb1 == 0xF0 and s:byte(next_i+1) == 0x9F and s:byte(next_i+2) == 0x8F then
       local nb4 = s:byte(next_i+3)
       if nb4 and nb4 >= 0xBB and nb4 <= 0xBF then
+        kind = "emoji"
         next_i = next_i + 4
       else
         break
@@ -244,7 +310,12 @@ local function is_emoji_char(s, i)
       break
     end
   end
-  return true, next_i
+  return kind, next_i
+end
+
+local function is_emoji_char(s, i)
+  local kind, next_i = classify_glyph(s, i)
+  return kind ~= false, next_i
 end
 
 local _cached_py_bin = nil
@@ -269,17 +340,18 @@ local function resolve_python_bin()
   return _cached_py_bin
 end
 
--- Draw text handling emoji segments with the emoji/symbol font.
+-- Draw text handling math symbol & emoji segments with dedicated vector fonts.
 -- Returns the final x position (same interface as renderer.draw_text).
 local function draw_text_emoji(font, text, tx, ty, col)
   if not text or text == "" then return tx end
-  -- Fast path: pure ASCII needs no UTF-8 decoding, variation-selector stripping, or emoji font lookup
+  -- Fast path: pure ASCII needs no UTF-8 decoding, variation-selector stripping, or fallback lookup
   if not text:find("[\128-\255]") then
     return renderer.draw_text(font, text, tx, ty, col)
   end
   local sz = font and (font.get_size and font:get_size() or font:get_height()) or 14
+  local sf = get_symbol_font(sz)
   local ef = get_emoji_font(sz)
-  if not ef then
+  if not sf and not ef then
     return renderer.draw_text(font, text, tx, ty, col)
   end
   local i = 1
@@ -296,14 +368,15 @@ local function draw_text_emoji(font, text, tx, ty, col)
     end
   end
   while i <= #text do
-    local is_emj, next_i = is_emoji_char(text, i)
-    if is_emj then
+    local kind, next_i = classify_glyph(text, i)
+    if kind then
       flush_normal(i)
-      local emj = text:sub(i, next_i - 1)
-      -- Strip variation selectors from emj so FreeType renders the pure outline
-      local clean_emj = emj:gsub("\239\184[\128-\143]", ""):gsub("\226\128[\140-\141]", "")
-      if clean_emj ~= "" then
-        cur_x = renderer.draw_text(ef, clean_emj, cur_x, ty, col)
+      local sym_text = text:sub(i, next_i - 1)
+      -- Strip variation selectors & ZWJs so FreeType renders crisp outlines
+      local clean_sym = sym_text:gsub("\239\184[\128-\143]", ""):gsub("\226\128[\140-\141]", "")
+      if clean_sym ~= "" then
+        local target_f = (kind == "symbol") and (sf or ef) or (ef or sf)
+        cur_x = renderer.draw_text(target_f, clean_sym, cur_x, ty, col)
       end
       seg_start = next_i
       i = next_i
@@ -1277,6 +1350,23 @@ local function get_heading_font(level)
   return _heading_fonts[key]
 end
 
+-- Matches `_italic_` only at non-alphanumeric boundaries so intraword identifiers
+-- and fallback subscripts (e.g. `my_var_name`, `x_1 + x_2`) stay untouched.
+local function find_delimited_underscore(text, start_idx)
+  local pos = start_idx
+  while pos <= #text do
+    local u_s, u_e = text:find("_[^_\n]+_", pos)
+    if not u_s then return nil, nil end
+    local prev_ch = (u_s > 1) and text:sub(u_s - 1, u_s - 1) or ""
+    local next_ch = (u_e < #text) and text:sub(u_e + 1, u_e + 1) or ""
+    if not prev_ch:match("[%w]") and not next_ch:match("[%w]") then
+      return u_s, u_e
+    end
+    pos = u_s + 1
+  end
+  return nil, nil
+end
+
 -- Wrap text into lines that fit within max_w pixels using given font
 local function parse_inline(text)
   local segments = {}
@@ -1287,7 +1377,7 @@ local function parse_inline(text)
     local c_s, c_e   = text:find("`.-`", s_idx)
     local l_s, l_e   = text:find("%[.-%]%([^%)]+%)", s_idx) -- [link](url)
     local i_s, i_e   = text:find("%*[^%*\n]+%*", s_idx)     -- *italic*
-    local u_s, u_e   = text:find("_[^_\n]+_", s_idx)        -- _italic_
+    local u_s, u_e   = find_delimited_underscore(text, s_idx) -- _italic_
 
     local next_s, next_e, type
     local min_s = math.huge
@@ -1934,7 +2024,10 @@ local function parse_blocks(text, base_font, code_font, max_w)
         end
       end
       
-      for line in (blk.raw .. "\n"):gmatch("([^\n]*)\n") do
+      local src_raw = (math_renderer and math_renderer.compile_markdown_text)
+        and math_renderer.compile_markdown_text(blk.raw)
+        or blk.raw
+      for line in (src_raw .. "\n"):gmatch("([^\n]*)\n") do
         line = line:gsub("\r$", "")
         if line:match("^%s*%[AGENT%]%s*Using tool:") or line:match("^%s*Using tool:") then
           -- ignore leaked raw tool execution lines from history

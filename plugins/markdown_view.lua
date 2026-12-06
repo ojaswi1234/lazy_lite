@@ -13,26 +13,36 @@ local common = require "core.common"
 
 local MarkdownView = View:extend()
 
+local ok_math_renderer, math_renderer = pcall(require, "libraries.math_renderer")
+if not ok_math_renderer then math_renderer = nil end
+
 -- ── Font Loading & Grouping (flat Font userdatas only) ──────────────────────
+-- Put Segoe UI Symbol + Cambria ahead of Segoe UI Emoji so math operators,
+-- arrows, Greek, sets, and super/subscripts get crisp vector outlines with
+-- zero missing glyphs while keeping full color/outline emoji support.
 local emoji_fonts = {}
 pcall(function()
   local candidates = {}
   if PLATFORM == "Windows" then
     local windir = os.getenv("WINDIR") or "C:\\Windows"
-    table.insert(candidates, windir .. "\\Fonts\\seguiemj.ttf")
     table.insert(candidates, windir .. "\\Fonts\\seguisym.ttf")
+    table.insert(candidates, windir .. "\\Fonts\\cambria.ttc")
+    table.insert(candidates, windir .. "\\Fonts\\seguiemj.ttf")
     table.insert(candidates, windir .. "\\Fonts\\arialuni.ttf")
     table.insert(candidates, USERDIR .. "/fonts/NotoEmoji-Regular.ttf")
     table.insert(candidates, USERDIR .. "/fonts/NotoColorEmoji.ttf")
   else
     table.insert(candidates, USERDIR .. "/fonts/NotoEmoji-Regular.ttf")
     for _, p in ipairs({
+      "/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
+      "/System/Library/Fonts/Apple Symbols.ttf",
       "/System/Library/Fonts/Apple Color Emoji.ttc",
       "/Library/Fonts/Apple Color Emoji.ttc",
       "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
       "/usr/share/fonts/noto/NotoColorEmoji.ttf",
       "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
-      "/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf",
     }) do table.insert(candidates, p) end
     table.insert(candidates, USERDIR .. "/fonts/NotoColorEmoji.ttf")
   end
@@ -45,8 +55,8 @@ pcall(function()
       local ok, fnt = pcall(renderer.font.load, path, base_sz)
       if ok and fnt then
         table.insert(emoji_fonts, fnt)
-        if PLATFORM == "Windows" and #emoji_fonts >= 2 then break
-        elseif PLATFORM ~= "Windows" and #emoji_fonts >= 1 then break end
+        if PLATFORM == "Windows" and #emoji_fonts >= 3 then break
+        elseif PLATFORM ~= "Windows" and #emoji_fonts >= 2 then break end
       end
     end
   end
@@ -235,7 +245,10 @@ end
 -- { text=..., type="normal"|"bold"|"italic"|"bold_italic"|"strike"|"code"|"link"|"code_link", url=... }
 local function parse_inline_segments(raw_text)
   local segments = {}
-  local text = decode_html_entities(raw_text or "")
+  local compiled = (math_renderer and math_renderer.compile_markdown_text)
+    and math_renderer.compile_markdown_text(raw_text or "")
+    or (raw_text or "")
+  local text = decode_html_entities(compiled)
   if text == "" then return segments end
 
   -- Protect backslash escapes before scanning delimiters
