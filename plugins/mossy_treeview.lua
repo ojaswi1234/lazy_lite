@@ -16,6 +16,11 @@ local keymap   = require "core.keymap"
 local common   = require "core.common"
 local icons    = require "plugins.mossy_icons"
 local TreeView = require "plugins.treeview"
+local TreeViewClass = getmetatable(TreeView)
+
+local function is_treeview(v)
+  return v == TreeView or (TreeViewClass ~= nil and type(v) == "table" and v.is and v:is(TreeViewClass))
+end
 
 config.treeview_size = 240 * SCALE
 
@@ -279,7 +284,10 @@ function TreeView:on_mouse_moved(x, y, dx, dy)
       -- Only start dragging after a meaningful movement threshold
       if math.abs(x - self.dnd_start_x) > 5 or math.abs(y - self.dnd_start_y) > 5 then
         self.is_dragging = true
+        core.redraw = true
       end
+    else
+      core.redraw = true
     end
   else
     self.dnd_item = nil
@@ -348,7 +356,7 @@ command.add(nil, {
     -- get_children() recursively collects all views in the node tree
     local views = core.root_view.root_node:get_children()
     for _, view in ipairs(views) do
-      if view:is(TreeView) then
+      if is_treeview(view) then
         core.set_active_view(view)
         return
       end
@@ -546,9 +554,9 @@ local RootView = require "core.rootview"
 local orig_root_mousereleased = RootView.on_mouse_released
 function RootView:on_mouse_released(button, x, y, clicks)
   if button == "left" then
-    local ag = rawget(_G, "AG_INSTANCE")
+    local ag = rawget(_G, "AG_INSTANCE") or rawget(_G, "_ag_instance")
     for _, view in ipairs(core.root_view.root_node:get_children()) do
-      if view:is(TreeView) and view.is_dragging and view.dnd_item then
+      if is_treeview(view) and view.is_dragging and view.dnd_item then
         if ag and ag.accept_treeview_drop then
           local drop_items = {}
           if view.selected_items and view.dnd_item.abs_filename and view.selected_items[view.dnd_item.abs_filename] then
@@ -575,7 +583,7 @@ function RootView:on_mouse_released(button, x, y, clicks)
   end
   if button == "left" then
     for _, view in ipairs(core.root_view.root_node:get_children()) do
-      if view:is(TreeView) then
+      if is_treeview(view) then
         view.mouse_held = false
         view.dnd_item = nil
         view.is_dragging = false
@@ -589,7 +597,7 @@ local orig_root_mouseleft = RootView.on_mouse_left
 function RootView:on_mouse_left()
   if orig_root_mouseleft then orig_root_mouseleft(self) end
   for _, view in ipairs(core.root_view.root_node:get_children()) do
-    if view:is(TreeView) then
+    if is_treeview(view) then
       view.mouse_held = false
       view.dnd_item = nil
       view.is_dragging = false
