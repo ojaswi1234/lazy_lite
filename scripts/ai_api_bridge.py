@@ -2171,7 +2171,7 @@ def _resolve_thread_model(conn, thread_id: str, msgs: Optional[list] = None) -> 
                     return info
     return {}
 
-def clean_prompt_text(text: str) -> str:
+def clean_prompt_text(text: str, strip_attachments: bool = False) -> str:
     if not isinstance(text, str): return ""
     text = re.sub(r'\[IDE:[^\]]*\]\s*', '', text)
     text = re.sub(r'\[LITE-XL AGENTIC HOST:[\s\S]*?confirm cleanly to the user\.\]\s*', '', text)
@@ -2180,6 +2180,8 @@ def clean_prompt_text(text: str) -> str:
     text = re.sub(r'\[READ-ONLY MODE:[\s\S]*?\]\s*', '', text)
     text = re.sub(r'\[SYSTEM CONTEXT:[\s\S]*?\]\s*', '', text)
     text = re.sub(r'\[Read this pasted text from file: [^\]]+\]\s*', '', text)
+    if strip_attachments:
+        text = re.sub(r'\[ATTACHED FILES & FOLDERS CONTEXT\][\s\S]*?\[/ATTACHED FILES & FOLDERS CONTEXT\]\s*', '[Attached files/folders context previously shared]\n', text)
     return text.strip()
 
 
@@ -2287,7 +2289,7 @@ def compact_messages_for_llm(raw_msgs: list, provider: str = "", max_messages: O
             a_txt = ""
             for m in ot:
                 if getattr(m, "type", "") == "human" and not h_txt:
-                    h_txt = clean_prompt_text(_msg_content_to_text(getattr(m, "content", "")))
+                    h_txt = clean_prompt_text(_msg_content_to_text(getattr(m, "content", "")), strip_attachments=True)
                 elif getattr(m, "type", "") == "ai" and not getattr(m, "tool_calls", None):
                     c = _msg_content_to_text(getattr(m, "content", "")).strip()
                     if c:
@@ -2314,7 +2316,7 @@ def compact_messages_for_llm(raw_msgs: list, provider: str = "", max_messages: O
         for m in pt:
             mt = getattr(m, "type", "")
             if mt == "human" and not h_text:
-                h_text = clean_prompt_text(_msg_content_to_text(getattr(m, "content", "")))
+                h_text = clean_prompt_text(_msg_content_to_text(getattr(m, "content", "")), strip_attachments=True)
             elif mt == "ai":
                 tcs = getattr(m, "tool_calls", None) or []
                 for tc in tcs:
@@ -4405,6 +4407,9 @@ def main():
         try:
             with open(args.prompt_file, "r", encoding="utf-8", errors="replace") as pf:
                 args.prompt = pf.read()
+            if os.path.basename(args.prompt_file).startswith("prompt_"):
+                try: os.remove(args.prompt_file)
+                except Exception: pass
         except Exception as e:
             sys.stderr.write(f"Failed to read --prompt-file: {e}\n")
             sys.exit(1)

@@ -200,8 +200,18 @@ function RootView:on_mouse_released(button, x, y, ...)
   if self.dragged_node then
     if button == "left" then
       if self.dragged_node.dragging then
-        local node = self.root_node:get_child_overlapping_point(self.mouse.x, self.mouse.y)
         local dragged_node = self.dragged_node.node
+        local view = dragged_node and dragged_node.views and dragged_node.views[self.dragged_node.idx]
+        local ag = rawget(_G, "AG_INSTANCE")
+        if view and ag and ag.accept_tab_drop and ag:accept_tab_drop(view, self.mouse.x, self.mouse.y, false) then
+          self:set_show_overlay(self.drag_overlay, false)
+          self:set_show_overlay(self.drag_overlay_tab, false)
+          core.request_cursor("arrow")
+          self.dragged_node = nil
+          core.redraw = true
+          return
+        end
+        local node = self.root_node:get_child_overlapping_point(self.mouse.x, self.mouse.y)
 
         if node and not node.locked
            -- don't do anything if dragging onto own node, with only one view
@@ -441,6 +451,13 @@ end
 
 function RootView:update_drag_overlay()
   if not (self.dragged_node and self.dragged_node.dragging) then return end
+  local ag = rawget(_G, "AG_INSTANCE")
+  local view = self.dragged_node.node and self.dragged_node.node.views and self.dragged_node.node.views[self.dragged_node.idx]
+  if view and ag and ag.accept_tab_drop and ag:accept_tab_drop(view, self.mouse.x, self.mouse.y, true) then
+    self:set_show_overlay(self.drag_overlay, false)
+    self:set_show_overlay(self.drag_overlay_tab, false)
+    return
+  end
   local over = self.root_node:get_child_overlapping_point(self.mouse.x, self.mouse.y)
   if over and not over.locked then
     local _, _, _, tab_h = over:get_scroll_button_rect(1)

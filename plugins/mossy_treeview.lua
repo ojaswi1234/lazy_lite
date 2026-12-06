@@ -187,12 +187,35 @@ function TreeView:draw()
   core.pop_clip_rect()
 
   if self.is_dragging and self.dnd_item then
-    local ifont2 = style.icon_font or style.font
-    local icon_str2 = icons.get(self.dnd_item.name, self.dnd_item.type == "dir", false)
-    local mx2, my2 = core.root_view.mouse.x, core.root_view.mouse.y
-    local c_alpha = _COLOR_CACHE_1
-    renderer.draw_text(ifont2, icon_str2, mx2 + 10, my2 + 10, c_alpha)
-    renderer.draw_text(style.font, self.dnd_item.name, mx2 + 10 + ifont2:get_width(icon_str2) + 4, my2 + 10, c_alpha)
+    local drag_item = self.dnd_item
+    local multi_cnt = 0
+    if self.selected_items and drag_item.abs_filename and self.selected_items[drag_item.abs_filename] then
+      for _ in pairs(self.selected_items) do multi_cnt = multi_cnt + 1 end
+    end
+    local label = drag_item.name .. (drag_item.type == "dir" and "/" or "")
+    if multi_cnt > 1 then
+      label = label .. string.format(" (+%d)", multi_cnt - 1)
+    end
+    core.root_view:defer_draw(function()
+      local ifont2 = style.icon_font or style.font
+      local icon_str2 = icons.get(drag_item.name, drag_item.type == "dir", false)
+      local mx2, my2 = core.root_view.mouse.x, core.root_view.mouse.y
+      local icon_w2 = ifont2:get_width(icon_str2)
+      local text_w2 = style.font:get_width(label)
+      local pad_x, pad_y = 8 * SCALE, 4 * SCALE
+      local box_w = icon_w2 + 6 * SCALE + text_w2 + pad_x * 2
+      local box_h = math.max(ifont2:get_height(), style.font:get_height()) + pad_y * 2
+      local bx, by = mx2 + 12 * SCALE, my2 + 12 * SCALE
+      local bg_pill = (style.mossy and style.mossy.active_row) or style.background2 or { 35, 42, 40, 235 }
+      local bd_pill = style.accent or { 120, 200, 150, 255 }
+      renderer.draw_rect(bx, by, box_w, box_h, { bg_pill[1], bg_pill[2], bg_pill[3], 235 })
+      renderer.draw_rect(bx, by, box_w, 1, bd_pill)
+      renderer.draw_rect(bx, by + box_h - 1, box_w, 1, bd_pill)
+      renderer.draw_rect(bx, by, 1, box_h, bd_pill)
+      renderer.draw_rect(bx + box_w - 1, by, 1, box_h, bd_pill)
+      renderer.draw_text(ifont2, icon_str2, bx + pad_x, by + math.floor((box_h - ifont2:get_height()) / 2), bd_pill)
+      renderer.draw_text(style.font, label, bx + pad_x + icon_w2 + 6 * SCALE, by + math.floor((box_h - style.font:get_height()) / 2), style.text or _COLOR_CACHE_1)
+    end)
   end
 end
 local orig_on_mouse_pressed = TreeView.on_mouse_pressed
@@ -522,6 +545,30 @@ end
 local RootView = require "core.rootview"
 local orig_root_mousereleased = RootView.on_mouse_released
 function RootView:on_mouse_released(button, x, y, clicks)
+  if button == "left" then
+    local ag = rawget(_G, "AG_INSTANCE")
+    for _, view in ipairs(core.root_view.root_node:get_children()) do
+      if view:is(TreeView) and view.is_dragging and view.dnd_item then
+        if ag and ag.accept_treeview_drop then
+          local drop_items = {}
+          if view.selected_items and view.dnd_item.abs_filename and view.selected_items[view.dnd_item.abs_filename] then
+            for _, it in pairs(view.selected_items) do
+              table.insert(drop_items, it)
+            end
+          end
+          if #drop_items == 0 then
+            table.insert(drop_items, view.dnd_item)
+          end
+          if ag:accept_treeview_drop(drop_items, x, y) then
+            view.mouse_held = false
+            view.dnd_item = nil
+            view.is_dragging = false
+            return true
+          end
+        end
+      end
+    end
+  end
   local res
   if orig_root_mousereleased then
     res = orig_root_mousereleased(self, button, x, y, clicks)

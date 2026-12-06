@@ -931,6 +931,294 @@ local function get_mention_suggestions(query)
   return results
 end
 
+local DND_SKIP_DIRS = {
+  [".git"] = true, ["node_modules"] = true, ["__pycache__"] = true,
+  [".venv"] = true, ["venv"] = true, ["dist"] = true, ["build"] = true,
+  [".next"] = true, [".nuxt"] = true, ["target"] = true,
+  [".pytest_cache"] = true, [".mypy_cache"] = true, [".terraform"] = true,
+  [".idea"] = true, [".vscode"] = true,
+}
+
+local function normalize_clean_path(raw)
+  if type(raw) ~= "string" then return "" end
+  local p = raw:match("^%s*(.-)%s*$")
+  -- Strip paired surrounding quotes (e.g. Windows "Copy as path")
+  if (#p >= 2) and ((p:sub(1, 1) == '"' and p:sub(-1) == '"') or (p:sub(1, 1) == "'" and p:sub(-1) == "'")) then
+    p = p:sub(2, -2)
+  end
+  if p:match("^file:///") then
+    p = p:gsub("^file:///", ""):gsub("%%20", " ")
+  end
+  if PLATFORM == "Windows" then
+    p = p:gsub("/", "\\")
+    if #p > 3 then p = p:gsub("[\\/]+$", "") end
+  else
+    p = p:gsub("\\", "/")
+    if #p > 1 then p = p:gsub("/+$", "") end
+  end
+  return p
+end
+
+local function normalize_display_path(abs_path)
+  local p = normalize_clean_path(abs_path)
+  local ws = core.project_dir and normalize_clean_path(core.project_dir) or nil
+  if ws and ws ~= "" then
+    local ws_prefix = ws .. PATHSEP
+    if PLATFORM == "Windows" then
+      if p:lower():sub(1, #ws_prefix) == ws_prefix:lower() then
+        return p:sub(#ws_prefix + 1):gsub("\\", "/"), p
+      elseif p:lower() == ws:lower() then
+        return ".", p
+      end
+    else
+      if p:sub(1, #ws_prefix) == ws_prefix then
+        return p:sub(#ws_prefix + 1), p
+      elseif p == ws then
+        return ".", p
+      end
+    end
+  end
+  return p:gsub("\\", "/"), p
+end
+
+-- Level-order (BFS) budgeted folder tree algorithm so siblings at shallow depths
+-- are never starved by a single deep subdirectory.
+local function generate_bfs_folder_tree(abs_dir, opts)
+  opts = opts or {}
+  local max_depth = opts.max_depth or 6
+  local max_nodes = opts.max_nodes or 180
+  local max_per_dir = opts.max_children_per_dir or 60
+  local clean_root = normalize_clean_path(abs_dir)
+  local root_name = clean_root:match("([^\\/]+)$") or clean_root
+  local root_node = {
+    name = root_name,
+    path = clean_root,
+    is_dir = true,
+    children = {},
+    omitted = 0,
+  }
+
+  local queue = { { node = root_node, depth = 0 } }
+  local q_head = 1
+  local shown_nodes = 0
+  local total_dirs = 0
+  local total_files = 0
+  local truncated = false
+
+  while q_head <= #queue do
+    local cur = queue[q_head]
+    q_head = q_head + 1
+    local parent = cur.node
+
+    if cur.depth < max_depth and shown_nodes < max_nodes then
+      local entries = system.list_dir(parent.path) or {}
+      local dirs, files = {}, {}
+      for _, name in ipairs(entries) do
+        if name ~= "." and name ~= ".." then
+          local full = parent.path .. PATHSEP .. name
+          local info = system.get_file_info(full)
+          if info then
+            if info.type == "dir" then
+              if not DND_SKIP_DIRS[name] then
+                table.insert(dirs, { name = name, path = full, is_dir = true, children = {}, omitted = 0 })
+              end
+            else
+              table.insert(files, { name = name, path = full, is_dir = false, size = info.size or 0 })
+            end
+          end
+        end
+      end
+
+      table.sort(dirs, function(a, b) return a.name:lower() < b.name:lower() end)
+      table.sort(files, function(a, b) return a.name:lower() < b.name:lower() end)
+
+      local ordered = {}
+      for _, d in ipairs(dirs) do table.insert(ordered, d) end
+      for _, f in ipairs(files) do table.insert(ordered, f) end
+
+      local added_here = 0
+      for idx, child in ipairs(ordered) do
+        if shown_nodes >= max_nodes or added_here >= max_per_dir then
+          parent.omitted = (#ordered - idx + 1)
+          truncated = true
+          break
+        end
+        table.insert(parent.children, child)
+        shown_nodes = shown_nodes + 1
+        added_here = added_here + 1
+        if child.is_dir then
+          total_dirs = total_dirs + 1
+          table.insert(queue, { node = child, depth = cur.depth + 1 })
+        else
+          total_files = total_files + 1
+        end
+      end
+    elseif cur.depth >= max_depth then
+      local entries = system.list_dir(parent.path)
+      if entries and #entries > 0 then
+        parent.omitted = #entries
+        truncated = true
+      end
+    end
+  end
+
+  local lines = { root_name .. "/" }
+  local function render_children(node, prefix)
+    local children = node.children or {}
+    local n = #children
+    local has_omitted = (node.omitted or 0) > 0
+    for i, child in ipairs(children) do
+      local is_last = (i == n) and (not has_omitted)
+      local branch = is_last and "└── " or "├── "
+      local next_prefix = prefix .. (is_last and "    " or "│   ")
+      if child.is_dir then
+        table.insert(lines, prefix .. branch .. child.name .. "/")
+        render_children(child, next_prefix)
+      else
+        local sz_str = ""
+        if child.size and child.size >= 1024 then
+          sz_str = string.format(" (%.1f KB)", child.size / 1024)
+        elseif child.size then
+          sz_str = string.format(" (%d B)", child.size)
+        end
+        table.insert(lines, prefix .. branch .. child.name .. sz_str)
+      end
+    end
+    if has_omitted then
+      table.insert(lines, prefix .. string.format("└── ... (+%d more entries)", node.omitted))
+    end
+  end
+  render_children(root_node, "")
+
+  return {
+    tree_text = table.concat(lines, "\n"),
+    total_dirs = total_dirs,
+    total_files = total_files,
+    shown_nodes = shown_nodes,
+    truncated = truncated,
+  }
+end
+
+local function read_attached_file_preview(abs_path, max_bytes)
+  max_bytes = max_bytes or 10000
+  local info = system.get_file_info(abs_path)
+  if not info or info.type == "dir" then return nil, "dir_or_missing", 0 end
+  local f = io.open(abs_path, "rb")
+  if not f then return nil, "unreadable", info.size or 0 end
+  local raw = f:read(max_bytes + 1)
+  f:close()
+  if not raw then return "", "ok", 0 end
+  if raw:sub(1, 512):find("%z") then
+    return nil, "binary", info.size or #raw
+  end
+  local clipped = false
+  if #raw > max_bytes then
+    raw = raw:sub(1, max_bytes)
+    clipped = true
+  end
+  return raw, clipped and "truncated" or "ok", info.size or #raw
+end
+
+local function build_attached_context_block(items, prompt_text)
+  local list = {}
+  local seen = {}
+  for _, it in ipairs(items or {}) do
+    local key = it.path and it.path:lower() or ("buf:" .. tostring(it.name))
+    if not seen[key] then
+      seen[key] = true
+      table.insert(list, it)
+    end
+  end
+
+  -- Also expand explicit @folder/ or @path mentions typed in the prompt
+  if type(prompt_text) == "string" and prompt_text:find("@") then
+    local ws = core.project_dir and normalize_clean_path(core.project_dir) or nil
+    for token in prompt_text:gmatch("@([^%s]+)") do
+      local clean_tok = token:gsub("[,;:%)%]]+$", ""):gsub("^[/\\]+", "")
+      if clean_tok ~= "" and not clean_tok:match("^pasted_text[%w_%-%.]+%.txt$") then
+        local cand = normalize_clean_path(clean_tok)
+        local info = system.get_file_info(cand)
+        if not info and ws then
+          cand = normalize_clean_path(ws .. PATHSEP .. clean_tok)
+          info = system.get_file_info(cand)
+        end
+        if info then
+          local key = cand:lower()
+          if not seen[key] then
+            seen[key] = true
+            local disp, abs_p = normalize_display_path(cand)
+            local base_nm = abs_p:match("([^\\/]+)$") or disp
+            if info.type == "dir" then
+              table.insert(list, { kind = "dir", path = abs_p, display_path = disp, name = base_nm .. "/", source = "mention" })
+            else
+              table.insert(list, { kind = "file", path = abs_p, display_path = disp, name = base_nm, source = "mention" })
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if #list == 0 then return nil, nil end
+
+  local summary_labels = {}
+  local sections = {
+    "[ATTACHED FILES & FOLDERS CONTEXT]",
+    "The user attached the following workspace items directly into the prompt:",
+  }
+  local inline_budget = 28000
+  local used_inline = 0
+
+  for _, it in ipairs(list) do
+    local disp = it.display_path or it.name or ""
+    if it.kind == "dir" then
+      table.insert(summary_labels, "📁 " .. (it.name or disp))
+      local tree_res = generate_bfs_folder_tree(it.path, { max_depth = 6, max_nodes = 180 })
+      table.insert(sections, string.format(
+        "\n--- FOLDER: %s (Absolute: %s | %d subfolders, %d files shown%s) ---\n```text\n%s\n```",
+        disp, it.path, tree_res.total_dirs, tree_res.total_files,
+        tree_res.truncated and ", BFS-capped" or "",
+        tree_res.tree_text
+      ))
+    elseif it.kind == "buffer" then
+      table.insert(summary_labels, "🔖 " .. (it.name or "untitled"))
+      local content = tostring(it.content or "")
+      local cap = math.min(10000, math.max(1000, inline_budget - used_inline))
+      if #content > cap then
+        content = content:sub(1, cap) .. "\n... [truncated]"
+      end
+      used_inline = used_inline + #content
+      table.insert(sections, string.format(
+        "\n--- OPEN EDITOR TAB BUFFER: %s (unsaved/in-memory) ---\n```\n%s\n```",
+        it.name or "untitled", content
+      ))
+    else
+      table.insert(summary_labels, (it.source == "tab" and "🔖 " or "📄 ") .. (it.name or disp))
+      local remaining = inline_budget - used_inline
+      if remaining > 600 then
+        local content, status, sz = read_attached_file_preview(it.path, math.min(10000, remaining))
+        if status == "binary" then
+          table.insert(sections, string.format("\n--- FILE: %s (Absolute: %s | Binary, %d bytes) ---", disp, it.path, sz))
+        elseif content then
+          used_inline = used_inline + #content
+          local trunc_note = (status == "truncated") and string.format(" [preview of %d bytes — use read_file for remainder]", sz) or ""
+          table.insert(sections, string.format(
+            "\n--- FILE: %s (Absolute: %s%s) ---\n```\n%s\n```",
+            disp, it.path, trunc_note, content
+          ))
+        else
+          table.insert(sections, string.format("\n--- FILE: %s (Absolute: %s) ---", disp, it.path))
+        end
+      else
+        table.insert(sections, string.format("\n--- FILE: %s (Absolute: %s — use read_file to inspect) ---", disp, it.path))
+      end
+    end
+  end
+
+  table.insert(sections, "[/ATTACHED FILES & FOLDERS CONTEXT]")
+  return table.concat(sections, "\n"), "📎 Attached: " .. table.concat(summary_labels, ", ")
+end
+
 
 
 -- Cached typography fonts for markdown rendering
@@ -1676,6 +1964,12 @@ function AGView:new()
   self.hover_btn = nil
   self.hover_send = false
   self.hover_attach = false
+  self.hover_attach_chip_idx = nil
+  self.hover_attach_chip_del_idx = nil
+  self._attach_chip_rects = {}
+  self._attach_chip_del_rects = {}
+  self._drop_flash_until = 0
+  self._dnd_hover = nil
   self.tick = 0
   self.enable_tools = true
   self:_add_chat()
@@ -1832,6 +2126,7 @@ function AGView:_add_chat()
     _ai_displayed_chars = 0,
     mention_suggestions = nil,
     mention_idx = 1,
+    attached_items = {},
     scroll_to_bottom = true,
     message_queue = {},
     history = { { input = "", cursor = 0 } },
@@ -2268,14 +2563,21 @@ function AGView:_stop_tab(tab, stop_note)
   self:_record_tab_turn(tab, tab._last_user_prompt, tab._ai_buf)
 end
 
-function AGView:_enqueue_message(tab, prompt_text)
-  if not tab or not prompt_text or prompt_text == "" then return end
+function AGView:_enqueue_message(tab, prompt_text, attached_items)
+  if not tab then return end
+  local has_att = attached_items and #attached_items > 0
+  if (not prompt_text or prompt_text == "") and not has_att then return end
   tab.message_queue = tab.message_queue or {}
   local q_id = (rawget(_G, "_ag_queue_counter") or 0) + 1
   rawset(_G, "_ag_queue_counter", q_id)
+  local copied_att = {}
+  for _, it in ipairs(attached_items or {}) do
+    table.insert(copied_att, it)
+  end
   table.insert(tab.message_queue, {
     id = q_id,
-    text = prompt_text,
+    text = (prompt_text and prompt_text ~= "") and prompt_text or "Analyze the attached files/folders.",
+    attached_items = copied_att,
     queued_at = os.time(),
   })
   core.log("[Aether] Message queued (#%d) — will run when current task finishes.", #tab.message_queue)
@@ -2290,8 +2592,10 @@ function AGView:_remove_queued_message(tab, idx)
   core.redraw = true
 end
 
-function AGView:_submit_on_tab(tab, prompt_text, is_auto_continuation)
-  if not tab or not prompt_text or prompt_text == "" then return end
+function AGView:_submit_on_tab(tab, prompt_text, is_auto_continuation, attached_items)
+  if not tab then return end
+  local has_att = attached_items and #attached_items > 0
+  if (not prompt_text or prompt_text == "") and not has_att then return end
   local target_idx = nil
   for i, c in ipairs(self.chats or {}) do
     if c == tab then
@@ -2302,6 +2606,9 @@ function AGView:_submit_on_tab(tab, prompt_text, is_auto_continuation)
   if not target_idx then return end
   local prev_idx = self.active_idx
   self.active_idx = target_idx
+  if has_att then
+    tab.attached_items = attached_items
+  end
   local ok, err = pcall(function()
     self:submit(prompt_text, is_auto_continuation)
   end)
@@ -2320,7 +2627,7 @@ function AGView:_run_queued_now(tab, idx)
     self:_stop_tab(tab, "\n\n*[Interrupted to run queued message]*")
   end
   tab.stopped_by_user = nil
-  self:_submit_on_tab(tab, item.text, false)
+  self:_submit_on_tab(tab, item.text, false, item.attached_items)
   core.redraw = true
 end
 
@@ -2378,6 +2685,7 @@ function AGView:submit(prompt, is_auto_continuation)
     self:state().status = "idle"
     self:state().cid = nil
     self:state().message_queue = {}
+    self:state().attached_items = {}
     self.active_skill = nil
     os.remove(USERDIR .. PATHSEP .. "scripts/.team_config.json")
     core.redraw = true
@@ -2608,6 +2916,12 @@ function AGView:submit(prompt, is_auto_continuation)
     return
   end
 
+  -- Snapshot and clear pending composer attachments for this turn
+  local pending_attachments = {}
+  for _, it in ipairs(self:state().attached_items or {}) do
+    table.insert(pending_attachments, it)
+  end
+
   -- If AI is already running: send HITL approvals to stdin, otherwise enqueue message for after completion
   local cur_tab = self:state()
   if (cur_tab.status == "running" or cur_tab.process ~= nil) and not is_auto_continuation then
@@ -2621,12 +2935,17 @@ function AGView:submit(prompt, is_auto_continuation)
       core.redraw = true
       return
     end
-    self:_enqueue_message(cur_tab, prompt_text)
+    cur_tab.attached_items = {}
+    self:_enqueue_message(cur_tab, prompt_text, pending_attachments)
     return
   end
 
-  -- Add user message to chat
-  self:_add_session("user", prompt_text)
+  cur_tab.attached_items = {}
+  local attach_ctx_block, attach_ui_summary = build_attached_context_block(pending_attachments, prompt_text)
+
+  -- Add user message to chat (compact attachment line in UI bubble)
+  local display_user_msg = attach_ui_summary and (attach_ui_summary .. "\n" .. prompt_text) or prompt_text
+  self:_add_session("user", display_user_msg)
 
   -- Generate a unique thread ID if this is a new conversation
   if not self:state().cid then
@@ -2646,6 +2965,10 @@ function AGView:submit(prompt, is_auto_continuation)
     local fp = (tmp_dir .. PATHSEP .. f):gsub("\\", "/")
     return string.format(" [Read this pasted text from file: %s] ", fp)
   end)
+
+  if attach_ctx_block then
+    expanded_prompt = expanded_prompt .. "\n\n" .. attach_ctx_block
+  end
 
   local fname = nil
   local av = core.active_view
@@ -3130,7 +3453,7 @@ function AGView:update()
   local dest = self.visible and self.target_size or 0
   self:move_towards(self.size, "x", dest, nil, "antigravity")
 
-  if self.voice_active then
+  if self.voice_active or (self._drop_flash_until and system.get_time() <= self._drop_flash_until + 0.05) or self:_active_drag_info() then
     core.redraw = true
   end
 
@@ -3481,7 +3804,7 @@ function AGView:update()
         if not tab.stopped_by_user and tab.message_queue and #tab.message_queue > 0 then
           local next_q = table.remove(tab.message_queue, 1)
           tab.autopilot_turns = 0
-          self:_submit_on_tab(tab, next_q.text, false)
+          self:_submit_on_tab(tab, next_q.text, false, next_q.attached_items)
           core.redraw = true
         elseif not tab.stopped_by_user and not (tab._err_buf and (tab._err_buf:find("429") or tab._err_buf:find("quota") or tab._err_buf:find("rate_limit"))) then
           local full_text = (tab._ai_buf or ""):lower()
@@ -3553,7 +3876,7 @@ function AGView:update()
       local next_q = table.remove(tab.message_queue, 1)
       tab.pending_completion_check = nil
       tab.autopilot_turns = 0
-      self:_submit_on_tab(tab, next_q.text, false)
+      self:_submit_on_tab(tab, next_q.text, false, next_q.attached_items)
       core.redraw = true
     end
   end
@@ -4715,22 +5038,63 @@ function AGView:draw()
   local max_text_h = 160 * SCALE - 30 * SCALE
   text_h = math.max(min_text_h, math.min(max_text_h, text_h))
   
+  local small_q_font = style.small_font
+  if not small_q_font then
+    small_q_font = style.font:copy(12 * SCALE)
+    style.small_font = small_q_font
+  end
+
+  local att_list = st.attached_items or {}
+  self._attach_chip_rects = {}
+  self._attach_chip_del_rects = {}
+  local chip_font = small_q_font
+  local chip_h = 22 * SCALE
+  local chip_gap_x = 5 * SCALE
+  local chip_gap_y = 4 * SCALE
+  local chip_pad_x = 7 * SCALE
+  local chip_del_w = 14 * SCALE
+  local chip_rows_layout = {}
+  local chips_h = 0
+
+  if #att_list > 0 then
+    local cur_row = {}
+    local row_w = 0
+    local max_row_w = math.max(80 * SCALE, inp_w - 2 * c_pad)
+    for ai, item in ipairs(att_list) do
+      local icon_lbl = (item.kind == "dir") and "📁 " or ((item.source == "tab" or item.kind == "buffer") and "🔖 " or "📄 ")
+      local suffix = (item.kind == "dir" and item.file_count) and string.format(" (%d)", item.file_count) or ""
+      local max_name_w = math.max(50 * SCALE, max_row_w - 48 * SCALE)
+      local raw_nm = (item.name or "item") .. suffix
+      local disp_nm = truncate_text(chip_font, icon_lbl .. raw_nm, max_name_w)
+      local cw = chip_pad_x + chip_font:get_width(disp_nm) + 4 * SCALE + chip_del_w + 4 * SCALE
+      cw = math.min(max_row_w, cw)
+      if #cur_row > 0 and (row_w + chip_gap_x + cw) > max_row_w then
+        table.insert(chip_rows_layout, cur_row)
+        cur_row = {}
+        row_w = 0
+      end
+      table.insert(cur_row, { idx = ai, item = item, label = disp_nm, w = cw })
+      row_w = row_w + ((#cur_row > 1) and chip_gap_x or 0) + cw
+    end
+    if #cur_row > 0 then
+      table.insert(chip_rows_layout, cur_row)
+    end
+    local vis_chip_rows = math.min(#chip_rows_layout, 3)
+    chips_h = vis_chip_rows * chip_h + math.max(0, vis_chip_rows - 1) * chip_gap_y + 8 * SCALE
+  end
+
   local action_row_h = 28 * SCALE
-  local input_h = text_h + action_row_h + 2 * c_pad
+  local input_h = chips_h + text_h + action_row_h + 2 * c_pad
   local composer_bottom = y + h - pad
   local inp_x = x + pad
   local inp_y = composer_bottom - input_h
+  self._composer_rect = { x = inp_x, y = inp_y, w = inp_w, h = input_h }
 
   -- Message Queue Strip (drawn right above the composer when messages are waiting)
   self._queue_run_rects = {}
   self._queue_del_rects = {}
   local q_list = st.message_queue or {}
   local q_total_h = 0
-  local small_q_font = style.small_font
-  if not small_q_font then
-    small_q_font = style.font:copy(12 * SCALE)
-    style.small_font = small_q_font
-  end
   if #q_list > 0 then
     local q_max_vis = math.min(#q_list, 4)
     local q_row_h   = 24 * SCALE
@@ -4811,8 +5175,18 @@ function AGView:draw()
   -- Restrict chat history rendering to stop above the queue strip / composer
   local chat_bot = inp_y - (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) - pad
 
-  -- Draw glowing border if running
-  if is_running then
+  local drag_hover = self:_active_drag_info()
+  local flash_active = (self._drop_flash_until or 0) > system.get_time()
+
+  -- Draw glowing border if running, dragging over AI sidebar, or just dropped
+  if drag_hover or flash_active then
+    local pulse = (math.sin(self.tick / 10) + 1) / 2
+    local g_rad = (drag_hover and 4 or 3) * SCALE
+    local g_alpha = flash_active and 120 or math.floor(70 + 70 * pulse)
+    renderer.draw_rect(inp_x - g_rad, inp_y - g_rad, inp_w + 2*g_rad, input_h + 2*g_rad,
+      { P.fg_accent[1], P.fg_accent[2], P.fg_accent[3], g_alpha })
+    renderer.draw_rect(inp_x - 2, inp_y - 2, inp_w + 4, input_h + 4, P.fg_accent)
+  elseif is_running then
     local pulse = (math.sin(self.tick / 15) + 1) / 2 -- 0 to 1
     local g_alpha = math.floor(30 + 50 * pulse)
     local g_rad = 3 * SCALE
@@ -4825,10 +5199,50 @@ function AGView:draw()
 
   -- Composer Background
   renderer.draw_rect(inp_x, inp_y, inp_w, input_h, P.bg_input)
+  if drag_hover then
+    renderer.draw_rect(inp_x, inp_y, inp_w, input_h, { P.fg_accent[1], P.fg_accent[2], P.fg_accent[3], 24 })
+    -- Dashed accent corners + floating drop banner right above composer
+    local banner_h = 26 * SCALE
+    local banner_y = inp_y - (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) - banner_h - 6 * SCALE
+    local banner_txt = string.format("📥 Drop %s \"%s\" to attach%s",
+      drag_hover.kind_label or "item",
+      truncate_text(chip_font, drag_hover.label or "item", math.max(60 * SCALE, inp_w - 175 * SCALE)),
+      drag_hover.is_dir and " (folder tree + path)" or " (path + contents)")
+    renderer.draw_rect(inp_x, banner_y, inp_w, banner_h, P.bg_btn_hl)
+    draw_rect_outline(inp_x, banner_y, inp_w, banner_h, P.fg_accent)
+    draw_text_emoji(chip_font, banner_txt, inp_x + 10 * SCALE, banner_y + math.floor((banner_h - chip_font:get_height()) / 2), P.fg_accent)
+  end
 
+  -- Render Attached Files / Folders / Tabs Chips Strip inside top of Composer
+  if chips_h > 0 then
+    local cy_chip = inp_y + c_pad
+    local vis_rows = math.min(#chip_rows_layout, 3)
+    for r_i = 1, vis_rows do
+      local cx_chip = inp_x + c_pad
+      for _, cd in ipairs(chip_rows_layout[r_i]) do
+        local is_dir = (cd.item.kind == "dir")
+        local is_hov = (self.hover_attach_chip_idx == cd.idx)
+        local is_del_hov = (self.hover_attach_chip_del_idx == cd.idx)
+        local c_bg = is_hov and P.bg_btn_hl or (is_dir and { 40, 62, 52, 235 } or P.bg_btn)
+        local c_bd = (is_hov or is_dir) and P.fg_accent or P.border
+        renderer.draw_rect(cx_chip, cy_chip, cd.w, chip_h, c_bg)
+        draw_rect_outline(cx_chip, cy_chip, cd.w, chip_h, c_bd)
+        draw_text_emoji(chip_font, cd.label, cx_chip + chip_pad_x, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_dir and P.fg_accent or P.fg)
+        local del_x = cx_chip + cd.w - chip_del_w - 3 * SCALE
+        renderer.draw_text(chip_font, "×", del_x + 2 * SCALE, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_del_hov and { common.color "#FB4934" } or P.fg_muted)
+        table.insert(self._attach_chip_rects, { idx = cd.idx, item = cd.item, x = cx_chip, y = cy_chip, w = cd.w - chip_del_w - 4 * SCALE, h = chip_h })
+        table.insert(self._attach_chip_del_rects, { idx = cd.idx, x = del_x, y = cy_chip, w = chip_del_w + 3 * SCALE, h = chip_h })
+        cx_chip = cx_chip + cd.w + chip_gap_x
+      end
+      cy_chip = cy_chip + chip_h + chip_gap_y
+    end
+    renderer.draw_rect(inp_x + c_pad, inp_y + chips_h - 3 * SCALE, inp_w - 2 * c_pad, 1, { P.border[1], P.border[2], P.border[3], 120 })
+  end
+
+  local text_box_y = inp_y + chips_h
   self._visual_lines = visual_lines
-  -- The actual text input area is just the top part of the composer
-  self._input_rect = { x = inp_x, y = inp_y, w = inp_w, h = text_h + c_pad, lh = lh }
+  -- The actual text input area starts cleanly below attached chips
+  self._input_rect = { x = inp_x, y = text_box_y, w = inp_w, h = text_h + c_pad, lh = lh }
 
   -- Multiline auto-scroll offset if lines exceed max_text_h
   local max_visible_lines = math.floor(max_text_h / lh)
@@ -4838,12 +5252,12 @@ function AGView:draw()
   end
   self._input_scroll_offset = input_scroll_offset
 
-  core.push_clip_rect(inp_x, inp_y, inp_w, text_h + c_pad)
+  core.push_clip_rect(inp_x, text_box_y, inp_w, text_h + c_pad)
   local sel_from, sel_to = get_selection_range(self:state())
-  local text_y_start = inp_y + c_pad
+  local text_y_start = text_box_y + c_pad
 
   if #raw_input == 0 then
-    local placeholder = self.voice_active and (self.voice_speaking and "🎙️ Hearing you... (Speak normally)" or "🎙️ Listening... (Speak normally, auto-submits on silence)") or (is_running and "Queue next message (Enter to queue)..." or "Ask anything...")
+    local placeholder = self.voice_active and (self.voice_speaking and "🎙️ Hearing you... (Speak normally)" or "🎙️ Listening... (Speak normally, auto-submits on silence)") or (is_running and "Queue next message (Enter to queue)..." or (#att_list > 0 and "Add instructions for attached items (Enter to send)..." or "Ask anything... (Drop files/folders/tabs or @)"))
     renderer.draw_text(font, placeholder, inp_x + c_pad, text_y_start, self.voice_active and { common.color "#E06C75" } or P.fg_muted)
     if core.active_view == self and math.floor(self.tick / 30) % 2 == 0 then
       renderer.draw_rect(inp_x + c_pad, text_y_start, 2 * SCALE, font:get_height(), P.fg_accent)
@@ -4866,7 +5280,7 @@ function AGView:draw()
             sel_w = font:get_width(" ")
           end
           local line_y = text_y_start + (l_idx - 1) * lh - input_scroll_offset
-          if line_y + lh >= inp_y and line_y <= inp_y + text_h + c_pad then
+          if line_y + lh >= text_box_y and line_y <= text_box_y + text_h + c_pad then
             renderer.draw_rect(x1, line_y, math.max(2 * SCALE, sel_w), lh, sel_color)
           end
         end
@@ -4875,12 +5289,12 @@ function AGView:draw()
 
     for l_idx, line_info in ipairs(visual_lines) do
       local line_y = text_y_start + (l_idx - 1) * lh - input_scroll_offset
-      if line_y + lh >= inp_y and line_y <= inp_y + text_h + c_pad then
+      if line_y + lh >= text_box_y and line_y <= text_box_y + text_h + c_pad then
         local l_str = line_info.text or ""
         if l_str:find("@") then
           local cur_x = inp_x + c_pad
           local last_pos = 1
-          for at_start, token, at_end in l_str:gmatch("()(@[%w_%-%.]+)()") do
+          for at_start, token, at_end in l_str:gmatch("()(@[%w_%-%.%/\\:]+)()") do
             if at_start > last_pos then
               local pre = l_str:sub(last_pos, at_start - 1)
               renderer.draw_text(font, pre, cur_x, line_y, P.fg)
@@ -4904,7 +5318,7 @@ function AGView:draw()
       local text_before_cursor = (cur_line_info.text or ""):sub(1, cur_col)
       local cursor_x = inp_x + c_pad + font:get_width(text_before_cursor)
       local cursor_y = text_y_start + (cur_line - 1) * lh - input_scroll_offset
-      if cursor_y >= inp_y - 2 * SCALE and cursor_y + font:get_height() <= inp_y + text_h + c_pad then
+      if cursor_y >= text_box_y - 2 * SCALE and cursor_y + font:get_height() <= text_box_y + text_h + c_pad then
         renderer.draw_rect(cursor_x, cursor_y, 2 * SCALE, font:get_height(), P.fg_accent)
       end
     end
@@ -4912,7 +5326,7 @@ function AGView:draw()
   core.pop_clip_rect()
 
   -- ── ACTION ROW (Inside Composer, Bottom) ──
-  local act_y = inp_y + text_h + c_pad
+  local act_y = inp_y + chips_h + text_h + c_pad
   local small_font = style.small_font
   if not small_font then
     small_font = style.font:copy(12 * SCALE)
@@ -6388,10 +6802,192 @@ function AGView:on_text_input(text)
   self:_push_history(before .. clean .. after, c + #clean)
 end
 
+function AGView:_point_in_dropzone(x, y)
+  if not self.visible or not self.size or self.size.x <= 24 * SCALE then return false end
+  if self.show_api_view or self.show_skills_modal or self.show_history_tree or self.show_usage_view then
+    return false
+  end
+  return x >= self.position.x and x <= self.position.x + self.size.x
+     and y >= self.position.y and y <= self.position.y + self.size.y
+end
+
+function AGView:_active_drag_info()
+  if not self.visible or not self.size or self.size.x <= 24 * SCALE then return nil end
+  if self.show_api_view or self.show_skills_modal or self.show_history_tree or self.show_usage_view then
+    return nil
+  end
+  local rv = core.root_view
+  if not rv or not rv.mouse then return nil end
+  local mx, my = rv.mouse.x, rv.mouse.y
+  if not self:_point_in_dropzone(mx, my) then return nil end
+
+  -- 1. Dragging an editor tab from tab bar ("recent tab section")
+  local dn = rv.dragged_node
+  if dn and dn.dragging and dn.node and dn.node.views then
+    local v = dn.node.views[dn.idx]
+    if v and v ~= self then
+      local nm = (v.doc and (v.doc.filename or v.doc.name)) or (v.get_name and v:get_name()) or v.name or "tab"
+      nm = nm:match("([^\\/]+)$") or nm
+      return { kind_label = "Tab", label = nm, is_dir = false }
+    end
+  end
+
+  -- 2. Dragging file/folder from TreeView Explorer
+  if rv.root_node then
+    for _, v in ipairs(rv.root_node:get_children()) do
+      if v.is_dragging and v.dnd_item then
+        local it = v.dnd_item
+        local is_d = (it.type == "dir")
+        return { kind_label = is_d and "Folder" or "File", label = it.name or "item", is_dir = is_d }
+      end
+    end
+  end
+  return nil
+end
+
+function AGView:attach_path(raw_path, source, extra)
+  local st = self:state()
+  st.attached_items = st.attached_items or {}
+  local clean = normalize_clean_path(raw_path)
+  if clean == "" then return false end
+  local info = system.get_file_info(clean)
+  if not info then return false end
+
+  local disp, abs_p = normalize_display_path(clean)
+  local key = abs_p:lower()
+  for _, existing in ipairs(st.attached_items) do
+    if existing.path and existing.path:lower() == key then
+      self._drop_flash_until = system.get_time() + 0.55
+      core.redraw = true
+      return true
+    end
+  end
+
+  local base_nm = abs_p:match("([^\\/]+)$") or abs_p
+  local is_dir = (info.type == "dir")
+  local file_cnt = nil
+  if is_dir then
+    local entries = system.list_dir(abs_p)
+    file_cnt = entries and #entries or 0
+  end
+
+  table.insert(st.attached_items, {
+    kind = is_dir and "dir" or "file",
+    path = abs_p,
+    display_path = disp,
+    name = is_dir and (base_nm .. "/") or base_nm,
+    file_count = file_cnt,
+    source = source or "drop",
+    content = extra and extra.content or nil,
+  })
+  self._drop_flash_until = system.get_time() + 0.65
+  core.redraw = true
+  core.log("[Aether] Attached %s: %s", is_dir and "folder" or "file", disp)
+  return true
+end
+
+function AGView:on_file_dropped(filename, x, y)
+  if not self.visible or self.size.x <= 24 * SCALE then return false end
+  if not filename or filename == "" then return false end
+  if self:attach_path(filename, "os_drop") then
+    core.set_active_view(self)
+    return true
+  end
+  return false
+end
+
+function AGView:accept_treeview_drop(items, x, y)
+  if not self:_point_in_dropzone(x, y) then return false end
+  local attached_any = false
+  for _, it in ipairs(items or {}) do
+    if it and it.abs_filename then
+      if self:attach_path(it.abs_filename, "treeview") then
+        attached_any = true
+      end
+    end
+  end
+  if attached_any then
+    core.set_active_view(self)
+  end
+  return attached_any
+end
+
+function AGView:accept_tab_drop(view, x, y, preview_only)
+  if not view or view == self then return false end
+  if not self:_point_in_dropzone(x, y) then return false end
+  local path = nil
+  if view.doc then
+    path = view.doc.abs_filename or view.doc.filename
+  elseif view.filepath or view.file_path or view.path then
+    path = view.filepath or view.file_path or view.path
+  end
+
+  if path and system.get_file_info(normalize_clean_path(path)) then
+    if preview_only then return true end
+    local ok = self:attach_path(path, "tab")
+    if ok then core.set_active_view(self) end
+    return ok
+  elseif view.doc and view.doc.lines then
+    if preview_only then return true end
+    local st = self:state()
+    st.attached_items = st.attached_items or {}
+    local buf_name = (view.doc.name or (view.get_name and view:get_name()) or "untitled"):gsub("^%*", "")
+    local buf_txt = table.concat(view.doc.lines)
+    for _, existing in ipairs(st.attached_items) do
+      if existing.kind == "buffer" and existing.name == buf_name then
+        existing.content = buf_txt
+        self._drop_flash_until = system.get_time() + 0.65
+        core.set_active_view(self)
+        core.redraw = true
+        return true
+      end
+    end
+    table.insert(st.attached_items, {
+      kind = "buffer",
+      path = nil,
+      display_path = buf_name,
+      name = buf_name,
+      content = buf_txt,
+      source = "tab",
+    })
+    self._drop_flash_until = system.get_time() + 0.65
+    core.set_active_view(self)
+    core.redraw = true
+    core.log("[Aether] Attached open tab buffer: %s", buf_name)
+    return true
+  end
+  return false
+end
+
 function AGView:on_paste(text)
   if not text or text == "" then return end
   delete_selection(self:state())
   local clean = text:gsub("\r\n", "\n"):gsub("\r", "\n")
+
+  -- Detect pasted file/folder path(s) (e.g. Windows Explorer "Copy as path" or Finder copy)
+  local candidate_paths = {}
+  local all_valid_paths = true
+  local has_lines = false
+  for line in (clean .. "\n"):gmatch("([^\n]*)\n") do
+    local trimmed = line:match("^%s*(.-)%s*$")
+    if trimmed ~= "" then
+      has_lines = true
+      local norm = normalize_clean_path(trimmed)
+      if norm ~= "" and system.get_file_info(norm) then
+        table.insert(candidate_paths, norm)
+      else
+        all_valid_paths = false
+        break
+      end
+    end
+  end
+  if has_lines and all_valid_paths and #candidate_paths > 0 then
+    for _, cp in ipairs(candidate_paths) do
+      self:attach_path(cp, "paste")
+    end
+    return
+  end
+
   local is_long = #clean > 200 or select(2, clean:gsub("\n", "")) >= 2
   local paste_txt = clean
   if is_long then
@@ -6531,8 +7127,11 @@ function AGView:on_key_pressed(key, ...)
 
   if (key == "return" or key == "enter") and not is_ctrl and not is_shift then
     local q = (self:state().input or ""):match("^%s*(.-)%s*$")
+    local has_att = self:state().attached_items and #self:state().attached_items > 0
     if q and #q > 0 then
       self:submit(q)
+    elseif has_att then
+      self:submit("Analyze the attached files/folders.")
     elseif self:state().needs_supervised_approval then
       self:state().needs_supervised_approval = nil
       self:submit("Approved. Proceed with the planned next steps.")
@@ -6798,6 +7397,8 @@ function AGView:on_mouse_moved(mx, my, ...)
   self.hover_btn = nil
   self.hover_send = false
   self.hover_attach = false
+  self.hover_attach_chip_idx = nil
+  self.hover_attach_chip_del_idx = nil
   self.hover_copy_idx = nil
   self.hover_insert_idx = nil
   self.hover_starter_idx = nil
@@ -7201,6 +7802,24 @@ function AGView:on_mouse_moved(mx, my, ...)
   if ag_point_in(self._attach_rect, mx, my) then
     self.hover_attach = true
     any_hand = true
+  end
+  if self._attach_chip_del_rects then
+    for _, r in ipairs(self._attach_chip_del_rects) do
+      if ag_point_in(r, mx, my) then
+        self.hover_attach_chip_del_idx = r.idx
+        any_hand = true
+        break
+      end
+    end
+  end
+  if not self.hover_attach_chip_del_idx and self._attach_chip_rects then
+    for _, r in ipairs(self._attach_chip_rects) do
+      if ag_point_in(r, mx, my) then
+        self.hover_attach_chip_idx = r.idx
+        any_hand = true
+        break
+      end
+    end
   end
 
   local in_chat = (not self._chat_clip_rect) or ag_point_in(self._chat_clip_rect, mx, my)
@@ -9241,6 +9860,35 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     end
   end
 
+  -- Attachment chip delete / preview clicks
+  if self._attach_chip_del_rects then
+    for _, r in ipairs(self._attach_chip_del_rects) do
+      if ag_point_in(r, mx, my) then
+        local att = self:state().attached_items
+        if att and att[r.idx] then
+          table.remove(att, r.idx)
+          self.hover_attach_chip_del_idx = nil
+          self.hover_attach_chip_idx = nil
+          core.redraw = true
+        end
+        return true
+      end
+    end
+  end
+  if self._attach_chip_rects then
+    for _, r in ipairs(self._attach_chip_rects) do
+      if ag_point_in(r, mx, my) then
+        local it = r.item
+        if it and it.kind == "file" and it.path then
+          core.try(function() core.root_view:open_doc(core.open_doc(it.path)) end)
+        elseif it and it.path then
+          core.log("[Aether] Folder path: %s", it.path)
+        end
+        return true
+      end
+    end
+  end
+
   -- Check if clicked inside input
   if ag_point_in(self._input_rect, mx, my) then
     local r = self._input_rect
@@ -9425,7 +10073,12 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
       self:_stop_tab(self:state(), "\n\n[Stopped by user]")
     else
       local q = self:state().input:match("^%s*(.-)%s*$")
-      if q and #q > 0 then self:submit(q) end
+      local has_att = self:state().attached_items and #self:state().attached_items > 0
+      if q and #q > 0 then
+        self:submit(q)
+      elseif has_att then
+        self:submit("Analyze the attached files/folders.")
+      end
       self:state().input = ""
       self:state().cursor = 0
       self:state().select_anchor = nil

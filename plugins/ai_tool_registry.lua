@@ -287,7 +287,23 @@ M.REGISTRY = {
         a[#a+1] = "--team-config"; a[#a+1] = team_cfg
       end
 
-      a[#a+1] = "--prompt"; a[#a+1] = cfg.prompt
+      if cfg.prompt and (#cfg.prompt > 1200 or cfg.prompt:find("[\r\n]")) then
+        local tmp_dir = USERDIR .. "/tempfiles"
+        pcall(system.mkdir, tmp_dir)
+        local p_cnt = (rawget(_G, "_ag_prompt_file_cnt") or 0) + 1
+        rawset(_G, "_ag_prompt_file_cnt", p_cnt)
+        local pfile = string.format("%s/prompt_%d_%d.txt", tmp_dir, os.time(), p_cnt)
+        local pf = io.open(pfile, "wb")
+        if pf then
+          pf:write(cfg.prompt)
+          pf:close()
+          a[#a+1] = "--prompt-file"; a[#a+1] = pfile
+        else
+          a[#a+1] = "--prompt"; a[#a+1] = cfg.prompt
+        end
+      else
+        a[#a+1] = "--prompt"; a[#a+1] = cfg.prompt
+      end
       return a
     end,
     build_models_argv = function(bin, extra)
