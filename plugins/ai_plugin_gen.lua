@@ -295,6 +295,15 @@ local DEFAULT_CLOUD_MODELS = {
     "nvidia/minimaxai/minimax-m3.1-flash",
     "nvidia/poolside/laguna-xs-2.1",
   },
+  amd = {
+    "amd/DeepSeek-V4.1-Flash",
+    "amd/Qwen3.8-27B",
+    "amd/Gemma-4-31B-IT",
+    "amd/DeepSeek-V4-Flash",
+    "amd/MiniCPM-V-4.7-35B-A3B",
+    "amd/MiniCPM-V-4.7-1B",
+    "amd/MiniCPM5-2B",
+  },
   ollama = {
     "ollama/llama3.3",
     "ollama/qwen2.5-coder",
@@ -335,7 +344,7 @@ local function get_configured_providers()
   if _cached_providers and (now_t - _cached_providers_time) < 5.0 then
     return _cached_providers
   end
-  local providers = { "groq", "nvidia", "ollama", "gemini", "openai", "anthropic", "deepseek", "openrouter" }
+  local providers = { "groq", "nvidia", "amd", "ollama", "gemini", "openai", "anthropic", "deepseek", "openrouter" }
   local configured = {}
   local k_path = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "ai_api_keys.json"
   local f = io.open(k_path, "r")
@@ -349,7 +358,7 @@ local function get_configured_providers()
     end
   end
   if #configured == 0 then
-    _cached_providers = { "groq", "nvidia", "ollama", "gemini" }
+    _cached_providers = { "groq", "nvidia", "amd", "ollama", "gemini" }
   else
     _cached_providers = configured
   end

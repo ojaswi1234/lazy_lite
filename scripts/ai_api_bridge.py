@@ -89,6 +89,7 @@ def load_keys():
         "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "groq": ["GROQ_API_KEY"],
         "nvidia": ["NVIDIA_API_KEY", "NVAPI_KEY"],
+        "amd": ["AMD_API_KEY", "TOKENLAB_API_KEY", "AMD_TOKENLAB_API_KEY"],
         "openai": ["OPENAI_API_KEY"],
         "anthropic": ["ANTHROPIC_API_KEY"],
         "ollama": ["OLLAMA_API_KEY", "OLLAMA_BASE_URL", "OLLAMA_HOST"],
@@ -153,6 +154,11 @@ def validate_single_key(p, api_key):
             client = OpenAI(base_url="https://integrate.api.nvidia.com/v1", api_key=api_key, timeout=5.0)
             client.models.list()
             return p, "valid"
+        elif p == "amd":
+            from openai import OpenAI
+            client = OpenAI(base_url="https://api.tokenlab.amd.com/v1", api_key=api_key, timeout=5.0)
+            client.models.list()
+            return p, "valid"
         elif p == "openai":
             from openai import OpenAI
             client = OpenAI(api_key=api_key, timeout=5.0)
@@ -183,9 +189,9 @@ def validate_single_key(p, api_key):
     return p, "expired"
 
 def validate_keys(keys):
-    providers = ["gemini", "groq", "nvidia", "openai", "anthropic", "ollama", "omniroute"]
+    providers = ["gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute"]
     import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
         futures = {executor.submit(validate_single_key, p, keys.get(p, "")): p for p in providers}
         for future in concurrent.futures.as_completed(futures):
             p, v = future.result()
@@ -232,9 +238,150 @@ def clean_nvidia_model(m_name):
             return sub
     return m_name
 
+AMD_BASE_URL = "https://api.tokenlab.amd.com/v1"
+
+# Classification & capability metadata from AMD Token Lab (/v1/models)
+AMD_MODEL_CATALOG = {
+    "DeepSeek-V4.1-Flash": {
+        "category": "flash",
+        "label": "Flash (Multimodal · Reasoning)",
+        "context_length": 1048576,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "Qwen3.8-27B": {
+        "category": "coder",
+        "label": "Coder (Multimodal · Reasoning)",
+        "context_length": 262144,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "Gemma-4-31B-IT": {
+        "category": "instruct",
+        "label": "Instruct (Multimodal · Reasoning)",
+        "context_length": 262144,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "DeepSeek-V4-Flash": {
+        "category": "flash",
+        "label": "Flash (1M Context · Reasoning)",
+        "context_length": 1048576,
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "MiniCPM-V-4.7-35B-A3B": {
+        "category": "vision",
+        "label": "Vision MoE (Multimodal · Reasoning)",
+        "context_length": 262144,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "MiniCPM-V-4.7-1B": {
+        "category": "vision",
+        "label": "Vision Lite (Edge Multimodal)",
+        "context_length": 200000,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "MiniCPM5-2B": {
+        "category": "fast",
+        "label": "Fast (Lightweight Text)",
+        "context_length": 131072,
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "Clef": {
+        "category": "router",
+        "label": "Aux-Router (Decision)",
+        "context_length": 0,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["decision"],
+        "chat_capable": False,
+    },
+    "d3": {
+        "category": "router",
+        "label": "Aux-Router (Decision)",
+        "context_length": 0,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["decision"],
+        "chat_capable": False,
+    },
+    "d3-flash": {
+        "category": "router",
+        "label": "Aux-Router (Decision)",
+        "context_length": 0,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["decision"],
+        "chat_capable": False,
+    },
+}
+
+AMD_ACTIVE_MODELS = [
+    m_id for m_id, meta in AMD_MODEL_CATALOG.items() if meta.get("chat_capable")
+]
+
+def classify_amd_model(model_obj_or_id):
+    if isinstance(model_obj_or_id, dict):
+        mid = str(model_obj_or_id.get("id", "") or "").strip()
+        arch = model_obj_or_id.get("architecture") or {}
+        out_mods = [str(x).lower() for x in (arch.get("output_modalities") or [])]
+        in_mods = [str(x).lower() for x in (arch.get("input_modalities") or [])]
+        ctx = int(model_obj_or_id.get("context_length") or 0)
+        desc = str(model_obj_or_id.get("description") or "").lower()
+        params = model_obj_or_id.get("supported_parameters")
+    else:
+        mid = clean_amd_model(str(model_obj_or_id or ""))
+        if mid in AMD_MODEL_CATALOG:
+            return dict(AMD_MODEL_CATALOG[mid], id=mid)
+        arch, out_mods, in_mods, ctx, desc, params = {}, ["text"], ["text"], 131072, "", ["temperature"]
+
+    if mid in AMD_MODEL_CATALOG and not isinstance(model_obj_or_id, dict):
+        return dict(AMD_MODEL_CATALOG[mid], id=mid)
+
+    low = mid.lower()
+    is_router = (
+        ("decision" in out_mods and "text" not in out_mods)
+        or "aux-router" in desc
+        or (ctx == 0 and isinstance(params, list) and len(params) == 0)
+        or low in ("clef", "d3", "d3-flash")
+    )
+    if is_router:
+        return {"id": mid, "category": "router", "label": "Aux-Router (Decision)", "context_length": ctx, "chat_capable": False}
+    if mid in AMD_MODEL_CATALOG:
+        return dict(AMD_MODEL_CATALOG[mid], id=mid)
+    if "minicpm-v" in low or "-vl" in low or "vision" in low:
+        return {"id": mid, "category": "vision", "label": "Vision", "context_length": ctx, "chat_capable": True}
+    if "qwen" in low or "coder" in low or "code" in low:
+        return {"id": mid, "category": "coder", "label": "Coder", "context_length": ctx, "chat_capable": True}
+    if "flash" in low:
+        return {"id": mid, "category": "flash", "label": "Flash", "context_length": ctx, "chat_capable": True}
+    if "-it" in low or "instruct" in low or "gemma" in low:
+        return {"id": mid, "category": "instruct", "label": "Instruct", "context_length": ctx, "chat_capable": True}
+    if "minicpm5" in low or re.search(r"(?:^|[-_:])[123]b$", low):
+        return {"id": mid, "category": "fast", "label": "Fast", "context_length": ctx, "chat_capable": True}
+    return {"id": mid, "category": "general", "label": "General", "context_length": ctx, "chat_capable": True}
+
+def clean_amd_model(m_name):
+    if not m_name:
+        return "DeepSeek-V4.1-Flash"
+    m = m_name.strip()
+    if m.startswith("amd-tokenlab/"):
+        m = m[len("amd-tokenlab/"):]
+    elif m.startswith("amd/"):
+        m = m[len("amd/"):]
+    return m or "DeepSeek-V4.1-Flash"
+
 def list_models(provider, keys):
     models = []
-    providers = ["gemini", "groq", "nvidia", "openai", "anthropic", "ollama", "omniroute"] if provider == "all" else [provider]
+    providers = ["gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute"] if provider == "all" else [provider]
     
     for p in providers:
         api_key = keys.get(p, "")
@@ -259,6 +406,8 @@ def list_models(provider, keys):
                     return [f"ollama/{m}" for m in ["gpt-oss:120b", "gemma4:31b", "nemotron-3-nano:30b", "gpt-oss:20b", "llama3.3", "mistral-large-3:675b"]]
                 elif p == "nvidia":
                     return [f"nvidia/{m}" for m in NVIDIA_ACTIVE_MODELS]
+                elif p == "amd":
+                    return [f"amd/{m}" for m in AMD_ACTIVE_MODELS]
                 return [f"MISSING_API_KEY:{p}"]
             continue
         try:
@@ -391,6 +540,41 @@ def list_models(provider, keys):
                     final_list = [v for v in verified_active if v in m_list]
                     m_list = final_list if final_list else verified_active
                 models.extend([f"nvidia/{m}" for m in m_list])
+            elif p == "amd":
+                m_list = []
+                try:
+                    import urllib.request
+                    req = urllib.request.Request(
+                        f"{AMD_BASE_URL}/models",
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "Accept": "application/json",
+                            "User-Agent": "LiteXL-AI-Bridge/1.0",
+                        },
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(data, dict) and isinstance(data.get("data"), list):
+                        live_chat = []
+                        for m_obj in data["data"]:
+                            if not isinstance(m_obj, dict):
+                                continue
+                            meta = classify_amd_model(m_obj)
+                            mid = meta.get("id")
+                            if mid and meta.get("chat_capable"):
+                                live_chat.append(mid)
+                        if live_chat:
+                            # Preserve curated capability ordering first, append any newly added live text models
+                            ordered = [m for m in AMD_ACTIVE_MODELS if m in live_chat]
+                            for m in live_chat:
+                                if m not in ordered:
+                                    ordered.append(m)
+                            m_list = ordered
+                except Exception:
+                    pass
+                if not m_list:
+                    m_list = list(AMD_ACTIVE_MODELS)
+                models.extend([f"amd/{m}" for m in m_list])
             elif p == "openai":
                 from openai import OpenAI
                 client = OpenAI(api_key=api_key)
@@ -485,6 +669,7 @@ def list_models(provider, keys):
             elif p == "groq": models.extend([f"groq/{m}" for m in ["llama-3.1-70b-versatile"]])
             elif p == "openai": models.extend([f"openai/{m}" for m in ["gpt-4o", "gpt-4o-mini"]])
             elif p == "ollama": models.extend([f"ollama/{m}" for m in ["mistral-large-3:675b", "llama3.3"]])
+            elif p == "amd": models.extend([f"amd/{m}" for m in AMD_ACTIVE_MODELS])
             elif p == "anthropic": models.extend([f"anthropic/{m}" for m in ["claude-3-7-sonnet-20250219"]])
     
     if not models and provider == "all":
@@ -494,6 +679,7 @@ def list_models(provider, keys):
 RECOMMENDED_MODELS = {
     "groq": ["qwen/qwen3.8-27b", "llama-3.3-70b-versatile"],
     "nvidia": ["nvidia/nemotron-3.5-bolt-e4b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "nvidia/nemotron-3.5-lightning-30b-a3b"],
+    "amd": ["DeepSeek-V4.1-Flash", "Qwen3.8-27B", "Gemma-4-31B-IT"],
     "gemini": ["gemini-2.5-flash", "gemini-2.5-pro"],
     "openai": ["gpt-4o", "gpt-4o-mini"],
     "ollama": ["llama3.3", "mistral-large-3:675b", "qwen2.5-coder"],
@@ -503,6 +689,7 @@ RECOMMENDED_MODELS = {
 KEY_PORTALS = {
     "groq": ("Groq Console", "https://console.groq.com/keys"),
     "nvidia": ("NVIDIA NIM Portal", "https://build.nvidia.com"),
+    "amd": ("AMD Token Lab", "https://notebooks.amd.com/tokenlab"),
     "gemini": ("Google AI Studio", "https://aistudio.google.com/app/apikey"),
     "openai": ("OpenAI Platform", "https://platform.openai.com/api-keys"),
     "anthropic": ("Anthropic Console", "https://console.anthropic.com")
@@ -511,6 +698,7 @@ KEY_PORTALS = {
 PROVIDER_TITLES = {
     "groq": "Groq Cloud",
     "nvidia": "NVIDIA Cloud",
+    "amd": "AMD Cloud",
     "gemini": "Google Gemini",
     "openai": "OpenAI",
     "ollama": "Ollama",
@@ -2016,7 +2204,7 @@ def get_db_path() -> str:
     return p
 
 
-_CLOUD_API_PROVIDERS = {"gemini", "groq", "openai", "nvidia", "anthropic", "ollama", "omniroute"}
+_CLOUD_API_PROVIDERS = {"gemini", "groq", "openai", "nvidia", "amd", "anthropic", "ollama", "omniroute"}
 _CLI_TOOL_IDS = {
     "agy", "claude", "opencode", "codex", "gemini", "devin", "aider", "cline",
     "goose", "gh_copilot", "amp", "cursor_agent", "crush", "codebuff", "openhands",
@@ -3344,6 +3532,8 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
         def create_llm(p_name, m_name, p_key):
             if p_name == "nvidia":
                 m_name = clean_nvidia_model(m_name)
+            elif p_name == "amd":
+                m_name = clean_amd_model(m_name)
             elif m_name and p_name and m_name.startswith(f"{p_name}/"):
                 m_name = m_name[len(p_name) + 1:]
             if p_name == "gemini":
@@ -3375,6 +3565,17 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
                     model_name=m_name,
                     api_key=p_key,
                     base_url="https://integrate.api.nvidia.com/v1",
+                    temperature=0.2,
+                    streaming=True,
+                    timeout=60.0,
+                    max_retries=1
+                )
+            elif p_name == "amd":
+                from langchain_openai import ChatOpenAI
+                return ChatOpenAI(
+                    model_name=m_name,
+                    api_key=p_key,
+                    base_url=AMD_BASE_URL,
                     temperature=0.2,
                     streaming=True,
                     timeout=60.0,
@@ -4207,7 +4408,7 @@ HOW TO ACT:
             core_tools_with_meta = list(core_tools) + meta_tools
 
             # Smart tool relevance ranking and tight schema budgeting (saves prompt tokens)
-            max_tools_budget = 14 if provider == "groq" else (24 if provider in ["ollama", "nvidia"] else 28)
+            max_tools_budget = 14 if provider == "groq" else (24 if provider in ["ollama", "nvidia", "amd"] else 28)
 
             if mcp_tools:
                 # Refresh catalog cache for the connected server(s) only

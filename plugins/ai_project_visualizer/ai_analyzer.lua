@@ -205,6 +205,22 @@ AIAnalyzer.PROVIDERS = {
     type = "openai_chat",
     env_keys = { "GROQ_API_KEY" },
   },
+  amd = {
+    name = "AMD Cloud",
+    default_model = "DeepSeek-V4.1-Flash",
+    models = {
+      "DeepSeek-V4.1-Flash",
+      "Qwen3.8-27B",
+      "Gemma-4-31B-IT",
+      "DeepSeek-V4-Flash",
+      "MiniCPM-V-4.7-35B-A3B",
+      "MiniCPM-V-4.7-1B",
+      "MiniCPM5-2B",
+    },
+    endpoint = "https://api.tokenlab.amd.com/v1/chat/completions",
+    type = "openai_chat",
+    env_keys = { "AMD_API_KEY", "TOKENLAB_API_KEY", "AMD_TOKENLAB_API_KEY" },
+  },
   ollama = {
     name = "Ollama Cloud",
     default_model = "gpt-oss:120b",
@@ -447,6 +463,7 @@ function AIAnalyzer.load_saved_keys()
         if k and v then
           v = v:gsub('^["\']', ''):gsub('["\']$', '')
           if k == "GROQ_API_KEY" and not keys["groq"] then keys["groq"] = v end
+          if (k == "AMD_API_KEY" or k == "TOKENLAB_API_KEY" or k == "AMD_TOKENLAB_API_KEY") and not keys["amd"] then keys["amd"] = v end
           if (k == "GEMINI_API_KEY" or k == "GOOGLE_API_KEY") and not keys["gemini"] then keys["gemini"] = v end
           if (k == "OLLAMA_API_KEY" or k == "OLLAMA_HOST") and not keys["ollama"] then keys["ollama"] = v end
           if k == "OPENAI_API_KEY" and not keys["openai"] then keys["openai"] = v end
@@ -459,6 +476,9 @@ function AIAnalyzer.load_saved_keys()
 
   -- 3. Environment variables
   if not keys["groq"] and os.getenv("GROQ_API_KEY") then keys["groq"] = os.getenv("GROQ_API_KEY") end
+  if not keys["amd"] and (os.getenv("AMD_API_KEY") or os.getenv("TOKENLAB_API_KEY") or os.getenv("AMD_TOKENLAB_API_KEY")) then
+    keys["amd"] = os.getenv("AMD_API_KEY") or os.getenv("TOKENLAB_API_KEY") or os.getenv("AMD_TOKENLAB_API_KEY")
+  end
   if not keys["gemini"] and (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")) then
     keys["gemini"] = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
   end
@@ -523,7 +543,7 @@ function AIAnalyzer.get_active_provider(preferred_provider, preferred_model)
   end
 
   -- Priority auto-detection
-  local priority = { "groq", "ollama", "gemini", "openai", "anthropic" }
+  local priority = { "groq", "amd", "ollama", "gemini", "openai", "anthropic" }
   for _, p in ipairs(priority) do
     if keys[p] and #keys[p] > 0 then
       local pinfo = AIAnalyzer.PROVIDERS[p]

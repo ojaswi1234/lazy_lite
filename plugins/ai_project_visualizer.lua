@@ -1011,6 +1011,22 @@ AIAnalyzer.PROVIDERS = {
     type = "openai_chat",
     env_keys = { "NVIDIA_API_KEY", "NVAPI_KEY" },
   },
+  amd = {
+    name = "AMD Cloud",
+    default_model = "DeepSeek-V4.1-Flash",
+    models = {
+      "DeepSeek-V4.1-Flash",
+      "Qwen3.8-27B",
+      "Gemma-4-31B-IT",
+      "DeepSeek-V4-Flash",
+      "MiniCPM-V-4.7-35B-A3B",
+      "MiniCPM-V-4.7-1B",
+      "MiniCPM5-2B",
+    },
+    endpoint = "https://api.tokenlab.amd.com/v1/chat/completions",
+    type = "openai_chat",
+    env_keys = { "AMD_API_KEY", "TOKENLAB_API_KEY", "AMD_TOKENLAB_API_KEY" },
+  },
   gemini = {
     name = "Google Gemini",
     default_model = "gemini-3.7-flash",
@@ -1076,6 +1092,12 @@ AIAnalyzer.PROVIDERS = {
 function AIAnalyzer.get_model_label(model_name)
   if not model_name or type(model_name) ~= "string" then return " [General]" end
   local n = model_name:lower()
+  local bare = n:match("^[^/]+/(.+)$") or n
+
+  -- 0. Auxiliary / Router Decision models
+  if bare == "clef" or bare == "d3" or bare == "d3-flash" or n:find("aux%-router") then
+    return " [Router]"
+  end
 
   -- 1. Reasoning / Thinking
   if n:match("[/%-_%.]o[134]") or n:match("^o[134]") or
@@ -1089,8 +1111,15 @@ function AIAnalyzer.get_model_label(model_name)
     return " [Coder]"
   end
 
-  -- 3. Speed / Performance Brands
-  if n:find("bolt") then
+  -- 3. Vision / Multimodal
+  if n:find("minicpm%-v") or n:find("%-vl") or n:find("vision") then
+    return " [Vision]"
+  end
+
+  -- 4. Speed / Performance Brands
+  if n:find("minicpm5") or n:match("[:-]2b$") then
+    return " [Fast]"
+  elseif n:find("bolt") then
     return " [Bolt]"
   elseif n:find("lightning") then
     return " [Lightning]"
@@ -1103,7 +1132,12 @@ function AIAnalyzer.get_model_label(model_name)
     return " [Lite]"
   end
 
-  -- 4. Flagship & Frontier
+  -- 5. Instruct / IT
+  if n:find("%-instruct") or n:find("instruct") or n:find("%-it") or n:find("gemma") then
+    return " [Instruct]"
+  end
+
+  -- 6. Flagship & Frontier
   if n:find("4o") or n:find("sonnet") or n:find("gemini%-3%.[5678]") or n:find("step") or n:find("minimax") then
     return " [Flagship]"
   end
@@ -1136,7 +1170,7 @@ function AIAnalyzer.get_cached_models(provider)
   -- 1. First check live in-memory model cache from Aether instance if available
   local ag_inst = rawget(_G, "_ag_instance")
   if ag_inst and ag_inst.tool_model_lists then
-    if provider == "groq" or provider == "nvidia" or provider == "ollama" then
+    if provider == "groq" or provider == "nvidia" or provider == "amd" or provider == "ollama" then
       local cmodels = ag_inst.tool_model_lists["cloud_api"]
       if cmodels and type(cmodels) == "table" then
         for _, m in ipairs(cmodels) do
@@ -1447,6 +1481,7 @@ function AIAnalyzer.load_saved_keys()
           v = v:gsub('^["\']', ''):gsub('["\']$', '')
           if k == "GROQ_API_KEY" and not keys["groq"] then keys["groq"] = v end
           if (k == "NVIDIA_API_KEY" or k == "NVAPI_KEY") and not keys["nvidia"] then keys["nvidia"] = v end
+          if (k == "AMD_API_KEY" or k == "TOKENLAB_API_KEY" or k == "AMD_TOKENLAB_API_KEY") and not keys["amd"] then keys["amd"] = v end
           if (k == "GEMINI_API_KEY" or k == "GOOGLE_API_KEY") and not keys["gemini"] then keys["gemini"] = v end
           if (k == "OLLAMA_API_KEY" or k == "OLLAMA_HOST") and not keys["ollama"] then keys["ollama"] = v end
           if k == "OPENAI_API_KEY" and not keys["openai"] then keys["openai"] = v end
@@ -1461,6 +1496,9 @@ function AIAnalyzer.load_saved_keys()
   if not keys["groq"] and os.getenv("GROQ_API_KEY") then keys["groq"] = os.getenv("GROQ_API_KEY") end
   if not keys["nvidia"] and (os.getenv("NVIDIA_API_KEY") or os.getenv("NVAPI_KEY")) then
     keys["nvidia"] = os.getenv("NVIDIA_API_KEY") or os.getenv("NVAPI_KEY")
+  end
+  if not keys["amd"] and (os.getenv("AMD_API_KEY") or os.getenv("TOKENLAB_API_KEY") or os.getenv("AMD_TOKENLAB_API_KEY")) then
+    keys["amd"] = os.getenv("AMD_API_KEY") or os.getenv("TOKENLAB_API_KEY") or os.getenv("AMD_TOKENLAB_API_KEY")
   end
   if not keys["gemini"] and (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")) then
     keys["gemini"] = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -1533,8 +1571,8 @@ function AIAnalyzer.get_active_provider(preferred_provider, preferred_model)
     return p, m, keys[p]
   end
 
-  -- 3. Auto-detection priority: NVIDIA NIM, Gemini, Groq, Ollama, OpenAI, Anthropic
-  local priority = { "nvidia", "gemini", "groq", "ollama", "openai", "anthropic" }
+  -- 3. Auto-detection priority: NVIDIA NIM, AMD Cloud, Gemini, Groq, Ollama, OpenAI, Anthropic
+  local priority = { "nvidia", "amd", "gemini", "groq", "ollama", "openai", "anthropic" }
   for _, p in ipairs(priority) do
     if keys[p] and #keys[p] > 0 then
       local pinfo = AIAnalyzer.PROVIDERS[p]
@@ -8268,7 +8306,7 @@ end
 
 function VisualizerView:select_provider_dialog()
   local keys = AIAnalyzer.load_saved_keys()
-  local providers_list = { "nvidia", "gemini", "groq", "ollama", "openai", "anthropic" }
+  local providers_list = { "nvidia", "amd", "gemini", "groq", "ollama", "openai", "anthropic" }
   local items = {}
 
   for _, p in ipairs(providers_list) do
@@ -8388,7 +8426,7 @@ end
 function VisualizerView:cycle_provider()
   local keys = AIAnalyzer.load_saved_keys()
   local available = {}
-  local providers_list = { "nvidia", "gemini", "groq", "ollama", "openai", "anthropic" }
+  local providers_list = { "nvidia", "amd", "gemini", "groq", "ollama", "openai", "anthropic" }
   for _, p in ipairs(providers_list) do
     if keys[p] and #keys[p] > 0 then
       table.insert(available, p)

@@ -682,6 +682,12 @@ end
 local function get_model_category_badge(name)
   if not name or type(name) ~= "string" then return nil end
   local n = name:lower()
+  local bare = n:match("^[^/]+/(.+)$") or n
+
+  -- 0. Auxiliary / Router Decision models (non-chat)
+  if bare == "clef" or bare == "d3" or bare == "d3-flash" or n:find("aux%-router") then
+    return "Router", { 160, 160, 180, 255 }
+  end
 
   -- 1. Reasoning / Thinking: OpenAI o1/o3/o4, DeepSeek R1, QwQ, Gemini Thinking
   if n:match("[/%-_%.]o[134]") or n:match("^o[134]") or
@@ -689,13 +695,20 @@ local function get_model_category_badge(name)
     return "Reasoning", { 185, 130, 255, 255 }
   end
 
-  -- 2. Coder / Code / Codex
-  if n:find("coder") or n:find("starcoder") or n:find("code") or n:find("codex") then
+  -- 2. Coder / Code / Codex / Qwen
+  if n:find("coder") or n:find("starcoder") or n:find("code") or n:find("codex") or n:find("qwen") then
     return "Coder", { 80, 205, 240, 255 }
   end
 
-  -- 3. Speed Brands & Mini variants
-  if n:find("bolt") then
+  -- 3. Vision / Multimodal models (before generic Mini match so MiniCPM-V classifies cleanly)
+  if n:find("minicpm%-v") or n:find("%-vl") or n:find("vision") then
+    return "Vision", { 110, 210, 255, 255 }
+  end
+
+  -- 4. Speed Brands & Compact/Mini variants
+  if n:find("minicpm5") or n:match("[:-]2b$") then
+    return "Fast", { 240, 180, 70, 255 }
+  elseif n:find("bolt") then
     return "Bolt", { 255, 195, 50, 255 }
   elseif n:find("lightning") then
     return "Lightning", { 255, 215, 0, 255 }
@@ -3046,7 +3059,7 @@ function AGView:submit(prompt, is_auto_continuation)
     end
 
     if tool_id == "cloud_api" then
-      self.usage_text = "Cloud AI (API) Usage:\n\nBecause you are using a direct API integration, usage tracking and billing are managed by your respective API provider.\n\nPlease check your provider's dashboard to view your token quotas and limits:\n\n- Google (Gemini): https://aistudio.google.com/app/plan_information\n- Groq: https://console.groq.com/settings/billing\n- NVIDIA (NIM): https://build.nvidia.com\n- OpenAI: https://platform.openai.com/settings/organization/billing/overview\n- Anthropic: https://console.anthropic.com/settings/billing\n- Ollama Cloud: https://ollama.com/settings/billing"
+      self.usage_text = "Cloud AI (API) Usage:\n\nBecause you are using a direct API integration, usage tracking and billing are managed by your respective API provider.\n\nPlease check your provider's dashboard to view your token quotas and limits:\n\n- Google (Gemini): https://aistudio.google.com/app/plan_information\n- Groq: https://console.groq.com/settings/billing\n- NVIDIA (NIM): https://build.nvidia.com\n- AMD Cloud (Token Lab): https://notebooks.amd.com/tokenlab\n- OpenAI: https://platform.openai.com/settings/organization/billing/overview\n- Anthropic: https://console.anthropic.com/settings/billing\n- Ollama Cloud: https://ollama.com/settings/billing"
       core.redraw = true
       return
     end
@@ -6442,6 +6455,7 @@ function AGView:draw()
         local tc = self:_tool_cfg("cloud_api")
         local p = tc.active_provider or (tc.selected_model and tc.selected_model:match("^([^/]+)/"))
         if p == "nvidia" then prov_name = "NVIDIA"
+        elseif p == "amd" then prov_name = "AMD Cloud"
         elseif p == "gemini" then prov_name = "Gemini"
         elseif p == "groq" then prov_name = "Groq"
         elseif p == "openai" then prov_name = "OpenAI"
@@ -7034,7 +7048,7 @@ function AGView:draw()
         renderer.draw_text(style.font, "Validating keys in background...", mx + pad, ty, P.fg_muted)
         ty = ty + lh + 4 * SCALE
       end
-      local providers = { "gemini", "groq", "nvidia", "openai", "anthropic", "ollama", "omniroute" }
+      local providers = { "gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute" }
       local data = (self.api_key_status and self.api_key_status.data) or {}
       local seen = {}
       for _, p in ipairs(providers) do seen[p] = true end
@@ -7047,7 +7061,8 @@ function AGView:draw()
       for _, p in ipairs(providers) do
         local stat = data[p] or (self.api_key_status.status == "loading" and "checking..." or "missing")
         local p_name = p:sub(1,1):upper() .. p:sub(2)
-        if p == "nvidia" then p_name = "NVIDIA" end
+        if p == "nvidia" then p_name = "NVIDIA"
+        elseif p == "amd" then p_name = "AMD Cloud" end
         if p:find("MCP::") then
            local srv_name, ek = p:match("MCP::(.-)::(.*)")
            p_name = "[MCP:" .. (srv_name or "unknown") .. "] " .. (ek or "Key")
@@ -9240,6 +9255,7 @@ function AGView:_launch_team_builder()
       table.insert(items, "gemini/gemini-2.5-flash")
       table.insert(items, "groq/llama3-70b-8192")
       table.insert(items, "nvidia/nvidia/nemotron-3.5-bolt-e4b")
+      table.insert(items, "amd/DeepSeek-V4.1-Flash")
     end
     
     core.command_view:enter("Select Model for " .. role, {
@@ -9554,6 +9570,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
                   groq      = "groq/qwen/qwen3.8-27b",
                   gemini    = "gemini/gemini-2.5-flash",
                   nvidia    = "nvidia/nvidia/nemotron-3.5-bolt-e4b",
+                  amd       = "amd/DeepSeek-V4.1-Flash",
                   openai    = "openai/gpt-4o",
                   anthropic = "anthropic/claude-3-7-sonnet-20250219",
                   ollama    = "ollama/mistral-large-3:675b",
@@ -10643,10 +10660,10 @@ end
 
 function AGView:_prompt_for_api_key(provider)
   if provider == "all" then
-    core.command_view:enter("Choose Provider (gemini, groq, openai, anthropic)", {
+    core.command_view:enter("Choose Provider (gemini, groq, nvidia, amd, openai, anthropic, ollama)", {
       submit = function(text)
         text = text:match("^%s*(.-)%s*$"):lower()
-        if text == "gemini" or text == "groq" or text == "openai" or text == "anthropic" then
+        if text == "gemini" or text == "groq" or text == "nvidia" or text == "amd" or text == "openai" or text == "anthropic" or text == "ollama" then
           self:_prompt_for_api_key(text)
         else
           core.log("Invalid provider: " .. text)
@@ -10685,6 +10702,7 @@ function AGView:_prompt_for_api_key(provider)
               groq      = "groq/qwen/qwen3.8-27b",
               gemini    = "gemini/gemini-2.5-flash",
               nvidia    = "nvidia/nvidia/nemotron-3.5-bolt-e4b",
+              amd       = "amd/DeepSeek-V4.1-Flash",
               openai    = "openai/gpt-4o",
               anthropic = "anthropic/claude-3-7-sonnet-20250219",
               ollama    = "ollama/mistral-large-3:675b",
