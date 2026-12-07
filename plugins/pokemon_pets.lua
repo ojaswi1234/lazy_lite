@@ -957,18 +957,21 @@ config.plugins.pokemon_pets.config_spec = {
   {
     label = "Spawn Random Pet",
     description = "Add another random starter companion to your editor.",
+    path = "_action_spawn_random",
     type = "button",
     on_click = "pokemon-pets:spawn-random",
   },
   {
     label = "Summon Custom Pokemon",
     description = "Open prompt to summon any Pokemon by name or National Dex number.",
+    path = "_action_spawn",
     type = "button",
     on_click = "pokemon-pets:spawn",
   },
   {
     label = "Dismiss All Pets",
     description = "Clear all currently active Pokemon companions.",
+    path = "_action_dismiss",
     type = "button",
     on_click = "pokemon-pets:dismiss-all",
   },
