@@ -87,17 +87,33 @@ function core.status_view:draw(...)
   if self.message and system.get_time() <= self.message_timeout then
     self:draw_items(self.message, false, 0, self.size.y)
   else
+    local base_x = self.position.x
+    local bar_w = self.size.x
+    local bar_y = self.position.y
+    local bar_h = self.size.y
+    local pad = style.padding.x
+
+    local max_tip_w = math.floor(bar_w * 0.60)
+    local tip_w = 0
     if self.tooltip_mode then
+      local tip_font = style.font
+      if type(self.tooltip) == "table" then
+        for _, v in ipairs(self.tooltip) do
+          if type(v) == "userdata" then
+            tip_font = v
+          elseif type(v) == "string" then
+            tip_w = tip_w + tip_font:get_width(v)
+          elseif type(v) == "number" then
+            tip_w = tip_w + v
+          end
+        end
+      end
+      core.push_clip_rect(base_x, bar_y, max_tip_w, bar_h)
       self:draw_items(self.tooltip)
+      core.pop_clip_rect()
     end
 
     if #self.active_items > 0 then
-      local base_x = self.position.x
-      local bar_w = self.size.x
-      local bar_y = self.position.y
-      local bar_h = self.size.y
-      local pad = style.padding.x
-
       -- Group active items into left and right
       local left_items = {}
       local right_items = {}
@@ -109,9 +125,16 @@ function core.status_view:draw(...)
         end
       end
 
-      -- Draw left items sequentially from left edge
+      -- Draw left items sequentially from left edge (hidden while tooltip is active, matching stock StatusView)
       local cur_left_x = base_x + pad
-      local max_left_reach = base_x + math.floor(bar_w * 0.45)
+      if self.tooltip_mode then
+        for _, item in ipairs(left_items) do
+          item._mossy_x = nil
+          item._mossy_w = 0
+        end
+        cur_left_x = base_x + math.min(max_tip_w, pad + tip_w + pad)
+      else
+        local max_left_reach = base_x + math.floor(bar_w * 0.45)
 
       for idx, item in ipairs(left_items) do
         local iw = item.w or 0
@@ -157,6 +180,7 @@ function core.status_view:draw(...)
           core.pop_clip_rect()
           cur_left_x = cur_left_x + iw
         end
+      end
       end
 
       -- Draw right items backwards from the right edge
