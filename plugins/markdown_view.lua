@@ -5,6 +5,16 @@ local system = require "system"
 -- [AUTO-GENERATED CACHED COLORS FOR GC OPTIMIZATION]
 local _COLOR_CACHE_0 = {255, 100, 100, 255}
 local _COLOR_CACHE_1 = {100, 180, 255, 255}
+local _ZEBRA_SRC = nil
+local _ZEBRA_COL = nil
+local function get_zebra_color(src)
+  if not src then return nil end
+  if _ZEBRA_SRC ~= src or not _ZEBRA_COL or _ZEBRA_COL[1] ~= src[1] or _ZEBRA_COL[2] ~= src[2] or _ZEBRA_COL[3] ~= src[3] then
+    _ZEBRA_SRC = src
+    _ZEBRA_COL = { src[1] or 40, src[2] or 44, src[3] or 52, 85 }
+  end
+  return _ZEBRA_COL
+end
 local command = require "core.command"
 local keymap = require "core.keymap"
 local View = require "core.view"
@@ -150,6 +160,8 @@ function MarkdownView:new(doc)
   self._content_h = 0
   self.links = {}
   self.buttons = {}
+  self.hovered_btn_id = nil
+  self.hovered_link_url = nil
   self.anchors = {}
   self.image_cache = {}
   self.image_scales = {}
@@ -1098,6 +1110,7 @@ function MarkdownView:_compile_document(max_w)
       blk.h = pad_top + #blk.wrapped * blk.line_h + pad_bot
       local slug = slugify_heading(blk.text)
       if slug ~= "" and not anchors[slug] then
+        blk.slug = slug
         anchors[slug] = cur_y
       end
       cur_y = cur_y + blk.h
@@ -1183,11 +1196,52 @@ function MarkdownView:_compile_document(max_w)
     blocks = blocks,
     anchors = anchors,
     total_h = cur_y,
+    base_content_w = max_content_w,
     max_content_w = max_content_w,
   }
   self.anchors = anchors
   self._content_h = cur_y
   return self._compiled
+end
+
+function MarkdownView:_reflow_images()
+  local compiled = self._compiled
+  if not compiled or not compiled.blocks then return end
+  local sc = SCALE or 1
+  local fonts = self.fonts
+  local cur_y = 0
+  local max_content_w = compiled.base_content_w or compiled.max_w or 120
+  local anchors = {}
+
+  for _, blk in ipairs(compiled.blocks) do
+    blk.y_rel = cur_y
+    if blk.slug and not anchors[blk.slug] then
+      anchors[blk.slug] = cur_y
+    end
+    if blk.type == "image" then
+      local img_data = self.image_cache and self.image_cache[blk.url]
+      if type(img_data) == "table" and img_data.rects then
+        local scale = (self.image_scales and self.image_scales[blk.url]) or 1.5
+        local img_w = math.floor(img_data.w * scale)
+        local img_h = math.floor(img_data.h * scale)
+        if img_w > max_content_w then max_content_w = img_w end
+        blk.h = img_h + math.floor(fonts.normal:get_height() + 18 * sc)
+      else
+        blk.h = fonts.normal:get_height() + math.floor(10 * sc)
+      end
+      cur_y = cur_y + blk.h
+    elseif blk.type == "spacer" then
+      cur_y = cur_y + (blk.h or 8)
+    else
+      cur_y = cur_y + (blk.h or 0)
+    end
+  end
+
+  compiled.anchors = anchors
+  compiled.total_h = cur_y
+  compiled.max_content_w = max_content_w
+  self.anchors = anchors
+  self._content_h = cur_y
 end
 
 -- ── Image Loader Helper (resolves doc-relative paths cleanly) ───────────────
@@ -1248,14 +1302,19 @@ function MarkdownView:get_image_data(url, req_w, req_h, force)
         f:close()
         local ok, res = pcall(dofile, out_file)
         if ok and type(res) == "table" then
+          if res.rects then
+            for _, r in ipairs(res.rects) do
+              r.color = { r[4], r[5], r[6], 255 }
+            end
+          end
           self.image_cache[url] = res
           if self.image_scales and not self.image_scales[url] then
             self.image_scales[url] = 1.0
           end
+          self:_reflow_images()
         else
           self.image_cache[url] = { error = "Failed to parse image output" }
         end
-        self._image_version = (self._image_version or 0) + 1
         pcall(os.remove, out_file)
       else
         self.image_cache[url] = { error = "Image converter produced no output" }
@@ -1305,7 +1364,7 @@ function MarkdownView:_draw_wrapped_lines(wlines, x_start, y_start, lh, base_col
 
         if tok.type == "code" or tok.type == "code_link" then
           local epad = math.floor(2 * sc)
-          local bg_w = math.ceil(tf:get_width(tok.text) + epad * 2)
+          local bg_w = math.ceil(tw + epad * 2)
           local bg_h = tf:get_height() + math.floor(2 * sc)
           local bg_y = ly + math.floor((lh - bg_h) / 2)
           renderer.draw_rect(math.floor(cur_x - epad), bg_y, bg_w, bg_h, style.line_highlight or style.background2)
@@ -1316,12 +1375,13 @@ function MarkdownView:_draw_wrapped_lines(wlines, x_start, y_start, lh, base_col
 
         if tok.type == "strike" then
           local sy = ly + math.floor(lh / 2)
-          renderer.draw_rect(cur_x, sy, math.max(1, tf:get_width(tok.text)), math.max(1, math.floor(sc)), tcol)
+          renderer.draw_rect(cur_x, sy, math.max(1, tw), math.max(1, math.floor(sc)), tcol)
         end
 
         if tok.url then
           local uy = ly + lh - math.max(2, math.floor(2 * sc))
-          renderer.draw_rect(cur_x, uy, math.max(1, tf:get_width(tok.text)), 1, accent)
+          local link_col = (self.hovered_link_url == tok.url) and (style.text or accent) or accent
+          renderer.draw_rect(cur_x, uy, math.max(1, tw), 1, link_col)
           local lx1, ly1 = math.max(vx1, cur_x), math.max(vy1, ly)
           local lx2, ly2 = math.min(vx2, cur_x + tw), math.min(vy2, ly + lh)
           if lx2 > lx1 and ly2 > ly1 then
@@ -1524,7 +1584,10 @@ function MarkdownView:draw()
           local rh = blk.row_heights[r_idx]
           if ry + rh >= vy1 and ry <= vy2 then
             if r_idx % 2 == 0 then
-              renderer.draw_rect(tbl_x + 1, ry, math.max(0, tbl_w - 2), rh, { (style.line_highlight or style.background2)[1], (style.line_highlight or style.background2)[2], (style.line_highlight or style.background2)[3], 85 })
+              local zebra_col = get_zebra_color(style.line_highlight or style.background2)
+              if zebra_col then
+                renderer.draw_rect(tbl_x + 1, ry, math.max(0, tbl_w - 2), rh, zebra_col)
+              end
             end
             if r_idx < #blk.wrapped_rows then
               renderer.draw_rect(tbl_x, ry + rh - 1, tbl_w, 1, style.divider or style.dim)
@@ -1562,26 +1625,27 @@ function MarkdownView:draw()
             local ry_px = math.floor(by + r[2] * scale)
             local rh_px = math.ceil(scale)
             if ry_px + rh_px >= vy1 and ry_px <= vy2 then
-              renderer.draw_rect(math.floor(base_x + r[1] * scale), ry_px, math.ceil(r[3] * scale), rh_px, { r[4], r[5], r[6], 255 })
+              local rcol = r.color
+              if not rcol then
+                rcol = { r[4], r[5], r[6], 255 }
+                r.color = rcol
+              end
+              renderer.draw_rect(math.floor(base_x + r[1] * scale), ry_px, math.ceil(r[3] * scale), rh_px, rcol)
             end
           end
           local ctrl_y = by + img_h + math.floor(4 * sc)
-          if self.zoom_timer and self.zoom_timer[blk.url] and system.get_time() > self.zoom_timer[blk.url] then
-            self.zoom_timer[blk.url] = nil
-            self:get_image_data(blk.url, math.floor(img_w), math.floor(img_h), true)
-          end
           local controls = {
-            { label = "[-] Zoom Out", action = function()
+            { id = "img_out_" .. blk.url, label = "[-] Zoom Out", action = function()
                 self.image_scales[blk.url] = math.max(0.2, scale - 0.2)
-                self._image_version = (self._image_version or 0) + 1
+                self:_reflow_images()
                 self.zoom_timer[blk.url] = system.get_time() + 0.5
               end },
-            { label = "[+] Zoom In", action = function()
+            { id = "img_in_" .. blk.url, label = "[+] Zoom In", action = function()
                 self.image_scales[blk.url] = scale + 0.2
-                self._image_version = (self._image_version or 0) + 1
+                self:_reflow_images()
                 self.zoom_timer[blk.url] = system.get_time() + 0.5
               end },
-            { label = "[HD] Max Res", action = function()
+            { id = "img_hd_" .. blk.url, label = "[HD] Max Res", action = function()
                 self:get_image_data(blk.url, 800, 800, true)
               end },
           }
@@ -1589,11 +1653,16 @@ function MarkdownView:draw()
           local ch = self.fonts.normal:get_height()
           for _, ctrl in ipairs(controls) do
             local cw_btn = self.fonts.normal:get_width(ctrl.label)
-            renderer.draw_text(self.fonts.normal, ctrl.label, cx, ctrl_y, accent)
+            local is_btn_hover = (self.hovered_btn_id == ctrl.id)
+            local btn_col = is_btn_hover and (style.text or accent) or accent
+            renderer.draw_text(self.fonts.normal, ctrl.label, cx, ctrl_y, btn_col)
+            if is_btn_hover then
+              renderer.draw_rect(cx, ctrl_y + ch - 1, cw_btn, 1, btn_col)
+            end
             local bx1, by1 = math.max(vx1, cx), math.max(vy1, ctrl_y)
             local bx2, by2 = math.min(vx2, cx + cw_btn), math.min(vy2, ctrl_y + ch)
             if bx2 > bx1 and by2 > by1 then
-              table.insert(self.buttons, { x = bx1, y = by1, w = bx2 - bx1, h = by2 - by1, action = ctrl.action })
+              table.insert(self.buttons, { id = ctrl.id, x = bx1, y = by1, w = bx2 - bx1, h = by2 - by1, action = ctrl.action })
             end
             cx = cx + cw_btn + math.floor(14 * sc)
           end
@@ -1705,7 +1774,7 @@ function MarkdownView:on_mouse_wheel(dy, x, y)
       if mx >= link.x and mx < link.x + link.w and my >= link.y and my < link.y + link.h then
         local url = link.url
         self.image_scales[url] = math.max(0.2, (self.image_scales[url] or 1.5) + (dy * 0.1))
-        self._image_version = (self._image_version or 0) + 1
+        self:_reflow_images()
         self.zoom_timer = self.zoom_timer or {}
         self.zoom_timer[url] = system.get_time() + 0.5
         core.redraw = true
@@ -1735,11 +1804,16 @@ function MarkdownView:on_mouse_moved(x, y, dx, dy)
     self.cursor = "arrow"
     return true
   end
+  local prev_btn_id = self.hovered_btn_id
+  local prev_link_url = self.hovered_link_url
+  self.hovered_btn_id = nil
+  self.hovered_link_url = nil
   local hovering_link = false
   if self.buttons then
-    for _, btn in ipairs(self.buttons) do
+    for i, btn in ipairs(self.buttons) do
       if x >= btn.x and x < btn.x + btn.w and y >= btn.y and y < btn.y + btn.h then
         hovering_link = true
+        self.hovered_btn_id = btn.id or btn.label or ("btn_" .. i)
         break
       end
     end
@@ -1748,9 +1822,13 @@ function MarkdownView:on_mouse_moved(x, y, dx, dy)
     for _, link in ipairs(self.links) do
       if x >= link.x and x < link.x + link.w and y >= link.y and y < link.y + link.h then
         hovering_link = true
+        self.hovered_link_url = link.url
         break
       end
     end
+  end
+  if prev_btn_id ~= self.hovered_btn_id or prev_link_url ~= self.hovered_link_url then
+    core.redraw = true
   end
   if hovering_link then
     self.cursor = "hand"
@@ -1766,13 +1844,31 @@ function MarkdownView:on_mouse_left()
   self.mouse_x = nil
   self.mouse_y = nil
   self.cursor = "arrow"
+  if self.hovered_btn_id or self.hovered_link_url then
+    self.hovered_btn_id = nil
+    self.hovered_link_url = nil
+    core.redraw = true
+  end
 end
 
 function MarkdownView:update()
   MarkdownView.super.update(self)
-  if self.copy_flash_id and system.get_time() > (self.copy_flash_until or 0) then
+  local now = system.get_time()
+  if self.copy_flash_id and now > (self.copy_flash_until or 0) then
     self.copy_flash_id = nil
     core.redraw = true
+  end
+  if self.zoom_timer then
+    for url, deadline in pairs(self.zoom_timer) do
+      if deadline and now > deadline then
+        self.zoom_timer[url] = nil
+        local img_data = self.image_cache and self.image_cache[url]
+        if type(img_data) == "table" and img_data.w and img_data.h then
+          local scale = (self.image_scales and self.image_scales[url]) or 1.5
+          self:get_image_data(url, math.floor(img_data.w * scale), math.floor(img_data.h * scale), true)
+        end
+      end
+    end
   end
 end
 

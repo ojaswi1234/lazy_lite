@@ -23,6 +23,23 @@ local View    = require "core.view"
 local process = require "process"
 local system  = require "system"
 local assessment = require "plugins.leetcode_assessment"
+local ui_smooth  = require "libraries.ui_smooth"
+
+local _LC_FLOAT_RED   = { 255, 102, 102, 255 }
+local _LC_FLOAT_GREEN = {  76, 230, 128, 255 }
+local _LC_BULLET_COL  = { common.color("#888888") }
+local _LC_BORDER_COL  = { common.color("#5E6D82") }
+local _LC_ALPHA_CACHE = {}
+local function lc_alpha(col, a)
+  if type(col) ~= "table" then return col end
+  local key = (col[1] or 0) .. ":" .. (col[2] or 0) .. ":" .. (col[3] or 0) .. ":" .. a
+  local cached = _LC_ALPHA_CACHE[key]
+  if not cached then
+    cached = { col[1] or 0, col[2] or 0, col[3] or 0, a }
+    _LC_ALPHA_CACHE[key] = cached
+  end
+  return cached
+end
 local PATHSEP = PATHSEP or package.config:sub(1,1)
 local USERDIR = USERDIR or (os.getenv("USERPROFILE") or os.getenv("HOME")) .. "/.config/lite-xl"
 
@@ -1003,17 +1020,45 @@ end
 function LeetCodeView:update()
   LeetCodeView.super.update(self)
 
+  local dt = core.frame_delta or (1 / (config.fps or 60))
   self.target_size = self.target_size or (800 * SCALE)
   self:move_towards(self.size, "x", self.target_size)
 
-  if self._search_timer then
-    if system.get_time() >= self._search_timer then
-      self._search_timer = nil
-      self.page_skip     = 0
-      command.perform("leetcode:fetch-list")
-    else
-      core.redraw = true
-    end
+  local scrolled = false
+  if self.scroll_y == 0 and (self._prev_scroll_y or 0) ~= 0 then
+    self.scroll_to_y = 0
+  end
+  if self.scroll_to_y and math.abs(self.scroll_to_y - (self.scroll_y or 0)) > 0.3 then
+    self.scroll_y = ui_smooth.lerp(self.scroll_y or 0, self.scroll_to_y, 18, dt)
+    scrolled = true
+  elseif self.scroll_to_y then
+    self.scroll_y = self.scroll_to_y
+  end
+  self._prev_scroll_y = self.scroll_y
+
+  if self.list_scroll_y == 0 and (self._prev_list_scroll_y or 0) ~= 0 then
+    self.list_scroll_to_y = 0
+  end
+  if self.list_scroll_to_y and math.abs(self.list_scroll_to_y - (self.list_scroll_y or 0)) > 0.3 then
+    self.list_scroll_y = ui_smooth.lerp(self.list_scroll_y or 0, self.list_scroll_to_y, 18, dt)
+    scrolled = true
+  elseif self.list_scroll_to_y then
+    self.list_scroll_y = self.list_scroll_to_y
+  end
+  self._prev_list_scroll_y = self.list_scroll_y
+
+  if self.trend_scroll_to_y and math.abs(self.trend_scroll_to_y - (self.trend_scroll_y or 0)) > 0.3 then
+    self.trend_scroll_y = ui_smooth.lerp(self.trend_scroll_y or 0, self.trend_scroll_to_y, 18, dt)
+    scrolled = true
+  elseif self.trend_scroll_to_y then
+    self.trend_scroll_y = self.trend_scroll_to_y
+  end
+  if scrolled then core.redraw = true end
+
+  if self._search_timer and system.get_time() >= self._search_timer then
+    self._search_timer = nil
+    self.page_skip     = 0
+    command.perform("leetcode:fetch-list")
   end
 
   -- animate spinner when in update state
@@ -2546,8 +2591,8 @@ local function draw_rich_content(font, text, x, y, max_w, scroll_offset)
 
   if lc_view then lc_view.image_links = lc_view.image_links or {} end
 
-  local bullet_color  = {common.color("#888888")}
-  local border_color  = {common.color("#5E6D82")}
+  local bullet_color  = _LC_BULLET_COL
+  local border_color  = _LC_BORDER_COL
   local dim           = style.dim
   local main_fg       = style.text
   local in_table      = false
@@ -2581,7 +2626,7 @@ local function draw_rich_content(font, text, x, y, max_w, scroll_offset)
       local pad = 8 * SCALE
       local pill_h = math.floor(font:get_height() + 6 * SCALE)
       cy = cy + lh * 0.3
-      renderer.draw_rect(cx - pad, cy, tw + pad * 2, pill_h, {style.accent[1], style.accent[2], style.accent[3], 35})
+      renderer.draw_rect(cx - pad, cy, tw + pad * 2, pill_h, lc_alpha(style.accent, 35))
       renderer.draw_rect(cx - pad, cy, 3 * SCALE, pill_h, style.accent)
       renderer.draw_text(font, banner_txt, cx, cy + 3 * SCALE, style.accent)
       cy = cy + pill_h + lh * 0.2
@@ -3513,6 +3558,37 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
   return false
 end
 
+function LeetCodeView:on_mouse_moved(mx, my, dx, dy)
+  LeetCodeView.super.on_mouse_moved(self, mx, my, dx, dy)
+  self.mouse_x = mx
+  self.mouse_y = my
+  local prev_hov = self.hovered_row_idx
+  self.hovered_row_idx = nil
+  local over_hand = false
+  if self.state == "list" and not self.show_company_modal and not self.show_pattern_modal and self.problem_rows then
+    for _, r in ipairs(self.problem_rows) do
+      if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
+        self.hovered_row_idx = r.idx
+        over_hand = true
+        break
+      end
+    end
+  end
+  for _, btn_rect in ipairs({
+    self.random_btn_rect, self.study_plan_btn_rect, self.update_db_btn_rect,
+    self.page_prev_rect, self.company_modal_close_rect, self.pattern_modal_close_rect
+  }) do
+    if btn_rect and mx >= btn_rect.x and mx <= btn_rect.x + btn_rect.w and my >= btn_rect.y and my <= btn_rect.y + btn_rect.h then
+      over_hand = true
+      break
+    end
+  end
+  if prev_hov ~= self.hovered_row_idx then
+    core.redraw = true
+  end
+  core.request_cursor(over_hand and "hand" or "arrow")
+end
+
 function LeetCodeView:on_mouse_wheel(delta)
   if self.show_company_modal then
     if delta < 0 then
@@ -3565,17 +3641,20 @@ function LeetCodeView:on_mouse_wheel(delta)
     local my = core.root_view and core.root_view.mouse and core.root_view.mouse.y or 0
     local r = self.trend_panel_rect
     if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      self.trend_scroll_y = math.max(0, math.min(self.trend_max_scroll or 0, (self.trend_scroll_y or 0) - delta * 40))
+      local base_s = self.trend_scroll_to_y or self.trend_scroll_y or 0
+      self.trend_scroll_to_y = math.max(0, math.min(self.trend_max_scroll or 0, base_s - delta * 48 * SCALE))
       core.redraw = true
       return true
     end
   end
 
   if self.state == "problem" or self.state == "assessment_session" then
-    self.scroll_y = math.max(0, math.min(self.max_scroll or 0, self.scroll_y - delta * 40))
+    local base_s = self.scroll_to_y or self.scroll_y or 0
+    self.scroll_to_y = math.max(0, math.min(self.max_scroll or 0, base_s - delta * 48 * SCALE))
     core.redraw = true
   elseif self.state == "list" then
-    self.list_scroll_y = math.max(0, math.min(self.list_max_scroll or math.huge, (self.list_scroll_y or 0) - delta * 40))
+    local base_s = self.list_scroll_to_y or self.list_scroll_y or 0
+    self.list_scroll_to_y = math.max(0, math.min(self.list_max_scroll or math.huge, base_s - delta * 48 * SCALE))
     core.redraw = true
   end
   return true
@@ -3641,16 +3720,24 @@ function LeetCodeView:draw_company_modal(x, y, w, h)
 
   hy = hy + sh + 12*SCALE
 
-  -- Filter Companies across slug and display name
+  -- Filter Companies across slug and display name (memoized by query)
   local q = (self.company_search_input or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
-  local q_slug = q:gsub("%s+", "-")
-  local matching = {}
-  for _, c in ipairs(COMPANIES or {}) do
-    local disp = (COMPANY_META[c] and COMPANY_META[c].name) or format_company_name(c)
-    local disp_lower = disp:lower()
-    if q == "" or c:find(q, 1, true) or c:find(q_slug, 1, true) or disp_lower:find(q, 1, true) then
-      table.insert(matching, c)
+  local match_sig = q .. ":" .. tostring(#(COMPANIES or {}))
+  local matching
+  if self._comp_filter_sig == match_sig and self._comp_filter_res then
+    matching = self._comp_filter_res
+  else
+    local q_slug = q:gsub("%s+", "-")
+    matching = {}
+    for _, c in ipairs(COMPANIES or {}) do
+      local disp = (COMPANY_META[c] and COMPANY_META[c].name) or format_company_name(c)
+      local disp_lower = disp:lower()
+      if q == "" or c:find(q, 1, true) or c:find(q_slug, 1, true) or disp_lower:find(q, 1, true) then
+        table.insert(matching, c)
+      end
     end
+    self._comp_filter_sig = match_sig
+    self._comp_filter_res = matching
   end
 
   self.company_matching_count = #matching
@@ -5051,7 +5138,7 @@ function LeetCodeView:draw()
     if tx + sp_w > cx + cw then tx = cx; cy = cy + th + 6*SCALE end
     self.study_plan_btn_rect = {x=tx, y=cy, w=sp_w, h=th}
     local sp_acc = LC_COLORS.accepted or style.accent
-    renderer.draw_rect(tx, cy, sp_w, th, {sp_acc[1], sp_acc[2], sp_acc[3], 0.12})
+    renderer.draw_rect(tx, cy, sp_w, th, lc_alpha(sp_acc, 30))
     renderer.draw_rect(tx, cy, sp_w, 1*SCALE, sp_acc)
     renderer.draw_text(style.font, sp_lbl, tx + 7*SCALE, cy + 3*SCALE, sp_acc)
 
@@ -5163,7 +5250,7 @@ function LeetCodeView:draw()
         self.dropdown_rect = {x=cx, y=cy, w=300*SCALE, h=drop_h}
         self.dropdown_items = {}
         renderer.draw_rect(cx, cy, 300*SCALE, drop_h, style.background3)
-        renderer.draw_rect(cx, cy, 300*SCALE, drop_h, style.accent)
+        ui_smooth.draw_outline(cx, cy, 300*SCALE, drop_h, style.accent, 1)
         for di, itm in ipairs(items) do
           local iy = cy + (di - 1) * 24*SCALE
           renderer.draw_text(style.font, prefix .. itm, cx + 8*SCALE, iy + 4*SCALE, style.text)
@@ -5195,7 +5282,8 @@ function LeetCodeView:draw()
     for pi, prob in ipairs(problems) do
       if row_y + 24*SCALE >= cy and row_y <= cy + list_max_h then
         local is_sel = (self.selected_idx == pi)
-        local bg = is_sel and style.background3 or ((pi % 2 == 0) and style.background2 or style.background)
+        local is_hov = (self.hovered_row_idx == pi)
+        local bg = is_sel and style.background3 or (is_hov and (style.line_highlight or style.background2) or ((pi % 2 == 0) and style.background2 or style.background))
         renderer.draw_rect(cx, row_y, cw, 24*SCALE, bg)
         if is_sel then renderer.draw_rect(cx, row_y, 3*SCALE, 24*SCALE, style.accent) end
 
@@ -6006,6 +6094,26 @@ function StudyPlanView:on_mouse_pressed(btn, x, y, clicks)
   return false
 end
 
+function StudyPlanView:on_mouse_moved(x, y, dx, dy)
+  StudyPlanView.super.on_mouse_moved(self, x, y, dx, dy)
+  local prev_z = self._hovered_zone_key
+  local cur_z = nil
+  if self.click_zones then
+    for i = #self.click_zones, 1, -1 do
+      local z = self.click_zones[i]
+      if x >= z.x and x <= z.x + z.w and y >= z.y and y <= z.y + z.h then
+        cur_z = tostring(z.action) .. ":" .. tostring(z.slug or z.name or z.idx or i)
+        break
+      end
+    end
+  end
+  self._hovered_zone_key = cur_z
+  if prev_z ~= cur_z then
+    core.redraw = true
+  end
+  core.request_cursor(cur_z and "hand" or "arrow")
+end
+
 function StudyPlanView:on_mouse_wheel(delta, ...)
   if self.show_dropdown then
     return true
@@ -6153,7 +6261,7 @@ function StudyPlanView:draw()
     renderer.draw_text(style.font, "Loading plan data...", lx, ly, style.dim)
     ly = ly + fh + 8
   elseif not self.plan_data then
-    renderer.draw_text(style.font, "Failed to load plan. Check your connection.", lx, ly, { 1, 0.4, 0.4, 1 })
+    renderer.draw_text(style.font, "Failed to load plan. Check your connection.", lx, ly, _LC_FLOAT_RED)
     ly = ly + fh + 8
   else
     local groups = self.plan_data.planSubGroups or {}
@@ -6176,7 +6284,7 @@ function StudyPlanView:draw()
         for _, q in ipairs(qs) do
           local is_ac   = (q.status == "AC" or q.status == "PAST_SOLVED")
           local icon    = is_ac and "[+] " or "  "
-          local q_color = is_ac and (style.good or { 0.3, 0.9, 0.5, 1 }) or style.text
+          local q_color = is_ac and (style.good or _LC_FLOAT_GREEN) or style.text
           local q_hov   = (not self.show_dropdown) and (mx >= lx + 20 and mx <= lx + left_w and my >= ly and my <= ly + fh + 2 and my >= view_top and my <= view_bot)
           if q_hov then
             renderer.draw_rect(lx + 20, ly, left_w - 20, fh + 2, style.line_highlight)
@@ -6252,7 +6360,7 @@ function StudyPlanView:draw()
     renderer.draw_rect(right_x, ry, cal_panel_w, bar_h, style.background2 or style.background)
     local fill_w = total_q > 0 and math.floor(cal_panel_w * done_q / total_q) or 0
     if fill_w > 0 then
-      renderer.draw_rect(right_x, ry, fill_w, bar_h, LC_COLORS.accepted or { 0.3, 0.9, 0.5, 1 })
+      renderer.draw_rect(right_x, ry, fill_w, bar_h, LC_COLORS.accepted or _LC_FLOAT_GREEN)
     end
     ry = ry + bar_h + 16
   end

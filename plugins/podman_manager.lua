@@ -341,7 +341,7 @@ local function draw_icon_btn(self, icon, bx, by, color, action_fn, tooltip, visi
   if self.mouse_x and self.mouse_y and cx2 > cx1 and cy2 > cy1 then
     if self.mouse_x >= cx1 and self.mouse_x <= cx2 and self.mouse_y >= cy1 and self.mouse_y <= cy2 then
       hovered = true
-      self.hovered_btn = true
+      self.hovered_any_btn = true
     end
   end
 
@@ -350,16 +350,19 @@ local function draw_icon_btn(self, icon, bx, by, color, action_fn, tooltip, visi
 end
 
 function PodmanView:get_scrollable_size()
-  return self.content_height or math.huge
+  return math.max(self.size.y, self.content_height or self.size.y)
 end
 
 function PodmanView:draw()
   if not self.visible or self.size.x <= 1 then
     self.buttons = {}
     self.hovered_btn = nil
+    self.hovered_any_btn = false
     return
   end
   self:draw_background(style.background2)
+  local view_top = self.position.y
+  local view_bot = self.position.y + self.size.y
   core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
   local start_y = self.position.y - self.scroll.y
   local x, y = self.position.x, start_y
@@ -370,12 +373,13 @@ function PodmanView:draw()
                     self.mouse_y >= self.position.y and self.mouse_y <= self.position.y + self.size.y
 
   self.buttons = {}
-  self.hovered_btn = false
+  self.hovered_any_btn = false
   
   -- Header
   renderer.draw_text(style.font, "Podman Manager", x + 10 * SCALE, y + 10 * SCALE, style.accent)
   local h_refresh = y + 10 * SCALE
   draw_icon_btn(self, "\u{f021}", x + w - 50 * SCALE, h_refresh, style.text, function() self:refresh_all() end, "Refresh All")
+  renderer.draw_rect(x, y + 38 * SCALE, w, 1, style.divider or style.dim)
   
   y = y + 40 * SCALE
   
@@ -428,10 +432,12 @@ function PodmanView:draw()
       end
       
       for _, item in ipairs(sec.data) do
-        local item_hovered = (in_bounds and self.mouse_y >= y and self.mouse_y < y + 30 * SCALE)
-        renderer.draw_rect(x, y, w, 30 * SCALE, item_hovered and style.line_highlight or style.background)
-        
-        if sec.id == "compose" then
+        local row_h = 30 * SCALE
+        if y + row_h >= view_top and y <= view_bot then
+          local item_hovered = (in_bounds and self.mouse_y >= y and self.mouse_y < y + row_h)
+          renderer.draw_rect(x, y, w, row_h, item_hovered and style.line_highlight or style.background)
+          
+          if sec.id == "compose" then
           renderer.draw_text(style.icon_font, "\u{f490}", x + 20 * SCALE, y + 5 * SCALE, style.accent)
           core.push_clip_rect(x, y, math.max(10, w - 170 * SCALE), 30 * SCALE)
             renderer.draw_text(style.font, (item.name or "Unknown"), x + 40 * SCALE, y + 5 * SCALE, style.text)
@@ -465,8 +471,8 @@ function PodmanView:draw()
         elseif sec.id == "containers" then
           local c_col = (item.status or ""):match("Up") and PODMAN_COLORS.up or PODMAN_COLORS.exited
           renderer.draw_text(style.icon_font, "\u{f1b2}", x + 20 * SCALE, y + 5 * SCALE, c_col)
-          local max_content_w = math.max(20 * SCALE, w - 170 * SCALE)
-          core.push_clip_rect(x + 40 * SCALE, y, max_content_w - 40 * SCALE, 30 * SCALE)
+          local max_content_w = math.max(50 * SCALE, w - 170 * SCALE)
+          core.push_clip_rect(x + 40 * SCALE, y, math.max(10, max_content_w - 40 * SCALE), 30 * SCALE)
           local nx = renderer.draw_text(style.font, (item.name or "Unknown"), x + 40 * SCALE, y + 5 * SCALE, style.text)
           if item.ports and item.ports ~= "" then
             renderer.draw_text(style.font, "  [" .. item.ports .. "]", nx, y + 5 * SCALE, style.dim)
@@ -522,7 +528,7 @@ function PodmanView:draw()
           
         elseif sec.id == "images" then
           renderer.draw_text(style.icon_font, "\u{f490}", x + 20 * SCALE, y + 5 * SCALE, style.dim)
-          core.push_clip_rect(x, y, w - 100 * SCALE, 30 * SCALE)
+          core.push_clip_rect(x, y, math.max(10, w - 100 * SCALE), 30 * SCALE)
             local nx = renderer.draw_text(style.font, (item.repo or "Unknown") .. ":" .. (item.tag or "latest"), x + 40 * SCALE, y + 5 * SCALE, style.text)
             renderer.draw_text(style.font, item.size or "", nx + 10 * SCALE, y + 5 * SCALE, style.dim)
           core.pop_clip_rect()
@@ -564,7 +570,7 @@ function PodmanView:draw()
         elseif sec.id == "k8s" then
           local c_col = (item.status or ""):match("Running") and PODMAN_COLORS.up or PODMAN_COLORS.exited
           renderer.draw_text(style.icon_font, "\u{f1b3}", x + 20 * SCALE, y + 5 * SCALE, c_col)
-          core.push_clip_rect(x, y, w - 150 * SCALE, 30 * SCALE)
+          core.push_clip_rect(x, y, math.max(10, w - 150 * SCALE), 30 * SCALE)
             renderer.draw_text(style.font, (item.name or "Unknown"), x + 40 * SCALE, y + 5 * SCALE, style.text)
           core.pop_clip_rect()
           
@@ -615,7 +621,7 @@ function PodmanView:draw()
           end, "Delete", item_hovered)
         elseif sec.id == "local_pods" or sec.id == "local_deployments" then
           renderer.draw_text(style.icon_font, "\u{f15b}", x + 20 * SCALE, y + 5 * SCALE, style.dim)
-          core.push_clip_rect(x, y, w - 110 * SCALE, 30 * SCALE)
+          core.push_clip_rect(x, y, math.max(10, w - 110 * SCALE), 30 * SCALE)
             renderer.draw_text(style.font, item.short or "Unknown", x + 40 * SCALE, y + 5 * SCALE, style.text)
           core.pop_clip_rect()
           
@@ -635,6 +641,7 @@ function PodmanView:draw()
               self:refresh_k8s()
             end) 
           end, "Delete (kubectl delete -f)", item_hovered)
+        end
         end
         
         y = y + 30 * SCALE
@@ -661,11 +668,13 @@ function PodmanView:on_mouse_moved(x, y, dx, dy)
   end
 
   local old_btn = self.hovered_btn
+  local old_row_y = self._hovered_row_y
   self.mouse_x = x
   self.mouse_y = y
 
   if PodmanView.super.on_mouse_moved(self, x, y, dx, dy) then
     self.hovered_btn = nil
+    self._hovered_row_y = nil
     return true
   end
   
@@ -681,6 +690,9 @@ function PodmanView:on_mouse_moved(x, y, dx, dy)
   end
   self.hovered_btn = hovered
 
+  local rel_y = y - (self.position.y - (self.scroll and self.scroll.y or 0))
+  self._hovered_row_y = math.floor(rel_y / (25 * SCALE))
+
   if self.hovered_btn then
     self.cursor = "hand"
     core.request_cursor("hand")
@@ -689,7 +701,7 @@ function PodmanView:on_mouse_moved(x, y, dx, dy)
     core.request_cursor("arrow")
   end
 
-  if old_btn ~= self.hovered_btn then
+  if old_btn ~= self.hovered_btn or old_row_y ~= self._hovered_row_y then
     core.redraw = true
   end
   return true
@@ -699,6 +711,7 @@ function PodmanView:on_mouse_left()
   self.mouse_x = nil
   self.mouse_y = nil
   self.hovered_btn = nil
+  self._hovered_row_y = nil
   self.buttons = {}
   self.cursor = "arrow"
   core.redraw = true

@@ -28,6 +28,21 @@ local _COLOR_CACHE_24 = {200,200,200,255}
 local _COLOR_CACHE_25 = { 255, 100, 100, 255 }
 local _COLOR_CACHE_26 = {220,60,60,255}
 local _COLOR_CACHE_27 = { 255, 255, 255, 255 }
+local ui_s = require "libraries.ui_smooth"
+local _C_AUTO_STOP_BG = { 102, 40, 40, 255 }
+local _C_AUTO_STOP_FG = { 251, 73, 52, 255 }
+local _C_AUTOPILOT_BG = { 45, 90, 56, 255 }
+local _C_AUTOPILOT_FG = { 184, 187, 38, 255 }
+local _C_READONLY_BG  = { 107, 78, 38, 255 }
+local _C_READONLY_FG  = { 250, 189, 47, 255 }
+local _C_SEND_STOP_HV = { 242, 99, 99, 255 }
+local _C_SEND_STOP_ID = { 217, 76, 76, 255 }
+local _C_IMG_RECT_PX  = { 0, 0, 0, 255 }
+local _C_SCROLL_THUMB = { 120, 120, 130, 120 }
+local _C_GEN_ACC_FG   = { 120, 225, 140, 255 }
+local _C_GEN_ACC_BD   = { 70, 175, 95, 255 }
+local _C_GEN_REJ_FG   = { 245, 115, 115, 255 }
+local _C_GEN_REJ_BD   = { 180, 75, 75, 255 }
 local _COLOR_CACHE_28 = {200, 50, 50, 255}
 local _COLOR_CACHE_29 = { 0, 50, 150, 255 }
 local _COLOR_CACHE_30 = {84, 52, 20, 255}
@@ -2431,6 +2446,7 @@ function AGView:_add_chat()
     process = nil,
     tmpfile = nil,
     scroll_y = 0,
+    target_scroll_y = 0,
     max_scroll = 0,
     sessions = {},
     has_session = false,
@@ -4018,27 +4034,82 @@ function AGView:update()
   end
   self.tick = (self.tick + 1) % 120
 
-  if self._pending_reparse_at and system.get_time() >= self._pending_reparse_at then
+  local now_u = system.get_time()
+  local dt_u = self._last_update_t and (now_u - self._last_update_t) or 0.016
+  self._last_update_t = now_u
+
+  if self._pending_reparse_at and now_u >= self._pending_reparse_at then
     self._pending_reparse_at = nil
     core.redraw = true
   end
 
-  if self._drag_resize_deadline and system.get_time() >= self._drag_resize_deadline then
+  if self._drag_resize_deadline and now_u >= self._drag_resize_deadline then
     self._drag_resize_deadline = nil
     core.redraw = true
   end
 
-  -- Size animation (treeview pattern)
+  -- Size animation (dt-smooth slide open and slide close)
   local dest = self.visible and self.target_size or 0
   self:move_towards(self.size, "x", dest, nil, "antigravity")
+  if not self.visible and self._closing_after_slide and self.size.x <= 1 then
+    local cnode = core.root_view.root_node:get_node_for_view(self)
+    self._closing_after_slide = nil
+    if cnode then
+      for i = #cnode.views, 1, -1 do
+        cnode:close_view(core.root_view.root_node, cnode.views[i])
+      end
+    end
+    rawset(_G, "_ag_sidebar_node", nil)
+    return
+  end
 
-  if self.voice_active then
-    local now_v = system.get_time()
-    if not self._last_voice_redraw or (now_v - self._last_voice_redraw) >= 0.066 then
-      self._last_voice_redraw = now_v
+  -- Smooth dt-independent scroll interpolation across chat and all modals
+  local animating_scroll = false
+  local function step_scroll(cur_val, target_val, max_v)
+    if target_val == nil then return cur_val or 0, nil end
+    local clamped = math.max(0, math.min(max_v or math.huge, target_val))
+    local next_v, moved = ui_s.lerp(cur_val or 0, clamped, dt_u, 20)
+    if moved then animating_scroll = true end
+    return next_v, clamped
+  end
+  local st_cur = self:state()
+  if st_cur then
+    local ns, tc = step_scroll(st_cur.scroll_y, st_cur.target_scroll_y, st_cur.max_scroll)
+    st_cur.scroll_y = ns
+    st_cur.target_scroll_y = tc
+  end
+  for _, pair in ipairs({
+    { "preview_scroll_y", "preview_target_scroll_y", "preview_max_scroll" },
+    { "market_scroll_y",  "market_target_scroll_y",  "market_max_scroll"  },
+    { "api_scroll_y",     "api_target_scroll_y",     "api_max_scroll"     },
+    { "usage_scroll_y",   "usage_target_scroll_y",   "usage_max_scroll"   },
+    { "history_scroll_y", "history_target_scroll_y", "history_max_scroll" },
+    { "model_scroll_y",   "model_target_scroll_y",   "model_max_scroll"   },
+  }) do
+    if self[pair[2]] ~= nil then
+      local nv, tc = step_scroll(self[pair[1]], self[pair[2]], self[pair[3]])
+      self[pair[1]] = nv
+      self[pair[2]] = tc
+    end
+  end
+  if animating_scroll then
+    core.redraw = true
+  end
+
+  -- Gentle 12fps pulse for elapsed clock while AI request is in-flight
+  if st_cur and st_cur.status == "running" then
+    if not self._last_run_pulse or (now_u - self._last_run_pulse) >= 0.083 then
+      self._last_run_pulse = now_u
       core.redraw = true
     end
-  elseif (self._drop_flash_until and system.get_time() <= self._drop_flash_until + 0.05) or self:_active_drag_info() then
+  end
+
+  if self.voice_active then
+    if not self._last_voice_redraw or (now_u - self._last_voice_redraw) >= 0.066 then
+      self._last_voice_redraw = now_u
+      core.redraw = true
+    end
+  elseif (self._drop_flash_until and now_u <= self._drop_flash_until + 0.05) or self:_active_drag_info() then
     core.redraw = true
   end
 
@@ -5329,26 +5400,26 @@ function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, actio
   self._model_rect = { x = mx, y = my, w = math.min(mw, m_clip_w), h = mh }
 
   -- Draw Stop Editor Automation Toggle
-  local ed_bg = no_ed and { common.color "#662828" } or (self.hover_ed_auto_btn and P.bg_btn_hl or _COLOR_CACHE_22)
-  local ed_fg = no_ed and { common.color "#FB4934" } or P.fg_muted
+  local ed_bg = no_ed and _C_AUTO_STOP_BG or (self.hover_ed_auto_btn and P.bg_btn_hl or _COLOR_CACHE_22)
+  local ed_fg = no_ed and _C_AUTO_STOP_FG or P.fg_muted
   renderer.draw_rect(ed_x, my, ed_w, mh, ed_bg)
-  draw_rect_outline(ed_x, my, ed_w, mh, no_ed and { common.color "#FB4934" } or P.border)
+  draw_rect_outline(ed_x, my, ed_w, mh, no_ed and _C_AUTO_STOP_FG or P.border)
   draw_text_emoji(small_font, ed_lbl, ed_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), ed_fg)
   self._ed_auto_rect = { x = ed_x, y = my, w = ed_w, h = mh }
 
   -- Draw Autopilot
-  local auto_bg = config.ai_sidebar.autopilot and { common.color "#2D5A38" } or (self.hover_auto_btn and P.bg_btn_hl or _COLOR_CACHE_22)
-  local auto_fg = config.ai_sidebar.autopilot and { common.color "#B8BB26" } or P.fg_muted
+  local auto_bg = config.ai_sidebar.autopilot and _C_AUTOPILOT_BG or (self.hover_auto_btn and P.bg_btn_hl or _COLOR_CACHE_22)
+  local auto_fg = config.ai_sidebar.autopilot and _C_AUTOPILOT_FG or P.fg_muted
   renderer.draw_rect(auto_x, my, auto_w, mh, auto_bg)
-  draw_rect_outline(auto_x, my, auto_w, mh, config.ai_sidebar.autopilot and { common.color "#B8BB26" } or P.border)
+  draw_rect_outline(auto_x, my, auto_w, mh, config.ai_sidebar.autopilot and _C_AUTOPILOT_FG or P.border)
   renderer.draw_text(small_font, auto_lbl, auto_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), auto_fg)
   self._auto_rect = { x = auto_x, y = my, w = auto_w, h = mh }
 
   -- Draw Read-Only
-  local ro_bg = config.ai_sidebar.read_only and { common.color "#6B4E26" } or (self.hover_ro_btn and P.bg_btn_hl or _COLOR_CACHE_22)
-  local ro_fg = config.ai_sidebar.read_only and { common.color "#FABD2F" } or P.fg_muted
+  local ro_bg = config.ai_sidebar.read_only and _C_READONLY_BG or (self.hover_ro_btn and P.bg_btn_hl or _COLOR_CACHE_22)
+  local ro_fg = config.ai_sidebar.read_only and _C_READONLY_FG or P.fg_muted
   renderer.draw_rect(ro_x, my, ro_w, mh, ro_bg)
-  draw_rect_outline(ro_x, my, ro_w, mh, config.ai_sidebar.read_only and { common.color "#FABD2F" } or P.border)
+  draw_rect_outline(ro_x, my, ro_w, mh, config.ai_sidebar.read_only and _C_READONLY_FG or P.border)
   renderer.draw_text(small_font, ro_lbl, ro_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), ro_fg)
   self._ro_rect = { x = ro_x, y = my, w = ro_w, h = mh }
 
@@ -5375,7 +5446,7 @@ function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, actio
   local send_y = act_y + math.floor((action_row_h - send_h) / 2)
   local send_bg
   if is_running then
-    send_bg = self.hover_send and { common.color "#F26363" } or { common.color "#D94C4C" }
+    send_bg = self.hover_send and _C_SEND_STOP_HV or _C_SEND_STOP_ID
   else
     send_bg = self.hover_send and P.bg_btn_hl or P.bg_btn
   end
@@ -5388,10 +5459,10 @@ function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, actio
     local iy = send_y + math.floor((send_h - 8 * SCALE) / 2)
     renderer.draw_rect(ix, iy, 8 * SCALE, 8 * SCALE, _COLOR_CACHE_33)
   else
-    local s_icon = ">"
+    local s_icon = "\u{f1d8}"
     local scx = send_x + math.floor((send_w - style.icon_font:get_width(s_icon)) / 2)
     local scy = send_y + math.floor((send_h - style.icon_font:get_height()) / 2)
-    renderer.draw_text(style.icon_font, s_icon, scx, scy, P.fg)
+    renderer.draw_text(style.icon_font, s_icon, scx, scy, self.hover_send and P.fg_accent or P.fg)
   end
 
   self._send_rect = { x = send_x, y = send_y, w = send_w, h = send_h }
@@ -6734,7 +6805,8 @@ function AGView:draw()
               for _, r in ipairs(gcard.rect_data.rects) do
                 local ry_px = math.floor(img_y + r[2] * sy)
                 if ry_px + rh_px >= chat_top and ry_px <= chat_bot then
-                  renderer.draw_rect(math.floor(img_x + r[1] * sx), ry_px, math.max(1, math.ceil(r[3] * sx)), rh_px, { r[4], r[5], r[6], 255 })
+                  _C_IMG_RECT_PX[1], _C_IMG_RECT_PX[2], _C_IMG_RECT_PX[3] = r[4], r[5], r[6]
+                  renderer.draw_rect(math.floor(img_x + r[1] * sx), ry_px, math.max(1, math.ceil(r[3] * sx)), rh_px, _C_IMG_RECT_PX)
                 end
               end
             else
@@ -6746,9 +6818,9 @@ function AGView:draw()
             local by = cap_y + sf_h + 6 * SCALE
             local bh = 22 * SCALE
             local actions = {
-              { id = "accept", label = "Approve & Save", col = { 120, 225, 140, 255 }, bd = { 70, 175, 95, 255 } },
-              { id = "redo",   label = "Redo",           col = P.fg_accent,              bd = P.fg_accent },
-              { id = "reject", label = "Reject",         col = { 245, 115, 115, 255 }, bd = { 180, 75, 75, 255 } },
+              { id = "accept", label = "Approve & Save", col = _C_GEN_ACC_FG, bd = _C_GEN_ACC_BD },
+              { id = "redo",   label = "Redo",           col = P.fg_accent,     bd = P.fg_accent },
+              { id = "reject", label = "Reject",         col = _C_GEN_REJ_FG, bd = _C_GEN_REJ_BD },
             }
             local bx = box_x + 8 * SCALE
             for _, act in ipairs(actions) do
@@ -7129,23 +7201,25 @@ function AGView:draw()
   end
 
   local bottom_pad = math.max(160 * SCALE, input_h + 40 * SCALE)
-  self:state().max_scroll = math.max(0, (total_h + bottom_pad) - chat_h)
-  if self:state().scroll_to_bottom then
-    if self:state().scroll_y ~= self:state().max_scroll then
-      self:state().scroll_y = self:state().max_scroll
-      core.redraw = true
+  local st_c = self:state()
+  st_c.max_scroll = math.max(0, (total_h + bottom_pad) - chat_h)
+  if st_c.scroll_to_bottom then
+    st_c.target_scroll_y = st_c.max_scroll
+    if math.abs((st_c.scroll_y or 0) - st_c.max_scroll) <= 1 then
+      st_c.scroll_y = st_c.max_scroll
     end
-    self:state().scroll_to_bottom = false
+    st_c.scroll_to_bottom = false
   end
 
   -- Modern subtle scrollbar indicator for chat view
-  if self:state().max_scroll > 0 then
+  if st_c.max_scroll > 0 then
     local sb_w = 4 * SCALE
     local sb_x = x + w - sb_w - 2 * SCALE
-    local scroll_pct = (self:state().scroll_y or 0) / self:state().max_scroll
+    local scroll_pct = math.max(0, math.min(1, (st_c.scroll_y or 0) / st_c.max_scroll))
     local sb_h = math.max(20 * SCALE, math.floor((chat_h / (total_h + bottom_pad)) * chat_h))
     local sb_y = chat_top + math.floor(scroll_pct * (chat_h - sb_h))
-    renderer.draw_rect(sb_x, sb_y, sb_w, sb_h, { P.border[1], P.border[2], P.border[3], 120 })
+    ui_s.fill_alpha(_C_SCROLL_THUMB, P.border, 120)
+    renderer.draw_rect(sb_x, sb_y, sb_w, sb_h, _C_SCROLL_THUMB)
   end
 
   core.pop_clip_rect()
@@ -11078,25 +11152,33 @@ function AGView:on_mouse_wheel(dy)
     if self.active_tool_config then
       return true
     elseif self.active_skill_preview then
-      self.preview_scroll_y = math.max(0, math.min(self.preview_max_scroll or 0, (self.preview_scroll_y or 0) - dy * 45 * SCALE))
+      local cur_t = self.preview_target_scroll_y or self.preview_scroll_y or 0
+      self.preview_target_scroll_y = math.max(0, math.min(self.preview_max_scroll or 0, cur_t - dy * 45 * SCALE))
     else
-      self.market_scroll_y = math.max(0, math.min(self.market_max_scroll or 0, (self.market_scroll_y or 0) - dy * 45 * SCALE))
+      local cur_t = self.market_target_scroll_y or self.market_scroll_y or 0
+      self.market_target_scroll_y = math.max(0, math.min(self.market_max_scroll or 0, cur_t - dy * 45 * SCALE))
     end
   elseif self.show_api_view then
     local item_h = style.font:get_height() + 10 * SCALE
-    self.api_scroll_y = math.max(0, math.min(self.api_max_scroll or 0, (self.api_scroll_y or 0) - dy * item_h * 2))
+    local cur_t = self.api_target_scroll_y or self.api_scroll_y or 0
+    self.api_target_scroll_y = math.max(0, math.min(self.api_max_scroll or 0, cur_t - dy * item_h * 2))
   elseif self.show_usage_view then
     local item_h = style.code_font:get_height()
-    self.usage_scroll_y = math.max(0, math.min(self.usage_max_scroll or 0, (self.usage_scroll_y or 0) - dy * item_h * 3))
+    local cur_t = self.usage_target_scroll_y or self.usage_scroll_y or 0
+    self.usage_target_scroll_y = math.max(0, math.min(self.usage_max_scroll or 0, cur_t - dy * item_h * 3))
   elseif self.show_history_tree then
     local item_h = 36 * SCALE
-    self.history_scroll_y = math.max(0, math.min(self.history_max_scroll or 0, (self.history_scroll_y or 0) - dy * item_h))
+    local cur_t = self.history_target_scroll_y or self.history_scroll_y or 0
+    self.history_target_scroll_y = math.max(0, math.min(self.history_max_scroll or 0, cur_t - dy * item_h))
   elseif self.show_model_picker then
     local mf = style.font
     local item_h = mf:get_height() + 4 * SCALE
-    self.model_scroll_y = math.max(0, math.min(self.model_max_scroll or 0, (self.model_scroll_y or 0) - dy * item_h))
+    local cur_t = self.model_target_scroll_y or self.model_scroll_y or 0
+    self.model_target_scroll_y = math.max(0, math.min(self.model_max_scroll or 0, cur_t - dy * item_h))
   else
-    self:state().scroll_y = math.max(0, math.min(self:state().max_scroll, self:state().scroll_y - dy * (style.font:get_height() + 2 * SCALE) * 3))
+    local st = self:state()
+    local cur_t = st.target_scroll_y or st.scroll_y or 0
+    st.target_scroll_y = math.max(0, math.min(st.max_scroll or 0, cur_t - dy * (style.font:get_height() + 2 * SCALE) * 3))
   end
   core.redraw = true
   return true
@@ -11363,7 +11445,7 @@ command.add(nil, {
     local ai_is_active = node and (node.active_view == instance)
     
     if ai_is_active then
-      -- Toggle OFF: close everything in the sidebar and reset transient modals
+      -- Toggle OFF: smooth slide-out animation before closing node view
       instance.show_skills_modal = false
       instance.show_api_view = false
       instance.show_usage_view = false
@@ -11375,12 +11457,11 @@ command.add(nil, {
       if instance:state() then
         instance:state().mention_suggestions = nil
       end
-      for i = #node.views, 1, -1 do
-        node:close_view(core.root_view.root_node, node.views[i])
-      end
+      instance._closing_after_slide = true
       instance.visible = false
-      rawset(_G, "_ag_sidebar_node", nil)
+      core.redraw = true
     else
+      instance._closing_after_slide = nil
       -- Toggle ON: force AI open, closing any other plugin in the sidebar
       ensure_ai_tools_detected()
       if sidebar then

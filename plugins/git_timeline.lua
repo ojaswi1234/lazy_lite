@@ -37,6 +37,31 @@ local BRANCH_COLORS = {
   C.blue, C.green, C.orange, C.purple, C.red, C.cyan, C.yellow,
 }
 
+local _STATUS_BG_CACHE = {}
+local function get_status_bg(col)
+  local key = (col[1] or 0) .. ":" .. (col[2] or 0) .. ":" .. (col[3] or 0)
+  local c = _STATUS_BG_CACHE[key]
+  if not c then
+    c = { col[1], col[2], col[3], 42 }
+    _STATUS_BG_CACHE[key] = c
+  end
+  return c
+end
+
+local _LBL_COLOR_CACHE = {}
+local function get_label_colors(hex)
+  hex = tostring(hex or "888888")
+  local entry = _LBL_COLOR_CACHE[hex]
+  if not entry then
+    local r = tonumber(hex:sub(1, 2), 16) or 140
+    local g = tonumber(hex:sub(3, 4), 16) or 140
+    local b = tonumber(hex:sub(5, 6), 16) or 140
+    entry = { fg = { r, g, b, 240 }, bg = { r, g, b, 45 } }
+    _LBL_COLOR_CACHE[hex] = entry
+  end
+  return entry.fg, entry.bg
+end
+
 local function split_ws(str)
   local res = {}
   for w in str:gmatch("%S+") do res[#res + 1] = w end
@@ -156,6 +181,7 @@ function GitTimelineView:new()
   self.tabs = { "Changes", "Commits", "Branches", "Issues", "PRs" }
   self.active_tab = 2 -- Default to Commits while keeping Changes right beside it
   self.scroll_pos = {}
+  self._tab_scroll_h = {}
   self.hit_rects = {}
   self.hover_id = nil
 
@@ -169,6 +195,7 @@ function GitTimelineView:new()
 
   -- Commit graph state
   self.commits = {}
+  self.commit_by_hash = {}
   self.selected_commit = nil
   self.loading = true
   self.error_msg = nil
@@ -368,22 +395,27 @@ end
 
 function GitTimelineView:parse_and_build_graph(output)
   self.commits = {}
+  self.commit_by_hash = {}
   for line in output:gmatch("[^\r\n]+") do
     local hash, parents_str, refs, msg, author, date =
       line:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$")
     if hash and #hash >= 40 then
-      table.insert(self.commits, {
-        hash       = hash,
-        short_hash = hash:sub(1, 7),
-        parents    = (parents_str ~= "") and split_ws(parents_str) or {},
-        refs       = (refs ~= "") and refs or nil,
-        message    = msg or "",
-        author     = author or "",
-        date       = date or "",
-        row_index  = #self.commits + 1,
-        column     = 0,
-        color      = BRANCH_COLORS[1],
-      })
+      local parsed_refs = (refs ~= "") and self:parse_branches(refs) or {}
+      local c_obj = {
+        hash        = hash,
+        short_hash  = hash:sub(1, 7),
+        parents     = (parents_str ~= "") and split_ws(parents_str) or {},
+        refs        = (refs ~= "") and refs or nil,
+        parsed_refs = parsed_refs,
+        message     = msg or "",
+        author      = author or "",
+        date        = date or "",
+        row_index   = #self.commits + 1,
+        column      = 0,
+        color       = BRANCH_COLORS[1],
+      }
+      table.insert(self.commits, c_obj)
+      self.commit_by_hash[hash] = c_obj
     end
   end
   self:assign_graph_columns()
@@ -707,7 +739,7 @@ function GitTimelineView:draw()
 
   local content_h = math.max(0, y + h - content_y)
   self._content_y = content_y
-  renderer.set_clip_rect(x, content_y, w, content_h)
+  core.push_clip_rect(x, content_y, w, content_h)
 
   if self.active_tab == 1 then
     self:draw_changes_tab(x, content_y, w, content_h)
@@ -719,7 +751,8 @@ function GitTimelineView:draw()
     self:draw_gh_tab(self.active_tab - 3, x, content_y, w, content_h)
   end
 
-  renderer.set_clip_rect(x, y, w, h)
+  core.pop_clip_rect()
+  self._tab_scroll_h[self.active_tab] = self._last_scroll_h
   self:draw_scrollbar()
 end
 
@@ -857,6 +890,9 @@ function GitTimelineView:draw_branch_line(x1, y1, x2, y2, color)
 end
 
 function GitTimelineView:find_commit(hash)
+  if self.commit_by_hash and self.commit_by_hash[hash] then
+    return self.commit_by_hash[hash]
+  end
   for _, c in ipairs(self.commits) do
     if c.hash == hash then return c end
   end
@@ -946,12 +982,13 @@ function GitTimelineView:draw_commits_tab(x, content_y, w, content_h)
     end
 
     local tx = layout.msg_abs_x
-    for _, br in ipairs(self:parse_branches(commit.refs)) do
+    for _, br in ipairs(commit.parsed_refs or self:parse_branches(commit.refs)) do
       local bw = sf:get_width(br.name) + ph
       if tx + bw > layout.msg_abs_x + layout.msg_max_w * 0.45 then break end
       local b_bg = br.is_head and commit.color or C.pill_bg
+      local b_fg = br.is_head and C.white or style.text
       renderer.draw_rect(math.floor(tx), math.floor(cy - (fh + 4 * SCALE) * 0.5), math.ceil(bw), math.ceil(fh + 4 * SCALE), b_bg)
-      renderer.draw_text(sf, br.name, math.floor(tx + ph * 0.5), ty, C.white)
+      renderer.draw_text(sf, br.name, math.floor(tx + ph * 0.5), ty, b_fg)
       tx = tx + bw + math.floor(ph * 0.5)
     end
 
@@ -1130,15 +1167,17 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
 
   local list_y = content_y + fbar_h
   local list_h = math.max(0, content_h - fbar_h)
-  renderer.set_clip_rect(x, list_y, w, list_h)
+  core.push_clip_rect(x, list_y, w, list_h)
 
   if self.gh_loading[gh_idx] then
     renderer.draw_text(sf, "Loading...", x + pad, list_y + pad, style.dim)
     self._last_scroll_h = 80 * SCALE
+    core.pop_clip_rect()
     return
   elseif self.gh_error[gh_idx] then
     renderer.draw_text(sf, truncate_text(sf, self.gh_error[gh_idx], w - pad * 2), x + pad, list_y + pad, C.red)
     self._last_scroll_h = 80 * SCALE
+    core.pop_clip_rect()
     return
   end
 
@@ -1146,6 +1185,7 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
   if #items == 0 then
     renderer.draw_text(sf, "No matching items.", x + pad, list_y + pad, style.dim)
     self._last_scroll_h = 80 * SCALE
+    core.pop_clip_rect()
     return
   end
 
@@ -1155,73 +1195,94 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
   local act_h = math.floor(fh + 6 * SCALE)
 
   for i, item in ipairs(items) do
-    local state = item.state or "OPEN"
-    local top_badges = {
-      { kind = "badge", label = state, fg = status_color(state), bg = { status_color(state)[1], status_color(state)[2], status_color(state)[3], 42 } },
-      { kind = "badge", label = "#" .. tostring(item.number or "?"), fg = style.dim, bg = C.pill_bg },
-    }
-    if is_pr and item.isDraft then
-      top_badges[#top_badges + 1] = { kind = "badge", label = "Draft", fg = C.muted, bg = C.pill_bg }
-    end
-    if is_pr and item.mergeable == "CONFLICTING" then
-      top_badges[#top_badges + 1] = { kind = "badge", label = "⚠ Conflicts", fg = C.red, bg = C.red_bg }
-    end
-    if is_pr and type(item.statusCheckRollup) == "table" and #item.statusCheckRollup > 0 then
-      local has_fail, has_pend = false, false
-      for _, chk in ipairs(item.statusCheckRollup) do
-        local st = tostring(chk.conclusion or chk.status or chk.state or ""):lower()
-        if st == "failure" or st == "timed_out" or st == "error" then has_fail = true
-        elseif st == "in_progress" or st == "queued" or st == "pending" or st == "expected" then has_pend = true end
-      end
-      local ci_lbl = has_fail and "✕ CI" or (has_pend and "● CI" or "✓ CI")
-      local ci_fg  = has_fail and C.red or (has_pend and C.yellow or C.green)
-      local ci_bg  = has_fail and C.red_bg or (has_pend and C.orange_bg or C.green_bg)
-      top_badges[#top_badges + 1] = { kind = "btn", id = "pr_ci:" .. i, label = ci_lbl, fg = ci_fg, bg = ci_bg, payload = { kind = "pr_checks", number = item.number } }
+    local date_str = item._date_str
+    if not date_str then
+      date_str = time_ago(item.createdAt or "")
+      item._date_str = date_str
     end
 
-    local meta_chips = {}
-    local author_login = type(item.author) == "table" and item.author.login or item.author
-    if author_login and author_login ~= "" then
-      meta_chips[#meta_chips + 1] = { kind = "badge", label = "@" .. tostring(author_login), fg = C.cyan, bg = C.pill_bg }
-    end
-    if is_pr and item.headRefName and item.baseRefName then
-      local owner = (item.isCrossRepository and type(item.headRepositoryOwner) == "table" and item.headRepositoryOwner.login)
-        and (item.headRepositoryOwner.login .. ":") or ""
-      meta_chips[#meta_chips + 1] = { kind = "badge", label = owner .. item.headRefName .. " → " .. item.baseRefName, fg = C.blue, bg = C.blue_bg }
-    end
-    if type(item.labels) == "table" then
-      for _, lbl in ipairs(item.labels) do
-        if type(lbl) == "table" and lbl.name then
-          local hex = tostring(lbl.color or "888888")
-          local r = tonumber(hex:sub(1, 2), 16) or 140
-          local g = tonumber(hex:sub(3, 4), 16) or 140
-          local b = tonumber(hex:sub(5, 6), 16) or 140
-          meta_chips[#meta_chips + 1] = { kind = "badge", label = lbl.name, fg = { r, g, b, 240 }, bg = { r, g, b, 45 } }
+    if not item._gh_chips or item._gh_w ~= w or item._gh_fh ~= fh or item._gh_idx ~= i then
+      local state = item.state or "OPEN"
+      local st_col = status_color(state)
+      local top_badges = {
+        { kind = "badge", label = state, fg = st_col, bg = get_status_bg(st_col) },
+        { kind = "badge", label = "#" .. tostring(item.number or "?"), fg = style.dim, bg = C.pill_bg },
+      }
+      if is_pr and item.isDraft then
+        top_badges[#top_badges + 1] = { kind = "badge", label = "Draft", fg = C.muted, bg = C.pill_bg }
+      end
+      if is_pr and item.mergeable == "CONFLICTING" then
+        top_badges[#top_badges + 1] = { kind = "badge", label = "⚠ Conflicts", fg = C.red, bg = C.red_bg }
+      end
+      if is_pr and type(item.statusCheckRollup) == "table" and #item.statusCheckRollup > 0 then
+        local has_fail, has_pend = false, false
+        for _, chk in ipairs(item.statusCheckRollup) do
+          local st = tostring(chk.conclusion or chk.status or chk.state or ""):lower()
+          if st == "failure" or st == "timed_out" or st == "error" then has_fail = true
+          elseif st == "in_progress" or st == "queued" or st == "pending" or st == "expected" then has_pend = true end
+        end
+        local ci_lbl = has_fail and "✕ CI" or (has_pend and "● CI" or "✓ CI")
+        local ci_fg  = has_fail and C.red or (has_pend and C.yellow or C.green)
+        local ci_bg  = has_fail and C.red_bg or (has_pend and C.orange_bg or C.green_bg)
+        top_badges[#top_badges + 1] = { kind = "btn", id = "pr_ci:" .. i, label = ci_lbl, fg = ci_fg, bg = ci_bg, payload = { kind = "pr_checks", number = item.number } }
+      end
+
+      local meta_chips = {}
+      local author_login = type(item.author) == "table" and item.author.login or item.author
+      if author_login and author_login ~= "" then
+        meta_chips[#meta_chips + 1] = { kind = "badge", label = "@" .. tostring(author_login), fg = C.cyan, bg = C.pill_bg }
+      end
+      if is_pr and item.headRefName and item.baseRefName then
+        local owner = (item.isCrossRepository and type(item.headRepositoryOwner) == "table" and item.headRepositoryOwner.login)
+          and (item.headRepositoryOwner.login .. ":") or ""
+        meta_chips[#meta_chips + 1] = { kind = "badge", label = owner .. item.headRefName .. " → " .. item.baseRefName, fg = C.blue, bg = C.blue_bg }
+      end
+      if type(item.labels) == "table" then
+        for _, lbl in ipairs(item.labels) do
+          if type(lbl) == "table" and lbl.name then
+            local lfg, lbg = get_label_colors(lbl.color)
+            meta_chips[#meta_chips + 1] = { kind = "badge", label = lbl.name, fg = lfg, bg = lbg }
+          end
         end
       end
+
+      local act_chips = {}
+      if is_pr and item.number then
+        act_chips[#act_chips + 1] = { kind = "btn", id = "gh_co:" .. i, label = "Checkout", fg = C.green, bg = C.green_bg, payload = { kind = "pr_checkout", number = item.number } }
+        act_chips[#act_chips + 1] = { kind = "btn", id = "gh_df:" .. i, label = "Diff",     fg = C.cyan,  payload = { kind = "pr_diff", number = item.number } }
+        act_chips[#act_chips + 1] = { kind = "btn", id = "gh_wt:" .. i, label = "Worktree", fg = C.purple, bg = C.purple_bg, payload = { kind = "pr_worktree", number = item.number } }
+      elseif (not is_pr) and item.number then
+        act_chips[#act_chips + 1] = { kind = "btn", id = "gh_ib:" .. i, label = "Branch",   fg = C.purple, bg = C.purple_bg, payload = { kind = "issue_branch", number = item.number, title = item.title } }
+      end
+      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_web:" .. i, label = "Browser", fg = style.dim, payload = { kind = "open_url", url = item.url } }
+
+      local date_w = sf:get_width(date_str)
+      local b1_end = self:draw_flow_chips(top_badges, x + pad, cy + 5 * SCALE, x + w - pad - date_w - 6 * SCALE, badge_h, 4 * SCALE, 3 * SCALE, false)
+      local ttl_off = (b1_end - cy) + 4 * SCALE
+      local meta_off = ttl_off + fh + 4 * SCALE
+      local meta_end = (#meta_chips > 0) and self:draw_flow_chips(meta_chips, x + pad, cy + meta_off, x + w - pad, badge_h, 4 * SCALE, 3 * SCALE, false) or (cy + meta_off - 3 * SCALE)
+      local act_off = (meta_end - cy) + 4 * SCALE
+      local act_end = self:draw_flow_chips(act_chips, x + pad, cy + act_off, x + w - pad, act_h, 4 * SCALE, 3 * SCALE, false)
+      local card_h = (act_end - cy) + 6 * SCALE
+
+      item._gh_chips = {
+        top = top_badges,
+        meta = meta_chips,
+        act = act_chips,
+        date_w = date_w,
+        ttl_off = ttl_off,
+        meta_off = meta_off,
+        act_off = act_off,
+        card_h = card_h,
+        trunc_title = truncate_text(sf, item.title or "(no title)", math.max(20, w - pad * 2)),
+      }
+      item._gh_w = w
+      item._gh_fh = fh
+      item._gh_idx = i
     end
 
-    local act_chips = {}
-    if is_pr and item.number then
-      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_co:" .. i, label = "Checkout", fg = C.green, bg = C.green_bg, payload = { kind = "pr_checkout", number = item.number } }
-      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_df:" .. i, label = "Diff",     fg = C.cyan,  payload = { kind = "pr_diff", number = item.number } }
-      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_wt:" .. i, label = "Worktree", fg = C.purple, bg = C.purple_bg, payload = { kind = "pr_worktree", number = item.number } }
-    elseif (not is_pr) and item.number then
-      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_ib:" .. i, label = "Branch",   fg = C.purple, bg = C.purple_bg, payload = { kind = "issue_branch", number = item.number, title = item.title } }
-    end
-    act_chips[#act_chips + 1] = { kind = "btn", id = "gh_web:" .. i, label = "Browser", fg = style.dim, payload = { kind = "open_url", url = item.url } }
-
-    -- Measure total wrapped card height at current width `w`
-    local date_str = time_ago(item.createdAt or "")
-    local date_w = sf:get_width(date_str)
-    local b1_end = self:draw_flow_chips(top_badges, x + pad, cy + 5 * SCALE, x + w - pad - date_w - 6 * SCALE, badge_h, 4 * SCALE, 3 * SCALE, false)
-    local ttl_y = b1_end + 4 * SCALE
-    local meta_y = ttl_y + fh + 4 * SCALE
-    local meta_end = (#meta_chips > 0) and self:draw_flow_chips(meta_chips, x + pad, meta_y, x + w - pad, badge_h, 4 * SCALE, 3 * SCALE, false) or (meta_y - 3 * SCALE)
-    local act_y = meta_end + 4 * SCALE
-    local act_end = self:draw_flow_chips(act_chips, x + pad, act_y, x + w - pad, act_h, 4 * SCALE, 3 * SCALE, false)
-    local card_h = (act_end - cy) + 6 * SCALE
-
+    local ch = item._gh_chips
+    local card_h = ch.card_h
     if cy + card_h >= list_y and cy <= list_y + list_h then
       local is_hov = (self.gh_hovered == i)
       renderer.draw_rect(x, cy, w, card_h, is_hov and C.row_hover or style.background)
@@ -1238,16 +1299,17 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
         }
       end
 
-      renderer.draw_text(sf, date_str, x + w - pad - date_w, cy + 6 * SCALE, style.dim)
-      self:draw_flow_chips(top_badges, x + pad, cy + 5 * SCALE, x + w - pad - date_w - 6 * SCALE, badge_h, 4 * SCALE, 3 * SCALE, true)
-      renderer.draw_text(sf, truncate_text(sf, item.title or "(no title)", math.max(20, w - pad * 2)), x + pad, ttl_y, style.text)
-      if #meta_chips > 0 then
-        self:draw_flow_chips(meta_chips, x + pad, meta_y, x + w - pad, badge_h, 4 * SCALE, 3 * SCALE, true)
+      renderer.draw_text(sf, date_str, x + w - pad - ch.date_w, cy + 6 * SCALE, style.dim)
+      self:draw_flow_chips(ch.top, x + pad, cy + 5 * SCALE, x + w - pad - ch.date_w - 6 * SCALE, badge_h, 4 * SCALE, 3 * SCALE, true)
+      renderer.draw_text(sf, ch.trunc_title, x + pad, cy + ch.ttl_off, style.text)
+      if #ch.meta > 0 then
+        self:draw_flow_chips(ch.meta, x + pad, cy + ch.meta_off, x + w - pad, badge_h, 4 * SCALE, 3 * SCALE, true)
       end
-      self:draw_flow_chips(act_chips, x + pad, act_y, x + w - pad, act_h, 4 * SCALE, 3 * SCALE, true)
+      self:draw_flow_chips(ch.act, x + pad, cy + ch.act_off, x + w - pad, act_h, 4 * SCALE, 3 * SCALE, true)
     end
     cy = cy + card_h
   end
+  core.pop_clip_rect()
   self._last_scroll_h = (cy - row_top_y) + 24 * SCALE
 end
 
@@ -1359,8 +1421,9 @@ function GitTimelineView:exec_action(p)
   if p.kind == "tab" then
     if self.active_tab ~= p.idx then
       self.scroll_pos[self.active_tab] = self.scroll.y
+      self._tab_scroll_h[self.active_tab] = self._last_scroll_h
       self.active_tab = p.idx
-      self._last_scroll_h = nil
+      self._last_scroll_h = self._tab_scroll_h[self.active_tab]
       self.scroll.y = self.scroll_pos[self.active_tab] or 0
       self.scroll.to.y = self.scroll.y
       core.redraw = true

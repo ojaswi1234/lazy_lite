@@ -152,8 +152,19 @@ local function format_number(n)
   return str
 end
 
+local _MONGO_PAL_KEY = nil
+local _MONGO_PAL_CACHE = nil
 local function get_theme_palette()
   local bg = style.background or _COLOR_CACHE_7
+  local accent_t = style.accent
+  local text_t = style.text
+  local dim_t = style.dim
+  local mossy_t = style.mossy
+  local pal_sig = tostring(bg) .. ":" .. tostring(bg[1]) .. ":" .. tostring(bg[2]) .. ":" .. tostring(bg[3])
+    .. ":" .. tostring(accent_t) .. ":" .. tostring(text_t) .. ":" .. tostring(dim_t) .. ":" .. tostring(mossy_t)
+  if _MONGO_PAL_KEY == pal_sig and _MONGO_PAL_CACHE then
+    return _MONGO_PAL_CACHE
+  end
   local lum = get_luminance(bg)
   local is_light = lum > 135
 
@@ -245,6 +256,8 @@ local function get_theme_palette()
     end
   end
 
+  _MONGO_PAL_KEY = pal_sig
+  _MONGO_PAL_CACHE = palette
   return palette
 end
 
@@ -1664,6 +1677,26 @@ function MongoDBExplorerView:matches_filter(text)
 end
 
 function MongoDBExplorerView:build_tree_rows()
+  local sig_parts = { self.filter_text or "", tostring(#store.connections) }
+  for _, conn in ipairs(store.connections) do
+    sig_parts[#sig_parts + 1] = tostring(conn.name) .. "|" .. tostring(conn.status) .. "|" .. tostring(conn.expanded) .. "|" .. tostring(conn.version) .. "|" .. tostring(#(conn.databases or {}))
+    if conn.status == "connected" and (conn.expanded or (self.filter_text and self.filter_text ~= "")) then
+      for _, db in ipairs(conn.databases or {}) do
+        sig_parts[#sig_parts + 1] = tostring(db.name) .. "|" .. tostring(db.loaded) .. "|" .. tostring(db.expanded) .. "|" .. tostring(#(db.collections or {}))
+        if db.loaded and (db.expanded or (self.filter_text and self.filter_text ~= "")) then
+          for _, col in ipairs(db.collections or {}) do
+            sig_parts[#sig_parts + 1] = tostring(col.name) .. "|" .. tostring(col.expanded) .. "|" .. tostring(col.count) .. "|" .. tostring(#(col.indexes or {})) .. "|" .. tostring(#(col.sampleDocs or {}))
+          end
+        end
+      end
+    end
+  end
+  local sig = table.concat(sig_parts, ";")
+  if self._tree_rows_sig == sig and self.tree_rows then
+    return
+  end
+  self._tree_rows_sig = sig
+
   self.tree_rows = {}
   local query = self.filter_text:lower()
   local filtering = query ~= ""
@@ -1793,20 +1826,29 @@ end
 
 function MongoDBExplorerView:on_mouse_moved(px, py, dx, dy)
   MongoDBExplorerView.super.on_mouse_moved(self, px, py, dx, dy)
+  local prev_item = self.hovered_item
+  local prev_btn_id = self.hovered_btn and self.hovered_btn.id
   self.hovered_item = nil
   self.hovered_btn = self:hit_test_button(px, py)
-  if self.hovered_btn then
-    return
+  if not self.hovered_btn then
+    self.hovered_item = self:hit_test_row(px, py)
   end
-  self.hovered_item = self:hit_test_row(px, py)
+  local new_btn_id = self.hovered_btn and self.hovered_btn.id
+  if prev_btn_id ~= new_btn_id or prev_item ~= self.hovered_item then
+    core.redraw = true
+  end
+  core.request_cursor((self.hovered_btn or self.hovered_item) and "hand" or "arrow")
 end
 
 function MongoDBExplorerView:on_mouse_left()
   if MongoDBExplorerView.super.on_mouse_left then
     MongoDBExplorerView.super.on_mouse_left(self)
   end
-  self.hovered_item = nil
-  self.hovered_btn = nil
+  if self.hovered_item or self.hovered_btn then
+    self.hovered_item = nil
+    self.hovered_btn = nil
+    core.redraw = true
+  end
 end
 
 function MongoDBExplorerView:on_mouse_wheel(...)
@@ -2062,6 +2104,47 @@ function MongoDBExplorerView:draw()
   -- Header Bottom Divider
   renderer.draw_rect(x, y + header_h - 1 * SCALE, w, 1 * SCALE, pal.divider)
 
+  -- Precompute footer action buttons & row count BEFORE computing footer_h / clipping tree
+  local s_lbl = (store.server_status == "starting" and "Starting...") or (store.server_status == "stopping" and "Stopping...") or (store.server_status == "running" and "Stop Server" or "Start Server")
+  local action_buttons = {}
+  local sel = store.selected_node
+  if sel and sel.type == "collection" then
+    table.insert(action_buttons, { label = "📄 View Docs", cmd = "mongodb_explorer:view-documents" })
+    table.insert(action_buttons, { label = "➕ Insert Doc", cmd = "mongodb_explorer:insert-document" })
+    table.insert(action_buttons, { label = "⚠️ Clear All", cmd = "mongodb_explorer:clear-collection" })
+    table.insert(action_buttons, { label = "🗑 Drop Col", cmd = "mongodb_explorer:drop-collection" })
+    table.insert(action_buttons, { label = "⚡ Scratchpad", cmd = "mongodb_explorer:new-scratchpad" })
+    table.insert(action_buttons, { label = "Shell", cmd = "mongodb_explorer:open-terminal" })
+  elseif sel and sel.type == "database" then
+    table.insert(action_buttons, { label = "➕ New Coll", cmd = "mongodb_explorer:create-collection" })
+    table.insert(action_buttons, { label = "⚡ Scratchpad", cmd = "mongodb_explorer:new-scratchpad" })
+    table.insert(action_buttons, { label = "🔄 Refresh", cmd = "mongodb_explorer:refresh" })
+    table.insert(action_buttons, { label = "Shell", cmd = "mongodb_explorer:open-terminal" })
+  elseif sel and sel.type == "document" then
+    table.insert(action_buttons, { label = "✏️ Edit Record", cmd = "mongodb_explorer:open-document-editor" })
+    table.insert(action_buttons, { label = "🗑 Delete Record", cmd = "mongodb_explorer:delete-document" })
+    table.insert(action_buttons, { label = "📋 Copy JSON", cmd = "mongodb_explorer:copy-document-json" })
+    table.insert(action_buttons, { label = "📄 View All", cmd = "mongodb_explorer:view-documents" })
+  else
+    table.insert(action_buttons, { label = s_lbl, cmd = "mongodb_explorer:toggle-server" })
+    table.insert(action_buttons, { label = "mongosh Shell", cmd = "mongodb_explorer:open-terminal" })
+    table.insert(action_buttons, { label = "View Docs", cmd = "mongodb_explorer:view-documents" })
+    table.insert(action_buttons, { label = "Scratchpad", cmd = "mongodb_explorer:new-scratchpad" })
+    table.insert(action_buttons, { label = "Insert", cmd = "mongodb_explorer:insert-document" })
+    table.insert(action_buttons, { label = "Disconnect", cmd = "mongodb_explorer:disconnect" })
+  end
+  local pre_x = x + pad
+  local pre_rows = 1
+  for _, act in ipairs(action_buttons) do
+    local bw = font:get_width(act.label) + math.floor(12 * SCALE)
+    if pre_x + bw > x + w - pad and pre_x > x + pad then
+      pre_rows = pre_rows + 1
+      pre_x = x + pad
+    end
+    pre_x = pre_x + bw + math.floor(5 * SCALE)
+  end
+  self.footer_rows = pre_rows
+
   -- 2. Scrollable Tree List
   local footer_h = self:get_footer_height()
   local list_top = y + header_h
@@ -2075,11 +2158,11 @@ function MongoDBExplorerView:draw()
       table.insert(self.buttons, btn)
     end
   end
-  core.push_clip_rect(x, list_top, w, h - header_h - footer_h)
+  core.push_clip_rect(x, list_top, w, math.max(0, h - header_h - footer_h))
   local row_y = y + header_h + math.floor(2 * SCALE) - self.scroll.y
   local step_x = math.floor(14 * SCALE)
 
-  for _, row in ipairs(self.tree_rows) do
+  for r_idx, row in ipairs(self.tree_rows) do
     if row_y + item_h >= y + header_h and row_y <= y + h - footer_h then
       local is_selected = store.selected_node == row
       local is_hover = self.hovered_item == row
@@ -2170,7 +2253,8 @@ function MongoDBExplorerView:draw()
         if inline_x < x + w - pad - math.floor(35 * SCALE) then
           local btn_txt = "+ Col"
           local bw = font:get_width(btn_txt) + math.floor(6 * SCALE)
-          local is_b_hover = self.hovered_btn and self.hovered_btn.id == ("row_add_col_" .. row.label)
+          local btn_id = "row_add_col_" .. r_idx .. "_" .. tostring(row.label)
+          local is_b_hover = self.hovered_btn and self.hovered_btn.id == btn_id
           renderer.draw_rect(inline_x, by, bw, bh, is_b_hover and pal.btn_hover or pal.btn_bg)
           renderer.draw_rect(inline_x, by, bw, 1 * SCALE, is_b_hover and pal.accent or pal.btn_border)
           renderer.draw_rect(inline_x, by + bh - 1 * SCALE, bw, 1 * SCALE, is_b_hover and pal.accent or pal.btn_border)
@@ -2178,7 +2262,7 @@ function MongoDBExplorerView:draw()
           renderer.draw_rect(inline_x + bw - 1 * SCALE, by, 1 * SCALE, bh, is_b_hover and pal.accent or pal.btn_border)
           renderer.draw_text(font, btn_txt, inline_x + math.floor(3 * SCALE), text_y, is_b_hover and pal.btn_hover_text or pal.accent)
           add_clipped_row_btn({
-            id = "row_add_col_" .. row.label,
+            id = btn_id,
             x = inline_x, y = by, w = bw, h = bh,
             action = function()
               store.selected_node = row
@@ -2228,7 +2312,8 @@ function MongoDBExplorerView:draw()
         local add_txt = "+ Doc"
         local add_w = font:get_width(add_txt) + math.floor(6 * SCALE)
         if inline_x + add_w <= x + w - pad - math.floor(35 * SCALE) then
-          local is_a_hover = self.hovered_btn and self.hovered_btn.id == ("row_add_doc_" .. row.label)
+          local btn_id = "row_add_doc_" .. r_idx .. "_" .. tostring(row.label)
+          local is_a_hover = self.hovered_btn and self.hovered_btn.id == btn_id
           renderer.draw_rect(inline_x, by, add_w, bh, is_a_hover and pal.btn_hover or pal.btn_bg)
           renderer.draw_rect(inline_x, by, add_w, 1 * SCALE, is_a_hover and pal.accent or pal.btn_border)
           renderer.draw_rect(inline_x, by + bh - 1 * SCALE, add_w, 1 * SCALE, is_a_hover and pal.accent or pal.btn_border)
@@ -2236,7 +2321,7 @@ function MongoDBExplorerView:draw()
           renderer.draw_rect(inline_x + add_w - 1 * SCALE, by, 1 * SCALE, bh, is_a_hover and pal.accent or pal.btn_border)
           renderer.draw_text(font, add_txt, inline_x + math.floor(3 * SCALE), text_y, is_a_hover and pal.btn_hover_text or pal.accent)
           add_clipped_row_btn({
-            id = "row_add_doc_" .. row.label,
+            id = btn_id,
             x = inline_x, y = by, w = add_w, h = bh,
             action = function()
               store.selected_node = row
@@ -2250,11 +2335,12 @@ function MongoDBExplorerView:draw()
         local view_txt = "Docs"
         local view_w = font:get_width(view_txt) + math.floor(6 * SCALE)
         if inline_x + view_w <= x + w - pad - math.floor(20 * SCALE) then
-          local is_v_hover = self.hovered_btn and self.hovered_btn.id == ("row_view_doc_" .. row.label)
+          local btn_id = "row_view_doc_" .. r_idx .. "_" .. tostring(row.label)
+          local is_v_hover = self.hovered_btn and self.hovered_btn.id == btn_id
           renderer.draw_rect(inline_x, by, view_w, bh, is_v_hover and pal.btn_hover or pal.btn_bg)
           renderer.draw_text(font, view_txt, inline_x + math.floor(3 * SCALE), text_y, is_v_hover and pal.btn_hover_text or pal.text)
           add_clipped_row_btn({
-            id = "row_view_doc_" .. row.label,
+            id = btn_id,
             x = inline_x, y = by, w = view_w, h = bh,
             action = function()
               store.selected_node = row
@@ -2268,11 +2354,12 @@ function MongoDBExplorerView:draw()
         local drop_txt = "x"
         local drop_w = font:get_width(drop_txt) + math.floor(6 * SCALE)
         if inline_x + drop_w <= x + w - pad then
-          local is_d_hover = self.hovered_btn and self.hovered_btn.id == ("row_drop_col_" .. row.label)
+          local btn_id = "row_drop_col_" .. r_idx .. "_" .. tostring(row.label)
+          local is_d_hover = self.hovered_btn and self.hovered_btn.id == btn_id
           renderer.draw_rect(inline_x, by, drop_w, bh, is_d_hover and pal.status_error or pal.btn_bg)
           renderer.draw_text(font, drop_txt, inline_x + math.floor(3 * SCALE), text_y, is_d_hover and pal.btn_hover_text or pal.status_error)
           add_clipped_row_btn({
-            id = "row_drop_col_" .. row.label,
+            id = btn_id,
             x = inline_x, y = by, w = drop_w, h = bh,
             action = function()
               store.selected_node = row
@@ -2306,7 +2393,8 @@ function MongoDBExplorerView:draw()
         local edit_txt = "Edit"
         local edit_w = font:get_width(edit_txt) + math.floor(6 * SCALE)
         if inline_x + edit_w <= x + w - pad - math.floor(25 * SCALE) then
-          local is_ed_hover = self.hovered_btn and self.hovered_btn.id == ("row_ed_doc_" .. tostring(row.label))
+          local btn_id = "row_ed_doc_" .. r_idx .. "_" .. tostring(row.label)
+          local is_ed_hover = self.hovered_btn and self.hovered_btn.id == btn_id
           renderer.draw_rect(inline_x, by, edit_w, bh, is_ed_hover and pal.btn_hover or pal.btn_bg)
           renderer.draw_rect(inline_x, by, edit_w, 1 * SCALE, is_ed_hover and pal.accent or pal.btn_border)
           renderer.draw_rect(inline_x, by + bh - 1 * SCALE, edit_w, 1 * SCALE, is_ed_hover and pal.accent or pal.btn_border)
@@ -2314,7 +2402,7 @@ function MongoDBExplorerView:draw()
           renderer.draw_rect(inline_x + edit_w - 1 * SCALE, by, 1 * SCALE, bh, is_ed_hover and pal.accent or pal.btn_border)
           renderer.draw_text(font, edit_txt, inline_x + math.floor(3 * SCALE), text_y, is_ed_hover and pal.btn_hover_text or pal.accent)
           add_clipped_row_btn({
-            id = "row_ed_doc_" .. tostring(row.label),
+            id = btn_id,
             x = inline_x, y = by, w = edit_w, h = bh,
             action = function()
               store.selected_node = row
@@ -2327,11 +2415,12 @@ function MongoDBExplorerView:draw()
         local del_txt = "Del"
         local del_w = font:get_width(del_txt) + math.floor(6 * SCALE)
         if inline_x + del_w <= x + w - pad then
-          local is_del_hover = self.hovered_btn and self.hovered_btn.id == ("row_del_doc_" .. tostring(row.label))
+          local btn_id = "row_del_doc_" .. r_idx .. "_" .. tostring(row.label)
+          local is_del_hover = self.hovered_btn and self.hovered_btn.id == btn_id
           renderer.draw_rect(inline_x, by, del_w, bh, is_del_hover and pal.status_error or pal.btn_bg)
           renderer.draw_text(font, del_txt, inline_x + math.floor(3 * SCALE), text_y, is_del_hover and pal.btn_hover_text or pal.status_error)
           add_clipped_row_btn({
-            id = "row_del_doc_" .. tostring(row.label),
+            id = btn_id,
             x = inline_x, y = by, w = del_w, h = bh,
             action = function()
               store.selected_node = row
@@ -2349,37 +2438,6 @@ function MongoDBExplorerView:draw()
   local footer_y = y + h - footer_h
   renderer.draw_rect(x, footer_y, w, footer_h, pal.footer_bg)
   renderer.draw_rect(x, footer_y, w, 1 * SCALE, pal.divider)
-
-  local s_lbl = (store.server_status == "starting" and "Starting...") or (store.server_status == "stopping" and "Stopping...") or (store.server_status == "running" and "Stop Server" or "Start Server")
-
-  local action_buttons = {}
-  local sel = store.selected_node
-
-  if sel and sel.type == "collection" then
-    table.insert(action_buttons, { label = "📄 View Docs", cmd = "mongodb_explorer:view-documents" })
-    table.insert(action_buttons, { label = "➕ Insert Doc", cmd = "mongodb_explorer:insert-document" })
-    table.insert(action_buttons, { label = "⚠️ Clear All", cmd = "mongodb_explorer:clear-collection" })
-    table.insert(action_buttons, { label = "🗑 Drop Col", cmd = "mongodb_explorer:drop-collection" })
-    table.insert(action_buttons, { label = "⚡ Scratchpad", cmd = "mongodb_explorer:new-scratchpad" })
-    table.insert(action_buttons, { label = "Shell", cmd = "mongodb_explorer:open-terminal" })
-  elseif sel and sel.type == "database" then
-    table.insert(action_buttons, { label = "➕ New Coll", cmd = "mongodb_explorer:create-collection" })
-    table.insert(action_buttons, { label = "⚡ Scratchpad", cmd = "mongodb_explorer:new-scratchpad" })
-    table.insert(action_buttons, { label = "🔄 Refresh", cmd = "mongodb_explorer:refresh" })
-    table.insert(action_buttons, { label = "Shell", cmd = "mongodb_explorer:open-terminal" })
-  elseif sel and sel.type == "document" then
-    table.insert(action_buttons, { label = "✏️ Edit Record", cmd = "mongodb_explorer:open-document-editor" })
-    table.insert(action_buttons, { label = "🗑 Delete Record", cmd = "mongodb_explorer:delete-document" })
-    table.insert(action_buttons, { label = "📋 Copy JSON", cmd = "mongodb_explorer:copy-document-json" })
-    table.insert(action_buttons, { label = "📄 View All", cmd = "mongodb_explorer:view-documents" })
-  else
-    table.insert(action_buttons, { label = s_lbl, cmd = "mongodb_explorer:toggle-server" })
-    table.insert(action_buttons, { label = "mongosh Shell", cmd = "mongodb_explorer:open-terminal" })
-    table.insert(action_buttons, { label = "View Docs", cmd = "mongodb_explorer:view-documents" })
-    table.insert(action_buttons, { label = "Scratchpad", cmd = "mongodb_explorer:new-scratchpad" })
-    table.insert(action_buttons, { label = "Insert", cmd = "mongodb_explorer:insert-document" })
-    table.insert(action_buttons, { label = "Disconnect", cmd = "mongodb_explorer:disconnect" })
-  end
 
   local cur_x = x + pad
   local cur_row = 1

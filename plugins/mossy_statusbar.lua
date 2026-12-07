@@ -7,33 +7,49 @@ local style   = require "core.style"
 local common  = require "core.common"
 local process = require "process"
 
-local function get_contrast_bg(bg)
+local _BG_CONTRAST_KEY = ""
+local _BG_CONTRAST_VAL = nil
+local _BORDER_CONTRAST_KEY = ""
+local _BORDER_CONTRAST_VAL = nil
+local _LEFT_ITEMS_BUF = {}
+local _RIGHT_ITEMS_BUF = {}
+
+local function get_contrast_bg(bg, is_border)
   if type(bg) ~= "table" then return bg end
-  local r, g, b, a = bg[1], bg[2], bg[3], bg[4] or 255
-  local lum = (r * 0.299 + g * 0.587 + b * 0.114)
-  if lum > 128 then
-    -- Light theme: darken by 8%
-    return { math.max(0, math.floor(r * 0.92)), math.max(0, math.floor(g * 0.92)), math.max(0, math.floor(b * 0.92)), a }
-  else
-    -- Dark theme: lighten by 8%
-    return { math.min(255, math.floor(r + (255 - r) * 0.08)), math.min(255, math.floor(g + (255 - g) * 0.08)), math.min(255, math.floor(b + (255 - b) * 0.08)), a }
+  local r, g, b, a = bg[1] or 0, bg[2] or 0, bg[3] or 0, bg[4] or 255
+  local key = r .. "," .. g .. "," .. b .. "," .. a
+  if is_border and _BORDER_CONTRAST_KEY == key and _BORDER_CONTRAST_VAL then
+    return _BORDER_CONTRAST_VAL
+  elseif not is_border and _BG_CONTRAST_KEY == key and _BG_CONTRAST_VAL then
+    return _BG_CONTRAST_VAL
   end
+  local lum = (r * 0.299 + g * 0.587 + b * 0.114)
+  local res
+  if lum > 128 then
+    res = { math.max(0, math.floor(r * 0.92)), math.max(0, math.floor(g * 0.92)), math.max(0, math.floor(b * 0.92)), a }
+  else
+    res = { math.min(255, math.floor(r + (255 - r) * 0.08)), math.min(255, math.floor(g + (255 - g) * 0.08)), math.min(255, math.floor(b + (255 - b) * 0.08)), a }
+  end
+  if is_border then
+    _BORDER_CONTRAST_KEY = key
+    _BORDER_CONTRAST_VAL = res
+  else
+    _BG_CONTRAST_KEY = key
+    _BG_CONTRAST_VAL = res
+  end
+  return res
 end
 
--- ── 1. Override Status View Background ──────────────────────────────────────────
 -- ── 1. Override Status View Background & Overlap-Proof Drawing ────────────────
 local StatusView = require "core.statusview"
 
 local function draw_clean_status_bg(self)
-  local status_bg = (style.mossy and style.mossy.status_bg) or get_contrast_bg(style.background)
+  local status_bg = (style.mossy and style.mossy.status_bg) or get_contrast_bg(style.background, false)
   local full_w = math.max(self.size.x, (core.root_view and core.root_view.size.x) or self.size.x)
   -- Clear across full window width to prevent un-cleared ghost artifacts in gutters/sidebars
   renderer.draw_rect(0, self.position.y, full_w, self.size.y, status_bg)
-  if self.position.x > 0 then
-    renderer.draw_rect(self.position.x, self.position.y, self.size.x, self.size.y, status_bg)
-  end
-  local border_bg = (style.mossy and style.mossy.border) or get_contrast_bg(status_bg)
-  renderer.draw_rect(0, self.position.y, full_w, math.ceil(1 * SCALE), border_bg)
+  local border_bg = (style.mossy and style.mossy.border) or get_contrast_bg(status_bg, true)
+  renderer.draw_rect(0, self.position.y, full_w, math.max(1, math.floor(1 * SCALE)), border_bg)
 end
 
 core.status_view.draw_background = draw_clean_status_bg
@@ -84,9 +100,12 @@ function core.status_view:draw(...)
 
   draw_clean_status_bg(self)
 
-  if self.message and system.get_time() <= self.message_timeout then
+  if self.message and (system.get_time() <= self.message_timeout or (self.scroll and self.scroll.y and self.scroll.y > 0.5)) then
+    core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
     self:draw_items(self.message, false, 0, self.size.y)
+    core.pop_clip_rect()
   else
+    if self.scroll and self.scroll.y then self.scroll.y = 0 end
     local base_x = self.position.x
     local bar_w = self.size.x
     local bar_y = self.position.y
@@ -114,14 +133,18 @@ function core.status_view:draw(...)
     end
 
     if #self.active_items > 0 then
-      -- Group active items into left and right
-      local left_items = {}
-      local right_items = {}
+      -- Group active items into left and right using zero-allocation module buffers
+      for i = #_LEFT_ITEMS_BUF, 1, -1 do _LEFT_ITEMS_BUF[i] = nil end
+      for i = #_RIGHT_ITEMS_BUF, 1, -1 do _RIGHT_ITEMS_BUF[i] = nil end
+      local left_items = _LEFT_ITEMS_BUF
+      local right_items = _RIGHT_ITEMS_BUF
+      local total_right_w = 0
       for _, item in ipairs(self.active_items) do
         if item.alignment == StatusView.Item.LEFT then
-          table.insert(left_items, item)
+          left_items[#left_items + 1] = item
         else
-          table.insert(right_items, item)
+          right_items[#right_items + 1] = item
+          total_right_w = total_right_w + (item.w or 0)
         end
       end
 
@@ -134,7 +157,7 @@ function core.status_view:draw(...)
         end
         cur_left_x = base_x + math.min(max_tip_w, pad + tip_w + pad)
       else
-        local max_left_reach = base_x + math.floor(bar_w * 0.45)
+        local max_left_reach = base_x + math.max(math.floor(bar_w * 0.45), bar_w - total_right_w - pad * 3)
 
       for idx, item in ipairs(left_items) do
         local iw = item.w or 0
@@ -218,6 +241,11 @@ function core.status_view:draw(...)
       end
 
       if self.hovered_item and self.hovered_item.tooltip and self.hovered_item.tooltip ~= "" and self.hovered_item.active then
+        -- Restore normal theme text/dim colors before tooltip so dark/contrast themes stay legible
+        style.text       = old_text
+        style.dim        = old_dim
+        style.icon_color = old_icon
+        style.accent     = old_accent
         self:draw_item_tooltip(self.hovered_item)
       end
     end
@@ -338,10 +366,16 @@ function core.refresh_git_status_indicator()
 end
 
 -- Register the Git branch + upstream/downstream + conflict indicator on the left
+local _GIT_ITEMS_BUF = {}
+local _GIT_CACHE_SIG = nil
+local _GIT_CACHE_TEXT = nil
+local _GIT_CACHE_CONF = nil
+
 core.status_view:add_item({
   name = "mossy:git_branch",
   alignment = core.status_view.Item.LEFT,
   position = 1,
+  separator = core.status_view.separator2,
   tooltip = "Git Branch, Upstream Sync & Conflicts (Click to open Git panel)",
   get_item = function()
     local now = system.get_time()
@@ -354,36 +388,46 @@ core.status_view:add_item({
       return {}
     end
 
-    local fg = style.text
     local s = current_summary
-    local suffix = ""
-    if s then
-      if s.upstream then
-        if (s.ahead or 0) > 0 or (s.behind or 0) > 0 then
-          suffix = suffix .. string.format(" ↑%d↓%d", s.ahead or 0, s.behind or 0)
-        end
-      else
-        suffix = suffix .. " *"
-      end
-      if s.fork_upstream_ref and ((s.fork_ahead or 0) > 0 or (s.fork_behind or 0) > 0) then
-        suffix = suffix .. string.format(" ⇄%d/%d", s.fork_ahead or 0, s.fork_behind or 0)
-      end
-    end
-
-    local items = {
-      fg,
-      style.icon_font or style.font,
-      "\u{f418}",
-      style.font,
-      " " .. current_branch .. suffix,
-    }
-
+    local ahead = s and s.ahead or 0
+    local behind = s and s.behind or 0
+    local has_up = s and s.upstream and "1" or "0"
+    local f_ref = s and s.fork_upstream_ref or ""
+    local fa = s and s.fork_ahead or 0
+    local fb = s and s.fork_behind or 0
     local conf_n = (s and s.conflicts) and #s.conflicts or 0
-    if conf_n > 0 then
-      items[#items + 1] = _GIT_WARN_COLOR
-      items[#items + 1] = string.format(" ⚠ %d", conf_n)
+    local sig = current_branch .. "|" .. has_up .. "|" .. ahead .. "|" .. behind .. "|" .. f_ref .. "|" .. fa .. "|" .. fb .. "|" .. conf_n
+
+    if _GIT_CACHE_SIG ~= sig then
+      _GIT_CACHE_SIG = sig
+      local suffix = ""
+      if s then
+        if s.upstream then
+          if ahead > 0 or behind > 0 then
+            suffix = string.format(" ↑%d↓%d", ahead, behind)
+          end
+        else
+          suffix = " *"
+        end
+        if s.fork_upstream_ref and (fa > 0 or fb > 0) then
+          suffix = suffix .. string.format(" ⇄%d/%d", fa, fb)
+        end
+      end
+      _GIT_CACHE_TEXT = " " .. current_branch .. suffix
+      _GIT_CACHE_CONF = (conf_n > 0) and string.format(" ⚠ %d", conf_n) or nil
     end
-    items[#items + 1] = core.status_view.separator2
+
+    local items = _GIT_ITEMS_BUF
+    for i = #items, 1, -1 do items[i] = nil end
+    items[1] = style.text
+    items[2] = style.icon_font or style.font
+    items[3] = "\u{f418}"
+    items[4] = style.font
+    items[5] = _GIT_CACHE_TEXT
+    if _GIT_CACHE_CONF then
+      items[6] = _GIT_WARN_COLOR
+      items[7] = _GIT_CACHE_CONF
+    end
     return items
   end,
   command = "git-timeline:toggle",
@@ -462,15 +506,7 @@ if pos_item then
   end
 end
 
-local old_sv_on_mouse_wheel = StatusView.on_mouse_wheel
-function StatusView:on_mouse_wheel(...)
-  if old_sv_on_mouse_wheel then
-    old_sv_on_mouse_wheel(self, ...)
-  end
-  if self.visible then
-    return true
-  end
-end
+-- Wheel events pass through cleanly so views underneath aren't swallowed by an unscrollable statusbar
 
 -- Clean Up Clutter ────────────────────────────────────────────────────────
 -- Remove rarely used items to save space

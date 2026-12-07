@@ -170,12 +170,14 @@ local function apply_font(path, size)
 end
 
 local function suggest_fonts(query)
-  -- Returns list of { text = display_name }  that match the query
+  -- Returns list of { text = display_name } capped to avoid keystroke hitches
   query = query:lower()
   local results = {}
+  local limit = 80
   for _, item in ipairs(font_catalogue) do
     if query == "" or item.text:lower():find(query, 1, true) then
       table.insert(results, { text = item.text })
+      if #results >= limit then break end
     end
   end
   return results
@@ -225,7 +227,7 @@ settings.add("Fonts", {
       -- Open a standard CommandView search box (works in all Lite XL 3.x versions)
       core.command_view:enter("Pick System Font", {
         submit = function(name)
-          if name == "" or name == "Default" then
+          if name == "" or name == "Default" or name == "Default (reset)" then
             config.native_code_font      = ""
             config.native_code_font_name = "Default"
             save_font_config("", "Default", config.native_code_font_size)

@@ -45,6 +45,8 @@ local View = require "core.view"
 local Doc = require "core.doc"
 local RootView = require "core.rootview"
 local process = require "process"
+local ui_smooth = require "libraries.ui_smooth"
+local _PDF_FALLBACK_BLACK = { 0, 0, 0 }
 
 local PYTHON_ENGINE = USERDIR .. PATHSEP .. "plugins/pdf_engine.py"
 local HALF_BLOCK = "▀"
@@ -189,8 +191,13 @@ function PdfView:new(filename)
   self.page_count = 1
   self.page_sizes = {}
   self.zoom = 1.0
+  self.zoom_to = 1.0
   self.pan_x = 0
   self.pan_y = 0
+  self.pan_to_x = 0
+  self.pan_to_y = 0
+  self._zoom_anchor_x = nil
+  self._zoom_anchor_y = nil
   self.last_mouse_x = 0
   self.last_mouse_y = 0
   self.mode = "hd" -- Default to Hybrid Vector-Typography & Crisp Graphics HD Engine
@@ -255,7 +262,7 @@ function PdfView:get_page_dimensions(page_data)
     local ph = (page_data and page_data.rows or 60) * lh
     return pw, ph, char_w, lh
   elseif self.mode == "text" then
-    local pw = math.min(self.size.x - 80 * SCALE, 850 * SCALE) * self.zoom
+    local pw = math.min(self.size.x - 80 * SCALE, 850 * SCALE) * (self.zoom or 1.0) * self.zoom
     local lh = (style.font:get_height() + 4 * SCALE) * self.zoom
     local lines = select(2, (page_data and page_data.text or ""):gsub("\n", "\n")) + 5
     local ph = lines * lh
@@ -285,15 +292,19 @@ function PdfView:clamp_pan()
   local avail_h = math.max(1, self.size.y - self.toolbar_h)
   if pw >= self.size.x - 40 * SCALE then
     self.pan_x = 0
+    self.pan_to_x = 0
   else
     local max_px = math.max(0, (self.size.x - pw) / 2 - 12 * SCALE)
     self.pan_x = math.max(-max_px, math.min(max_px, self.pan_x or 0))
+    self.pan_to_x = math.max(-max_px, math.min(max_px, self.pan_to_x or self.pan_x or 0))
   end
   if ph >= avail_h - 40 * SCALE then
     self.pan_y = 0
+    self.pan_to_y = 0
   else
     local max_py = math.max(0, (avail_h - ph) / 2 - 12 * SCALE)
     self.pan_y = math.max(-max_py, math.min(max_py, self.pan_y or 0))
+    self.pan_to_y = math.max(-max_py, math.min(max_py, self.pan_to_y or self.pan_y or 0))
   end
 end
 
@@ -430,6 +441,8 @@ function PdfView:goto_page(page_idx)
     self.page = page_idx
     self.pan_x = 0
     self.pan_y = 0
+    self.pan_to_x = 0
+    self.pan_to_y = 0
     self.scroll.to.x = 0
     self.scroll.x = 0
     self.scroll.to.y = 0
@@ -439,10 +452,10 @@ function PdfView:goto_page(page_idx)
   end
 end
 
-function PdfView:set_zoom(new_zoom, anchor_x, anchor_y)
+function PdfView:_apply_zoom(new_zoom, anchor_x, anchor_y)
   new_zoom = math.max(0.3, math.min(3.5, new_zoom))
   local old_zoom = self.zoom or 1.0
-  if math.abs(new_zoom - old_zoom) > 0.005 then
+  if math.abs(new_zoom - old_zoom) > 0.001 then
     local page_data = self.cache[self.page .. "_" .. self.mode]
     local old_pw, old_ph = self:get_page_dimensions(page_data)
     local old_ox = self:get_page_origin_x(old_pw)
@@ -459,6 +472,7 @@ function PdfView:set_zoom(new_zoom, anchor_x, anchor_y)
         self.scroll.x = self.scroll.to.x
       else
         self.pan_x = anchor_x - rel_x * new_pw - (self.position.x + (self.size.x - new_pw) / 2)
+        self.pan_to_x = self.pan_x
       end
       local avail_h = math.max(1, self.size.y - self.toolbar_h)
       if new_ph >= avail_h - 40 * SCALE then
@@ -466,11 +480,23 @@ function PdfView:set_zoom(new_zoom, anchor_x, anchor_y)
         self.scroll.y = self.scroll.to.y
       else
         self.pan_y = anchor_y - rel_y * new_ph - (self.position.y + self.toolbar_h + (avail_h - new_ph) / 2)
+        self.pan_to_y = self.pan_y
       end
     end
 
     self:clamp_scroll_position()
     self:clamp_pan()
+    core.redraw = true
+  end
+end
+
+function PdfView:set_zoom(new_zoom, anchor_x, anchor_y)
+  new_zoom = math.max(0.3, math.min(3.5, new_zoom))
+  local cur_target = self.zoom_to or self.zoom or 1.0
+  if math.abs(new_zoom - cur_target) > 0.002 or math.abs(new_zoom - (self.zoom or 1.0)) > 0.002 then
+    self.zoom_to = new_zoom
+    self._zoom_anchor_x = anchor_x
+    self._zoom_anchor_y = anchor_y
     -- Keep existing cached page visible during smooth zoom and schedule background upgrade render
     self:schedule_resolution_sync(0.16)
     core.redraw = true
@@ -614,6 +640,30 @@ end
 
 function PdfView:update()
   PdfView.super.update(self)
+
+  local dt = core.frame_delta or (1 / (config.fps or 60))
+  if self.zoom_to and math.abs(self.zoom_to - (self.zoom or 1.0)) > 0.002 then
+    local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, 18, dt)
+    if math.abs(self.zoom_to - next_z) <= 0.002 then next_z = self.zoom_to end
+    self:_apply_zoom(next_z, self._zoom_anchor_x, self._zoom_anchor_y)
+  elseif self.zoom_to and self.zoom ~= self.zoom_to then
+    self:_apply_zoom(self.zoom_to, self._zoom_anchor_x, self._zoom_anchor_y)
+  end
+
+  local pan_moving = false
+  if self.pan_to_x and math.abs(self.pan_to_x - (self.pan_x or 0)) > 0.25 then
+    self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, 16, dt)
+    pan_moving = true
+  else
+    self.pan_x = self.pan_to_x or self.pan_x or 0
+  end
+  if self.pan_to_y and math.abs(self.pan_to_y - (self.pan_y or 0)) > 0.25 then
+    self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, 16, dt)
+    pan_moving = true
+  else
+    self.pan_y = self.pan_to_y or self.pan_y or 0
+  end
+  if pan_moving then core.redraw = true end
   
   -- Handle background process completion
   if self.active_proc then
@@ -803,7 +853,7 @@ function PdfView:draw_toolbar()
                     or (is_hover and (style.text or _COLOR_CACHE_11) or (style.dim or _COLOR_CACHE_12))
 
     renderer.draw_rect(bx, by, bw, bh, btn_bg)
-    renderer.draw_rect(bx, by, bw, bh, border)
+    ui_smooth.draw_outline(bx, by, bw, bh, border, 1)
     common.draw_text(style.font, btn_fg, label, "center", bx, by, bw, bh)
 
     local rw = math.min(bx + bw, sx - 6 * SCALE) - bx
@@ -844,7 +894,7 @@ function PdfView:draw_toolbar()
   -- 4. Search Button (Right aligned, inserted last so reverse loop prioritizes it)
   local s_hover = self.hovered_btn == "search"
   renderer.draw_rect(sx, by, sw, bh, s_hover and (style.background2 or _COLOR_CACHE_13) or bg)
-  renderer.draw_rect(sx, by, sw, bh, border)
+  ui_smooth.draw_outline(sx, by, sw, bh, border, 1)
   common.draw_text(style.font, self.search_query and (style.accent or _COLOR_CACHE_3) or style.dim, search_lbl, "center", sx, by, sw, bh)
   table.insert(self.toolbar_buttons, { id = "search", x = sx, y = by, w = sw, h = bh })
   core.pop_clip_rect()
@@ -942,7 +992,7 @@ function PdfView:draw_browsh_page(page_data, cx, cy)
         
         if ry + rh >= view_top and ry <= view_bot then
           renderer.draw_rect(rx - 2, ry - 1, rw + 4, rh + 2, _COLOR_CACHE_14)
-          renderer.draw_rect(rx - 2, ry - 1, rw + 4, rh + 2, _COLOR_CACHE_2)
+          ui_smooth.draw_outline(rx - 2, ry - 1, rw + 4, rh + 2, _COLOR_CACHE_2, 1)
         end
       end
     end
@@ -1027,7 +1077,17 @@ function PdfView:draw_hd_page(page_data, cx, cy)
           font = get_pdf_font(target_px * (box_w / rw), tr.fam, tr.bold, tr.italic)
         end
         local draw_y = math.floor(ty + (box_h - font:get_height()) * 0.45 + 0.5)
-        local col = invert_color(tr.color or { 0, 0, 0 }, self.inverted)
+        local base_col = tr.color or _PDF_FALLBACK_BLACK
+        local col
+        if self.inverted then
+          col = tr.inv_color
+          if not col then
+            col = invert_color(base_col, true)
+            tr.inv_color = col
+          end
+        else
+          col = base_col
+        end
         renderer.draw_text(font, tr.text, math.floor(tx + 0.5), draw_y, col)
       end
     end
@@ -1077,7 +1137,7 @@ function PdfView:draw_hd_page(page_data, cx, cy)
         if wx + ww >= x1 and wx <= x2 and wy + wh >= y1 and wy <= y2 then
           if wy + wh >= view_top and wy <= view_bot then
             renderer.draw_rect(wx - 2, wy - 1, ww + 4, wh + 2, _COLOR_CACHE_24)
-            renderer.draw_rect(wx - 2, wy - 1, ww + 4, wh + 2, _COLOR_CACHE_4)
+            ui_smooth.draw_outline(wx - 2, wy - 1, ww + 4, wh + 2, _COLOR_CACHE_4, 1)
           end
         end
       end
@@ -1096,7 +1156,7 @@ function PdfView:draw_hd_page(page_data, cx, cy)
         if ry + rh >= view_top and ry <= view_bot then
           -- Translucent yellow highlight box
           renderer.draw_rect(rx - 2, ry - 2, rw + 4, rh + 4, _COLOR_CACHE_22)
-          renderer.draw_rect(rx - 2, ry - 2, rw + 4, rh + 4, _COLOR_CACHE_9)
+          ui_smooth.draw_outline(rx - 2, ry - 2, rw + 4, rh + 4, _COLOR_CACHE_9, 1)
         end
       end
     end
@@ -1108,7 +1168,7 @@ function PdfView:draw_text_page(page_data, cx, cy)
   local lh = font:get_height() + 4 * SCALE
   local text = page_data.text or ""
   
-  local pw = math.min(self.size.x - 80 * SCALE, 850 * SCALE)
+  local pw = math.min(self.size.x - 80 * SCALE, 850 * SCALE) * (self.zoom or 1.0)
   local y = cy + 20 * SCALE
   local view_top = self.position.y + self.toolbar_h
   local view_bot = self.position.y + self.size.y
@@ -1198,6 +1258,8 @@ function PdfView:on_mouse_moved(px, py, dx, dy)
     self.scroll.to.x = self.drag_scroll_x - dx_drag
     self.pan_x = (self.drag_pan_x or 0) + dx_drag
     self.pan_y = (self.drag_pan_y or 0) + dy_drag
+    self.pan_to_x = self.pan_x
+    self.pan_to_y = self.pan_y
     self:clamp_scroll_position()
     self:clamp_pan()
     self.scroll.y = self.scroll.to.y
@@ -1310,12 +1372,14 @@ function PdfView:on_mouse_pressed(button, px, py, clicks)
     elseif target_btn == "toggle_invert" then
       self:toggle_invert()
     elseif target_btn == "zoom_in" then
-      self:set_zoom(self.zoom + 0.15)
+      self:set_zoom((self.zoom_to or self.zoom or 1.0) + 0.15)
     elseif target_btn == "zoom_out" then
-      self:set_zoom(self.zoom - 0.15)
+      self:set_zoom((self.zoom_to or self.zoom or 1.0) - 0.15)
     elseif target_btn == "zoom_reset" then
       self.pan_x = 0
       self.pan_y = 0
+      self.pan_to_x = 0
+      self.pan_to_y = 0
       self:set_zoom(1.0)
     elseif target_btn == "fit_width" then
       local page_data = self.cache[self.page .. "_" .. self.mode]
@@ -1325,10 +1389,14 @@ function PdfView:on_mouse_pressed(button, px, py, clicks)
         local base_w = math.max(600, math.min(1200, math.max(orig_w * (96 / 72), self.size.x - 80 * SCALE)))
         self.pan_x = 0
         self.pan_y = 0
+        self.pan_to_x = 0
+        self.pan_to_y = 0
         self:set_zoom(math.max(0.3, (self.size.x - 60 * SCALE) / base_w))
       else
         self.pan_x = 0
         self.pan_y = 0
+        self.pan_to_x = 0
+        self.pan_to_y = 0
         self:set_zoom(1.0)
       end
     elseif target_btn == "search" then
@@ -1496,7 +1564,7 @@ end
 function PdfView:on_mouse_wheel(y, x)
   if keymap.modkeys["ctrl"] then
     local step = (y > 0) and 0.12 or -0.12
-    self:set_zoom((self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
+    self:set_zoom((self.zoom_to or self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
     return true
   end
 
@@ -1512,10 +1580,10 @@ function PdfView:on_mouse_wheel(y, x)
   local pw, ph = self:get_page_dimensions(page_data)
   local avail_h = math.max(1, self.size.y - self.toolbar_h)
   if pw < self.size.x - 40 * SCALE and (keymap.modkeys["shift"] or (x and x ~= 0)) then
-    self.pan_x = (self.pan_x or 0) + ((x and x ~= 0) and x or y) * 50 * SCALE
+    self.pan_to_x = (self.pan_to_x or self.pan_x or 0) + ((x and x ~= 0) and x or y) * 50 * SCALE
   end
   if ph < avail_h - 40 * SCALE and not keymap.modkeys["shift"] then
-    self.pan_y = (self.pan_y or 0) + y * 50 * SCALE
+    self.pan_to_y = (self.pan_to_y or self.pan_y or 0) + y * 50 * SCALE
   end
 
   self:clamp_scroll_position()

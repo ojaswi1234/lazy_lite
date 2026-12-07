@@ -15,8 +15,30 @@ local command  = require "core.command"
 local keymap   = require "core.keymap"
 local common   = require "core.common"
 local icons    = require "plugins.mossy_icons"
+local ui_s     = require "libraries.ui_smooth"
 local TreeView = require "plugins.treeview"
 local TreeViewClass = getmetatable(TreeView)
+
+local _CONFLICT_COLOR = { 255, 110, 90, 255 }
+local _DRAG_BG_COLOR  = { 35, 42, 40, 235 }
+local _ICON_CACHE     = {}
+local _ICON_CACHE_N   = 0
+local _tv_instance    = nil
+local HDR_H_BASE      = 28
+
+local function get_cached_icon(name, is_dir, expanded)
+  local k = (is_dir and (expanded and "DO:" or "DC:") or "F:") .. tostring(name)
+  local hit = _ICON_CACHE[k]
+  if hit then return hit end
+  local v = icons.get(name, is_dir, expanded)
+  if _ICON_CACHE_N > 1500 then
+    _ICON_CACHE = {}
+    _ICON_CACHE_N = 0
+  end
+  _ICON_CACHE[k] = v
+  _ICON_CACHE_N = _ICON_CACHE_N + 1
+  return v
+end
 
 local function is_treeview(v)
   return v == TreeView or (TreeViewClass ~= nil and type(v) == "table" and v.is and v:is(TreeViewClass))
@@ -45,35 +67,39 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
     return orig_draw_item(self, item, active, hovered, x, y, w, h)
   end
 
+  local is_selected = active or (self.selected_items and item.abs_filename and self.selected_items[item.abs_filename] ~= nil)
+
   -- Row background
-  if active then
+  if is_selected then
     renderer.draw_rect(x, y, w, h, (style.mossy and style.mossy.active_row) or style.selection)
   elseif hovered then
     renderer.draw_rect(x, y, w, h, (style.mossy and style.mossy.hover_row) or style.line_highlight)
   end
 
-  -- Indent guides
+  -- Indent guides (pixel-snapped, subtle theme indent_guide)
   local depth = item.depth or 0
   local step  = 20 * SCALE
+  local guide_w = math.max(1, math.floor(1 * SCALE))
+  local guide_col = (style.mossy and (style.mossy.indent_guide or style.mossy.border)) or style.divider
   for d = 1, depth do
     local gx = x + (d - 1) * step + 8 * SCALE
-    renderer.draw_rect(gx, y, 1 * SCALE, h, (style.mossy and style.mossy.border) or style.divider)
+    renderer.draw_rect(gx, y, guide_w, h, guide_col)
   end
 
-  -- Icon (guard: icon_font may be nil on some builds, fall back to style.font)
+  -- Icon (cached by filename + state)
   local ifont      = style.icon_font or style.font
-  local icon_str   = icons.get(item.name, item.type == "dir", item.expanded)
-  
+  local icon_str   = get_cached_icon(item.name, item.type == "dir", item.expanded)
+
   local base_text  = (style.mossy and style.mossy.sidebar_text)  or style.text
   local base_dim   = (style.mossy and style.mossy.sidebar_muted) or style.dim
   local active_txt = (style.mossy and style.mossy.active_row_text) or base_text
-  
-  local icon_color = (active or hovered) and active_txt or base_dim
-  local text_color = (active or hovered) and active_txt or base_text
-  
+
+  local icon_color = (is_selected or hovered) and active_txt or base_dim
+  local text_color = (is_selected or hovered) and active_txt or base_text
+
   local badge_x = x + depth * step + 6 * SCALE
   local badge_offset = 0
-  
+
   if item.git_status then
     local badge = ""
     local badge_color = style.text
@@ -86,8 +112,11 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
     elseif item.git_status == "modified" then
       badge = "M"
       badge_color = _COLOR_CACHE_2
+    elseif item.git_status == "conflict" then
+      badge = "!"
+      badge_color = _CONFLICT_COLOR
     end
-    
+
     if badge ~= "" then
       local badge_font = style.font
       local bw = badge_font:get_width(badge)
@@ -101,8 +130,7 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
     end
   end
 
-  local icon_x     = badge_x + badge_offset
-
+  local icon_x = badge_x + badge_offset
   renderer.draw_text(
     ifont, icon_str,
     icon_x,
@@ -110,16 +138,19 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
     icon_color
   )
 
-  -- Filename with boundary clipping to prevent text bleed over pane divider
-  local name_x     = icon_x + ifont:get_width(icon_str) + 4 * SCALE
+  -- Filename with tight icon gap & boundary clipping
+  local extra_gap = (icon_str:sub(-1) == " ") and 0 or (4 * SCALE)
+  local name_x     = icon_x + ifont:get_width(icon_str) + extra_gap
   local max_name_w = math.max(0, self.position.x + self.size.x - name_x - 6 * SCALE)
-  
+
   if item.git_status == "added" then
     text_color = _COLOR_CACHE_0
   elseif item.git_status == "deleted" then
     text_color = _COLOR_CACHE_3
   elseif item.git_status == "modified" then
     text_color = _COLOR_CACHE_2
+  elseif item.git_status == "conflict" then
+    text_color = _CONFLICT_COLOR
   end
 
   core.push_clip_rect(name_x, y, max_name_w, h)
@@ -132,10 +163,41 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
   core.pop_clip_rect()
 end
 
+-- Offset content by header height so top project directory never gets painted over
+local orig_get_content_offset = TreeView.get_content_offset
+function TreeView:get_content_offset()
+  local ox, oy = orig_get_content_offset(self)
+  return ox, oy + HDR_H_BASE * SCALE
+end
+
+local orig_get_scrollable_size = TreeView.get_scrollable_size
+function TreeView:get_scrollable_size()
+  return (orig_get_scrollable_size and orig_get_scrollable_size(self) or 0) + HDR_H_BASE * SCALE
+end
+
+local function draw_drag_pill_deferred(icon_str2, label)
+  local ifont2 = style.icon_font or style.font
+  local mx2, my2 = core.root_view.mouse.x, core.root_view.mouse.y
+  local icon_w2 = ifont2:get_width(icon_str2)
+  local text_w2 = style.font:get_width(label)
+  local pad_x, pad_y = 8 * SCALE, 4 * SCALE
+  local box_w = icon_w2 + 6 * SCALE + text_w2 + pad_x * 2
+  local box_h = math.max(ifont2:get_height(), style.font:get_height()) + pad_y * 2
+  local bx, by = mx2 + 12 * SCALE, my2 + 12 * SCALE
+  local bg_pill = (style.mossy and style.mossy.active_row) or style.background2 or _DRAG_BG_COLOR
+  local bd_pill = style.accent or _COLOR_CACHE_0
+  ui_s.fill_alpha(_DRAG_BG_COLOR, bg_pill, 235)
+  renderer.draw_rect(bx, by, box_w, box_h, _DRAG_BG_COLOR)
+  ui_s.draw_outline(bx, by, box_w, box_h, bd_pill)
+  renderer.draw_text(ifont2, icon_str2, bx + pad_x, by + math.floor((box_h - ifont2:get_height()) / 2), bd_pill)
+  renderer.draw_text(style.font, label, bx + pad_x + icon_w2 + 6 * SCALE, by + math.floor((box_h - style.font:get_height()) / 2), style.text or _COLOR_CACHE_1)
+end
+
 -- ── Sidebar background + EXPLORER header ─────────────────────────────────────
 local orig_draw = TreeView.draw
 
 function TreeView:draw()
+  _tv_instance = self
   if not self.visible or self.size.x <= 1 then return end
 
   local old_bg2 = style.background2
@@ -154,17 +216,22 @@ function TreeView:draw()
   style.text = old_text
   style.dim = old_dim
 
-  -- "EXPLORER" header band drawn AFTER orig_draw so background2 does not paint over it
+  -- "EXPLORER" header band (tree rows offset cleanly below via get_content_offset)
   core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
-  local hdr_h = 28 * SCALE
+  local hdr_h = HDR_H_BASE * SCALE
   renderer.draw_rect(
     self.position.x, self.position.y,
     self.size.x, hdr_h,
     (style.mossy and style.mossy.activity_bg) or style.background3 or style.selection
   )
+  renderer.draw_rect(
+    self.position.x, self.position.y + hdr_h - math.max(1, math.floor(1 * SCALE)),
+    self.size.x, math.max(1, math.floor(1 * SCALE)),
+    (style.mossy and style.mossy.border) or style.divider
+  )
   renderer.draw_text(
-    style.font, "  EXPLORER",
-    self.position.x + 8 * SCALE,
+    style.font, "EXPLORER",
+    self.position.x + 12 * SCALE,
     self.position.y + math.floor((hdr_h - style.font:get_height()) / 2),
     (style.mossy and style.mossy.sidebar_text) or style.text
   )
@@ -173,13 +240,14 @@ function TreeView:draw()
   local btn_w = 24 * SCALE
   local btn_x = self.position.x + self.size.x - btn_w - 4 * SCALE
   local ifont = style.icon_font or style.font
-  local icon = "" -- folder icon
+  local icon = ""
 
   local mx, my = core.root_view.mouse.x, core.root_view.mouse.y
   local hovered = (mx >= btn_x and mx <= btn_x + btn_w and my >= self.position.y and my <= self.position.y + hdr_h and mx >= self.position.x and mx < self.position.x + self.size.x)
 
   if hovered then
     renderer.draw_rect(btn_x, self.position.y + 2 * SCALE, btn_w, hdr_h - 4 * SCALE, (style.mossy and style.mossy.hover_row) or style.line_highlight)
+    core.request_cursor("hand")
   end
 
   local iw = ifont:get_width(icon)
@@ -201,26 +269,8 @@ function TreeView:draw()
     if multi_cnt > 1 then
       label = label .. string.format(" (+%d)", multi_cnt - 1)
     end
-    core.root_view:defer_draw(function()
-      local ifont2 = style.icon_font or style.font
-      local icon_str2 = icons.get(drag_item.name, drag_item.type == "dir", false)
-      local mx2, my2 = core.root_view.mouse.x, core.root_view.mouse.y
-      local icon_w2 = ifont2:get_width(icon_str2)
-      local text_w2 = style.font:get_width(label)
-      local pad_x, pad_y = 8 * SCALE, 4 * SCALE
-      local box_w = icon_w2 + 6 * SCALE + text_w2 + pad_x * 2
-      local box_h = math.max(ifont2:get_height(), style.font:get_height()) + pad_y * 2
-      local bx, by = mx2 + 12 * SCALE, my2 + 12 * SCALE
-      local bg_pill = (style.mossy and style.mossy.active_row) or style.background2 or { 35, 42, 40, 235 }
-      local bd_pill = style.accent or { 120, 200, 150, 255 }
-      renderer.draw_rect(bx, by, box_w, box_h, { bg_pill[1], bg_pill[2], bg_pill[3], 235 })
-      renderer.draw_rect(bx, by, box_w, 1, bd_pill)
-      renderer.draw_rect(bx, by + box_h - 1, box_w, 1, bd_pill)
-      renderer.draw_rect(bx, by, 1, box_h, bd_pill)
-      renderer.draw_rect(bx + box_w - 1, by, 1, box_h, bd_pill)
-      renderer.draw_text(ifont2, icon_str2, bx + pad_x, by + math.floor((box_h - ifont2:get_height()) / 2), bd_pill)
-      renderer.draw_text(style.font, label, bx + pad_x + icon_w2 + 6 * SCALE, by + math.floor((box_h - style.font:get_height()) / 2), style.text or _COLOR_CACHE_1)
-    end)
+    local icon_str2 = get_cached_icon(drag_item.name, drag_item.type == "dir", false)
+    core.root_view:defer_draw(draw_drag_pill_deferred, icon_str2, label)
   end
 end
 local orig_on_mouse_pressed = TreeView.on_mouse_pressed
@@ -230,7 +280,7 @@ function TreeView:on_mouse_pressed(button, x, y, clicks)
   if x < self.position.x or x > self.position.x + self.size.x or y < self.position.y or y > self.position.y + self.size.y then
     return false
   end
-  local hdr_h = 28 * SCALE
+  local hdr_h = HDR_H_BASE * SCALE
   if y >= self.position.y and y <= self.position.y + hdr_h then
     local btn_w = 24 * SCALE
     local btn_x = self.position.x + self.size.x - btn_w - 4 * SCALE
@@ -247,7 +297,6 @@ function TreeView:on_mouse_pressed(button, x, y, clicks)
   end
 
   if button == "left" then
-    local keymap = require "core.keymap"
     if (keymap.modkeys["ctrl"] or keymap.modkeys["cmd"]) and keymap.modkeys["shift"] then
       command.perform("treeview:toggle-selection")
       return true
@@ -553,27 +602,24 @@ end
 local RootView = require "core.rootview"
 local orig_root_mousereleased = RootView.on_mouse_released
 function RootView:on_mouse_released(button, x, y, clicks)
-  if button == "left" then
+  local view = _tv_instance
+  if button == "left" and view and is_treeview(view) and view.is_dragging and view.dnd_item then
     local ag = rawget(_G, "AG_INSTANCE") or rawget(_G, "_ag_instance")
-    for _, view in ipairs(core.root_view.root_node:get_children()) do
-      if is_treeview(view) and view.is_dragging and view.dnd_item then
-        if ag and ag.accept_treeview_drop then
-          local drop_items = {}
-          if view.selected_items and view.dnd_item.abs_filename and view.selected_items[view.dnd_item.abs_filename] then
-            for _, it in pairs(view.selected_items) do
-              table.insert(drop_items, it)
-            end
-          end
-          if #drop_items == 0 then
-            table.insert(drop_items, view.dnd_item)
-          end
-          if ag:accept_treeview_drop(drop_items, x, y) then
-            view.mouse_held = false
-            view.dnd_item = nil
-            view.is_dragging = false
-            return true
-          end
+    if ag and ag.accept_treeview_drop then
+      local drop_items = {}
+      if view.selected_items and view.dnd_item.abs_filename and view.selected_items[view.dnd_item.abs_filename] then
+        for _, it in pairs(view.selected_items) do
+          table.insert(drop_items, it)
         end
+      end
+      if #drop_items == 0 then
+        table.insert(drop_items, view.dnd_item)
+      end
+      if ag:accept_treeview_drop(drop_items, x, y) then
+        view.mouse_held = false
+        view.dnd_item = nil
+        view.is_dragging = false
+        return true
       end
     end
   end
@@ -581,14 +627,10 @@ function RootView:on_mouse_released(button, x, y, clicks)
   if orig_root_mousereleased then
     res = orig_root_mousereleased(self, button, x, y, clicks)
   end
-  if button == "left" then
-    for _, view in ipairs(core.root_view.root_node:get_children()) do
-      if is_treeview(view) then
-        view.mouse_held = false
-        view.dnd_item = nil
-        view.is_dragging = false
-      end
-    end
+  if button == "left" and view and is_treeview(view) then
+    view.mouse_held = false
+    view.dnd_item = nil
+    view.is_dragging = false
   end
   return res
 end
@@ -596,13 +638,12 @@ end
 local orig_root_mouseleft = RootView.on_mouse_left
 function RootView:on_mouse_left()
   if orig_root_mouseleft then orig_root_mouseleft(self) end
-  for _, view in ipairs(core.root_view.root_node:get_children()) do
-    if is_treeview(view) then
-      view.mouse_held = false
-      view.dnd_item = nil
-      view.is_dragging = false
-      view.hovered_item = nil
-    end
+  local view = _tv_instance
+  if view and is_treeview(view) then
+    view.mouse_held = false
+    view.dnd_item = nil
+    view.is_dragging = false
+    view.hovered_item = nil
   end
 end
 

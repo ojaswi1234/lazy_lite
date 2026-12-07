@@ -33,6 +33,40 @@ local common   = require "core.common"
 local style    = require "core.style"
 local command  = require "core.command"
 local keymap   = require "core.keymap"
+local ui_smooth = require "libraries.ui_smooth"
+
+local _EDGE_FLOW_GLOW       = {   6, 182, 212, 140 }
+local _EDGE_FLOW_PRIM       = {  34, 211, 238, 255 }
+local _EDGE_DIM_30          = {  40,  45,  55,  30 }
+local _EDGE_DIM_35          = {  45,  50,  62,  35 }
+local _EDGE_DIM_50          = {  50,  55,  68,  35 }
+local _EDGE_STORY_GLOW      = { 250, 204,  21, 120 }
+local _EDGE_STORY_PRIM      = { 255, 215,   0, 255 }
+local _EDGE_IMP_IN_GLOW     = { 249, 115,  22, 110 }
+local _EDGE_IMP_IN_PRIM     = { 249, 115,  22, 255 }
+local _EDGE_IMP_OUT_GLOW    = {  16, 185, 129, 110 }
+local _EDGE_IMP_OUT_PRIM    = {  16, 185, 129, 255 }
+local _EDGE_INB_GLOW        = {  70, 230, 180,  85 }
+local _EDGE_OUTB_GLOW       = { 255, 195,  75,  85 }
+local _EDGE_INB_PRIM        = {  90, 245, 195, 255 }
+local _EDGE_OUTB_PRIM       = { 255, 210,  95, 255 }
+local _EDGE_SEARCH_GLOW     = {  56, 189, 248,  85 }
+local _EDGE_SEARCH_PRIM     = {  56, 189, 248, 255 }
+local _EDGE_INSIGHT_GLOW    = { 168,  85, 247, 120 }
+local _EDGE_INSIGHT_PRIM    = { 192, 132, 252, 255 }
+local _EDGE_CRIT_GLOW       = { 244,  63,  94, 140 }
+local _EDGE_CRIT_PRIM       = { 251, 113, 133, 255 }
+local _EDGE_INFO_GLOW       = {  56, 189, 248, 120 }
+local _EDGE_INFO_PRIM       = { 125, 211, 252, 255 }
+local _EDGE_WARN_GLOW       = { 245, 158,  11, 130 }
+local _EDGE_WARN_PRIM       = { 251, 191,  36, 255 }
+local _EDGE_HEAT_MUT_GLOW   = { 244,  63,  94,  90 }
+local _EDGE_HEAT_MUT_PRIM   = { 244,  63,  94, 255 }
+local _EDGE_HEAT_RD_GLOW    = {  56, 189, 248,  70 }
+local _EDGE_HEAT_RD_PRIM    = {  56, 189, 248, 230 }
+local _TT_COLOR_WIRING      = { 130, 220, 255, 255 }
+local _TT_COLOR_ROLE        = { 255, 215, 110, 255 }
+local _TT_COLOR_SUGG        = { 254, 240, 138, 255 }
 local config   = require "core.config"
 local View     = require "core.view"
 
@@ -3084,6 +3118,8 @@ local COLORS = {
   btn_bg       = {  48,  52,  65, 255 },
   btn_hover    = {  75,  95, 135, 255 },
   btn_active   = {  95, 120, 175, 255 },
+  btn_primary       = {  56, 120, 215, 255 },
+  btn_primary_hover = {  76, 145, 240, 255 },
   btn_text     = { 200, 210, 225, 255 },
   separator    = {  45,  48,  56, 255 },
 
@@ -3476,19 +3512,30 @@ DiagramRenderer.clean_display_text = clean_display_text
 local function truncate(s, font, max_width)
   if not s then return "" end
   s = clean_display_text(s)
-  local w = font:get_width(s)
-  if w <= max_width then return s end
+  if max_width <= 0 or s == "" then return "" end
+  if font:get_width(s) <= max_width then return s end
   local ellipsis = "..."
   local ew = font:get_width(ellipsis)
-  local result = ""
-  for i = 1, #s do
-    local part = s:sub(1, i)
-    if font:get_width(part) + ew > max_width then
-      return result .. ellipsis
+  if max_width <= ew then return ellipsis end
+  local target_w = max_width - ew
+  local lo, hi = 1, #s
+  local best = 0
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    local cut = mid
+    while cut > 0 and s:byte(cut + 1) and s:byte(cut + 1) >= 0x80 and s:byte(cut + 1) < 0xC0 do
+      cut = cut - 1
     end
-    result = part
+    if cut < lo then cut = mid end
+    if font:get_width(s:sub(1, cut)) <= target_w then
+      best = cut
+      lo = mid + 1
+    else
+      hi = mid - 1
+    end
   end
-  return result .. ellipsis
+  if best <= 0 then return ellipsis end
+  return s:sub(1, best) .. ellipsis
 end
 
 -- Helper for wrapping text into multiple lines with paragraph awareness
@@ -3584,11 +3631,16 @@ local function draw_edges(nodes, edges, pan_x, pan_y, scale, hovered_node, font_
   local candidate_labels = {}
   local stagger_factors  = { 0.50, 0.35, 0.65, 0.22, 0.78 }
 
+  local has_vp = view and view.position and view.size and view.size.x > 0 and view.size.y > 0
+  local vx1 = has_vp and (view.position.x - 160) or -1e9
+  local vy1 = has_vp and (view.position.y - 160) or -1e9
+  local vx2 = has_vp and (view.position.x + view.size.x + 160) or 1e9
+  local vy2 = has_vp and (view.position.y + view.size.y + 160) or 1e9
+
   for idx, e in ipairs(edges) do
     local src = node_map[e.from]
     local dst = node_map[e.to]
     if src and dst then
-      local elabel = clean_display_text(e.label or "")
       local sw = (src.w or BASE_NODE_W)
       local sh = (src.h or BASE_NODE_H)
       local dw = (dst.w or BASE_NODE_W)
@@ -3607,6 +3659,20 @@ local function draw_edges(nodes, edges, pan_x, pan_y, scale, hovered_node, font_
       local dst_sx, dst_sy = DiagramRenderer.world_to_screen(dst.x, dst.y, pan_x, pan_y, scale)
       local dst_sw = dw * scale
       local dst_sh = dh * scale
+
+      local track_idx    = e.track_idx or 0
+      local total_tracks = e.total_tracks or 1
+      local pad_x_env = (track_idx + 2) * 20 * scale
+      local pad_y_env = (track_idx + 2) * 16 * scale
+      local env_x1 = math.min(ssx, sdx, src_sx, dst_sx) - pad_x_env
+      local env_x2 = math.max(ssx, sdx, src_sx + src_sw, dst_sx + dst_sw) + pad_x_env
+      local env_y1 = math.min(ssy, sdy, src_sy, dst_sy) - 20 * scale
+      local env_y2 = math.max(ssy, sdy, src_sy + sh * scale, dst_sy + dst_sh) + pad_y_env
+      if env_x2 < vx1 or env_x1 > vx2 or env_y2 < vy1 or env_y1 > vy2 then
+        goto continue_edge
+      end
+
+      local elabel = clean_display_text(e.label or "")
 
       local role = conn_roles[idx]
       local is_dashed = (e.reversed == true)
@@ -3632,57 +3698,57 @@ local function draw_edges(nodes, edges, pan_x, pan_y, scale, hovered_node, font_
 
       if flow and not is_flow_edge then
         is_dimmed = true
-        primary_col = { 40, 45, 55, 30 }
+        primary_col = _EDGE_DIM_30
         line_thickness = 1
       elseif is_flow_edge then
-        glow_col = { 6, 182, 212, 140 }
-        primary_col = { 34, 211, 238, 255 }
+        glow_col = _EDGE_FLOW_GLOW
+        primary_col = _EDGE_FLOW_PRIM
         line_thickness = line_thickness + 2
       elseif is_story and not is_story_edge and not is_focus then
         is_dimmed = true
-        primary_col = { 45, 50, 62, 35 }
+        primary_col = _EDGE_DIM_35
         line_thickness = 1
       elseif is_story_edge then
-        glow_col = { 250, 204, 21, 120 }
-        primary_col = { 255, 215, 0, 255 }
+        glow_col = _EDGE_STORY_GLOW
+        primary_col = _EDGE_STORY_PRIM
         line_thickness = line_thickness + 2
       elseif impact and not is_impact_in and not is_impact_out and not is_focus then
         is_dimmed = true
-        primary_col = { 45, 50, 62, 35 }
+        primary_col = _EDGE_DIM_35
         line_thickness = 1
       elseif is_impact_in then
-        glow_col = { 249, 115, 22, 110 }
-        primary_col = { 249, 115, 22, 255 }
+        glow_col = _EDGE_IMP_IN_GLOW
+        primary_col = _EDGE_IMP_IN_PRIM
         line_thickness = line_thickness + 1
       elseif is_impact_out then
-        glow_col = { 16, 185, 129, 110 }
-        primary_col = { 16, 185, 129, 255 }
+        glow_col = _EDGE_IMP_OUT_GLOW
+        primary_col = _EDGE_IMP_OUT_PRIM
         line_thickness = line_thickness + 1
       elseif is_focus and not role then
         is_dimmed = true
-        primary_col = { 50, 55, 68, 35 }
+        primary_col = _EDGE_DIM_50
         line_thickness = 1
       elseif is_focus and role then
-        glow_col    = role == "inbound" and { 70, 230, 180, 85 } or { 255, 195, 75, 85 }
-        primary_col = role == "inbound" and { 90, 245, 195, 255 } or { 255, 210, 95, 255 }
+        glow_col    = role == "inbound" and _EDGE_INB_GLOW or _EDGE_OUTB_GLOW
+        primary_col = role == "inbound" and _EDGE_INB_PRIM or _EDGE_OUTB_PRIM
         line_thickness = line_thickness + 1
       elseif has_search and not is_search_edge then
         is_dimmed = true
-        primary_col = { 50, 55, 68, 35 }
+        primary_col = _EDGE_DIM_50
         line_thickness = 1
       elseif has_search and is_search_edge then
-        glow_col = { 56, 189, 248, 85 }
-        primary_col = { 56, 189, 248, 255 }
+        glow_col = _EDGE_SEARCH_GLOW
+        primary_col = _EDGE_SEARCH_PRIM
         line_thickness = line_thickness + 1
       elseif view and view.ai_insight and view.ai_insight.nodes and next(view.ai_insight.nodes) then
         local is_insight_edge = (view.ai_insight.nodes[e.from] and view.ai_insight.nodes[e.to])
         if is_insight_edge then
-          glow_col = { 168, 85, 247, 120 }
-          primary_col = { 192, 132, 252, 255 }
+          glow_col = _EDGE_INSIGHT_GLOW
+          primary_col = _EDGE_INSIGHT_PRIM
           line_thickness = line_thickness + 1
         else
           is_dimmed = true
-          primary_col = { 45, 50, 62, 35 }
+          primary_col = _EDGE_DIM_35
           line_thickness = 1
         end
       elseif view and view.active_audit_finding then
@@ -3712,19 +3778,19 @@ local function draw_edges(nodes, edges, pan_x, pan_y, scale, hovered_node, font_
         if is_audit_edge then
           local sev = af.type or "warning"
           if sev == "critical" then
-            glow_col = { 244, 63, 94, 140 }
-            primary_col = { 251, 113, 133, 255 }
+            glow_col = _EDGE_CRIT_GLOW
+            primary_col = _EDGE_CRIT_PRIM
           elseif sev == "info" then
-            glow_col = { 56, 189, 248, 120 }
-            primary_col = { 125, 211, 252, 255 }
+            glow_col = _EDGE_INFO_GLOW
+            primary_col = _EDGE_INFO_PRIM
           else
-            glow_col = { 245, 158, 11, 130 }
-            primary_col = { 251, 191, 36, 255 }
+            glow_col = _EDGE_WARN_GLOW
+            primary_col = _EDGE_WARN_PRIM
           end
           line_thickness = line_thickness + 2
         else
           is_dimmed = true
-          primary_col = { 45, 50, 62, 35 }
+          primary_col = _EDGE_DIM_35
           line_thickness = 1
         end
       elseif view and view.heatmap_mode then
@@ -3733,13 +3799,13 @@ local function draw_edges(nodes, edges, pan_x, pan_y, scale, hovered_node, font_
         local is_mut = et:match("sql") or et:match("db") or et:match("mutation") or et:match("write") or et:match("post") or et:match("insert") or et:match("delete") or et:match("put") or el:match("write") or el:match("mutat") or el:match("save") or el:match("insert") or el:match("delet")
         local is_rd = not is_mut and (et:match("cache") or et:match("query") or et:match("read") or et:match("get") or el:match("read") or el:match("fetch") or el:match("get") or el:match("quer"))
         if is_mut then
-          glow_col = { 244, 63, 94, 90 }
-          primary_col = { 244, 63, 94, 255 }
+          glow_col = _EDGE_HEAT_MUT_GLOW
+          primary_col = _EDGE_HEAT_MUT_PRIM
           line_thickness = line_thickness + 1
           is_dashed = false
         elseif is_rd then
-          glow_col = { 56, 189, 248, 70 }
-          primary_col = { 56, 189, 248, 230 }
+          glow_col = _EDGE_HEAT_RD_GLOW
+          primary_col = _EDGE_HEAT_RD_PRIM
           is_dashed = true
         else
           primary_col = edge_color(e.type)
@@ -3747,9 +3813,6 @@ local function draw_edges(nodes, edges, pan_x, pan_y, scale, hovered_node, font_
       else
         primary_col = is_dashed and COLORS.edge_dashed or edge_color(e.type)
       end
-
-      local track_idx    = e.track_idx or 0
-      local total_tracks = e.total_tracks or 1
 
       if dst.y > src.y + sh + 15 then
         -- Case A: Downward Highway Channel
@@ -3876,6 +3939,7 @@ local function draw_edges(nodes, edges, pan_x, pan_y, scale, hovered_node, font_
         end
       end
     end
+    ::continue_edge::
   end
 
   -- Pass 2: AABB Edge Label Collision Resolver
@@ -5319,8 +5383,8 @@ function DiagramRenderer.draw_tooltip(view, node, edges, mx, my)
 
   local lines = {
     { text = node.label or node.id, color = COLORS.tooltip_text, font = font },
-    { text = string.format("Wiring: %d callers in  ->  %d deps out (Total: %d)", in_cnt, out_cnt, total_deg), color = { 130, 220, 255, 255 }, font = fsmall },
-    { text = "Role: " .. role, color = { 255, 215, 110, 255 }, font = fsmall },
+    { text = string.format("Wiring: %d callers in  ->  %d deps out (Total: %d)", in_cnt, out_cnt, total_deg), color = _TT_COLOR_WIRING, font = fsmall },
+    { text = "Role: " .. role, color = _TT_COLOR_ROLE, font = fsmall },
   }
 
   if node.tier and #node.tier > 0 then
@@ -5339,7 +5403,7 @@ function DiagramRenderer.draw_tooltip(view, node, edges, mx, my)
   if node.file and not node.external and not is_sug_node then
     table.insert(lines, { text = "File: " .. node.file .. ":" .. (node.line or 1) .. " ([CODE] Verified in repo)", color = COLORS.tooltip_meta, font = fsmall })
   elseif is_sug_node then
-    table.insert(lines, { text = "[SUGGESTION] AI Architecture Suggestion (Inferred)", color = { 254, 240, 138, 255 }, font = fsmall })
+    table.insert(lines, { text = "[SUGGESTION] AI Architecture Suggestion (Inferred)", color = _TT_COLOR_SUGG, font = fsmall })
   elseif node.external then
     table.insert(lines, { text = "[CLOUD] Managed Cloud / Service", color = COLORS.tooltip_meta, font = fsmall })
   end
@@ -8162,6 +8226,14 @@ function VisualizerView:new()
   self.pan_x = 0
   self.pan_y = 0
   self.scale = 1.0
+  self.pan_to_x = 0
+  self.pan_to_y = 0
+  self.scale_to = 1.0
+  self._zoom_mx = nil
+  self._zoom_my = nil
+  self.audit_enlarged_target_scroll_y = 0
+  self.ai_insight_target_scroll_y = 0
+  self._file_real_cache = {}
 
   self.hovered_node  = nil
   self.hover_timer   = 0
@@ -8464,6 +8536,7 @@ end
 
 function VisualizerView:rebuild_file_set()
   self.project_files_set = {}
+  self._file_real_cache = {}
   local files = get_project_files()
   local pdir = core.project_dir and (core.project_dir:gsub('\\', '/') .. "/") or ""
   for _, path in ipairs(files) do
@@ -8484,21 +8557,25 @@ function VisualizerView:is_file_real(filepath)
   if not self.project_files_set then
     self:rebuild_file_set()
   end
+  self._file_real_cache = self._file_real_cache or {}
+  local cached = self._file_real_cache[filepath]
+  if cached ~= nil then return cached end
+
+  local found = false
   local nf = filepath:gsub('\\', '/')
   local base = nf:match('[^/]+$') or nf
   if self.project_files_set[nf] or self.project_files_set[filepath] or self.project_files_set[base] then
-    return true
-  end
-  if system.get_file_info(filepath) then
-    return true
-  end
-  if core.project_dir then
+    found = true
+  elseif system.get_file_info(filepath) then
+    found = true
+  elseif core.project_dir then
     local sep = package.config:sub(1,1)
     if system.get_file_info(core.project_dir .. sep .. filepath) then
-      return true
+      found = true
     end
   end
-  return false
+  self._file_real_cache[filepath] = found
+  return found
 end
 
 function VisualizerView:validate_and_ground_cache(diagrams)
@@ -8706,6 +8783,7 @@ function VisualizerView:switch_category(idx)
   if new_cat and self.layout_states[new_cat] then
     local st = self.layout_states[new_cat]
     self.pan_x = st.pan_x; self.pan_y = st.pan_y; self.scale = st.scale
+    self.pan_to_x = st.pan_x; self.pan_to_y = st.pan_y; self.scale_to = st.scale
   else
     self:fit_to_view()
   end
@@ -8811,37 +8889,31 @@ function VisualizerView:fit_to_view()
     local gcy = (min_y + max_y) / 2
     self.pan_x = cx - gcx * self.scale
     self.pan_y = cy - gcy * self.scale
+    self.pan_to_x = self.pan_x
+    self.pan_to_y = self.pan_y
+    self.scale_to = self.scale
     core.redraw = true
   end
 end
 
 function VisualizerView:zoom_in()
-  local mx = self.position.x + self.size.x / 2
-  local my = self.position.y + self.size.y / 2
-  local wx, wy = DiagramRenderer.screen_to_world(mx, my, self.pan_x, self.pan_y, self.scale)
-  self.scale = math.min(3.5, self.scale * 1.15)
-  self.pan_x = mx - wx * self.scale
-  self.pan_y = my - wy * self.scale
+  self._zoom_mx = self.position.x + self.size.x / 2
+  self._zoom_my = self.position.y + self.size.y / 2
+  self.scale_to = math.min(3.5, (self.scale_to or self.scale or 1.0) * 1.15)
   core.redraw = true
 end
 
 function VisualizerView:zoom_out()
-  local mx = self.position.x + self.size.x / 2
-  local my = self.position.y + self.size.y / 2
-  local wx, wy = DiagramRenderer.screen_to_world(mx, my, self.pan_x, self.pan_y, self.scale)
-  self.scale = math.max(0.2, self.scale * 0.85)
-  self.pan_x = mx - wx * self.scale
-  self.pan_y = my - wy * self.scale
+  self._zoom_mx = self.position.x + self.size.x / 2
+  self._zoom_my = self.position.y + self.size.y / 2
+  self.scale_to = math.max(0.2, (self.scale_to or self.scale or 1.0) * 0.85)
   core.redraw = true
 end
 
 function VisualizerView:zoom_100()
-  local mx = self.position.x + self.size.x / 2
-  local my = self.position.y + self.size.y / 2
-  local wx, wy = DiagramRenderer.screen_to_world(mx, my, self.pan_x, self.pan_y, self.scale)
-  self.scale = 1.0
-  self.pan_x = mx - wx * 1.0
-  self.pan_y = my - wy * 1.0
+  self._zoom_mx = self.position.x + self.size.x / 2
+  self._zoom_my = self.position.y + self.size.y / 2
+  self.scale_to = 1.0
   core.redraw = true
 end
 
@@ -9117,6 +9189,7 @@ end
 
 function VisualizerView:update()
   VisualizerView.super.update(self)
+  local dt = core.frame_delta or (1 / (config.fps or 60))
   local sidebar = rawget(_G, "get_sidebar_node") and _G.get_sidebar_node(true)
   local node = core.root_view.root_node:get_node_for_view(self)
   if sidebar and node == sidebar then
@@ -9124,8 +9197,59 @@ function VisualizerView:update()
     local dest = (self.visible ~= false) and self.target_size or 0
     self:move_towards(self.size, "x", dest, nil, "visualizer_view")
   end
+
+  local moved = false
+  if self.scale_to and math.abs(self.scale_to - (self.scale or 1.0)) > 0.0015 then
+    local mx = self._zoom_mx or (self.position.x + self.size.x / 2)
+    local my = self._zoom_my or (self.position.y + self.size.y / 2)
+    local wx, wy = DiagramRenderer.screen_to_world(mx, my, self.pan_x, self.pan_y, self.scale)
+    local next_s = ui_smooth.lerp(self.scale, self.scale_to, 18, dt)
+    if math.abs(self.scale_to - next_s) <= 0.0015 then next_s = self.scale_to end
+    self.scale = next_s
+    self.pan_x = mx - wx * next_s
+    self.pan_y = my - wy * next_s
+    self.pan_to_x = self.pan_x
+    self.pan_to_y = self.pan_y
+    moved = true
+  end
+
+  if not self.dragging then
+    if self.pan_to_x and math.abs(self.pan_to_x - (self.pan_x or 0)) > 0.3 then
+      self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, 16, dt)
+      moved = true
+    elseif self.pan_to_x then
+      self.pan_x = self.pan_to_x
+    end
+    if self.pan_to_y and math.abs(self.pan_to_y - (self.pan_y or 0)) > 0.3 then
+      self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, 16, dt)
+      moved = true
+    elseif self.pan_to_y then
+      self.pan_y = self.pan_to_y
+    end
+  end
+
+  if self.audit_enlarged_scroll_y == 0 and (self._prev_audit_scroll_y or 0) ~= 0 then
+    self.audit_enlarged_target_scroll_y = 0
+  end
+  if self.audit_enlarged_target_scroll_y and math.abs(self.audit_enlarged_target_scroll_y - (self.audit_enlarged_scroll_y or 0)) > 0.3 then
+    self.audit_enlarged_scroll_y = ui_smooth.lerp(self.audit_enlarged_scroll_y or 0, self.audit_enlarged_target_scroll_y, 18, dt)
+    moved = true
+  end
+  self._prev_audit_scroll_y = self.audit_enlarged_scroll_y
+
+  if self.ai_insight_scroll_y == 0 and (self._prev_ai_scroll_y or 0) ~= 0 then
+    self.ai_insight_target_scroll_y = 0
+  end
+  if self.ai_insight_target_scroll_y and math.abs(self.ai_insight_target_scroll_y - (self.ai_insight_scroll_y or 0)) > 0.3 then
+    self.ai_insight_scroll_y = ui_smooth.lerp(self.ai_insight_scroll_y or 0, self.ai_insight_target_scroll_y, 18, dt)
+    moved = true
+  end
+  self._prev_ai_scroll_y = self.ai_insight_scroll_y
+
+  if moved then core.redraw = true end
+
   if self.is_analyzing then
-    self.spinner_time = self.spinner_time + (1 / (config.fps or 60))
+    self.spinner_time = self.spinner_time + dt
     core.redraw = true
   end
   if self.hovered_node and not self.show_tooltip then
@@ -9286,8 +9410,8 @@ function VisualizerView:center_on_node(node)
   local nw = node.w or 180
   local nh = node.h or 60
 
-  self.pan_x = cx - (node.x + nw / 2) * self.scale
-  self.pan_y = cy - (node.y + nh / 2) * self.scale
+  self.pan_to_x = cx - (node.x + nw / 2) * (self.scale_to or self.scale)
+  self.pan_to_y = cy - (node.y + nh / 2) * (self.scale_to or self.scale)
   self.hovered_node = node
   self.show_tooltip = true
   self.hover_timer = system.get_time()
@@ -11001,6 +11125,8 @@ function VisualizerView:on_mouse_moved(px, py, dx, dy)
   if self.dragging then
     self.pan_x = self.pan_start_x + (px - self.drag_start_x)
     self.pan_y = self.pan_start_y + (py - self.drag_start_y)
+    self.pan_to_x = self.pan_x
+    self.pan_to_y = self.pan_y
     core.redraw = true
     return true
   end
@@ -11043,7 +11169,8 @@ function VisualizerView:on_mouse_wheel(dy, dx)
     if r.card_bounds and point_in_rect(mx, my, r.card_bounds) then
       local max_scroll = r.max_scroll or 0
       if max_scroll > 0 then
-        self.audit_enlarged_scroll_y = math.max(0, math.min(max_scroll, (self.audit_enlarged_scroll_y or 0) - dy * 35))
+        local base_s = self.audit_enlarged_target_scroll_y or self.audit_enlarged_scroll_y or 0
+        self.audit_enlarged_target_scroll_y = math.max(0, math.min(max_scroll, base_s - dy * 48))
         core.redraw = true
       end
       return true
@@ -11060,7 +11187,8 @@ function VisualizerView:on_mouse_wheel(dy, dx)
       if r.card_bounds and point_in_rect(mx, my, r.card_bounds) then
         local max_scroll = r.max_scroll or 0
         if max_scroll > 0 then
-          self.ai_insight_scroll_y = math.max(0, math.min(max_scroll, (self.ai_insight_scroll_y or 0) - dy * 35))
+          local base_s = self.ai_insight_target_scroll_y or self.ai_insight_scroll_y or 0
+          self.ai_insight_target_scroll_y = math.max(0, math.min(max_scroll, base_s - dy * 48))
           core.redraw = true
         end
         return true
@@ -11083,19 +11211,19 @@ function VisualizerView:on_mouse_wheel(dy, dx)
 
   if ctrl then
     local zoom_factor = (dy > 0) and 1.12 or 0.89
-    local new_scale = math.max(0.3, math.min(3.5, self.scale * zoom_factor))
-    if new_scale ~= self.scale then
-      local wx, wy = DiagramRenderer.screen_to_world(mx, my, self.pan_x, self.pan_y, self.scale)
-      self.scale = new_scale
-      self.pan_x = mx - wx * new_scale
-      self.pan_y = my - wy * new_scale
+    local cur_target = self.scale_to or self.scale or 1.0
+    local new_scale = math.max(0.3, math.min(3.5, cur_target * zoom_factor))
+    if math.abs(new_scale - cur_target) > 0.001 then
+      self._zoom_mx = mx
+      self._zoom_my = my
+      self.scale_to = new_scale
       core.redraw = true
     end
   elseif shift then
-    self.pan_x = self.pan_x + dy * 50
+    self.pan_to_x = (self.pan_to_x or self.pan_x or 0) + dy * 64
     core.redraw = true
   else
-    self.pan_y = self.pan_y + dy * 50
+    self.pan_to_y = (self.pan_to_y or self.pan_y or 0) + dy * 64
     core.redraw = true
   end
   return true

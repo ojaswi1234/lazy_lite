@@ -13,6 +13,7 @@ local style = require "core.style"
 local View = require "core.view"
 local system = require "system"
 local renderer = renderer or require "renderer"
+local ui_smooth = require "libraries.ui_smooth"
 
 local SCALE = SCALE or 1
 
@@ -43,6 +44,13 @@ local COLOR_DATABASE    = c(59, 130, 246)   -- Database / RDS (Blue)
 local COLOR_STORAGE     = c(16, 185, 129)   -- Storage / S3 (Emerald)
 local COLOR_NETWORK     = c(168, 85, 247)   -- Networking / Gateways (Purple)
 local COLOR_SECURITY    = c(239, 68, 68)    -- Security / IAM / SGs (Red)
+local _COLOR_GRID_DOT   = { 255, 255, 255, 20 }
+local _COLOR_EDGE_DIM   = { 80, 90, 110, 140 }
+local _COLOR_EDGE_FADED = { 50, 55, 70, 40 }
+local _COLOR_CARD_DOWN  = { 55, 35, 40, 255 }
+local _COLOR_CARD_UP    = { 30, 45, 65, 255 }
+local _COLOR_CARD_FADED = { 28, 30, 38, 120 }
+local _COLOR_SEC_BANNER = { 50, 30, 35, 255 }
 local COLOR_MODULE      = c(234, 179, 8)    -- Modules (Yellow)
 local COLOR_VAR         = c(132, 204, 22)   -- Variables (Lime)
 local COLOR_OUTPUT      = c(244, 114, 182)  -- Outputs (Pink)
@@ -184,7 +192,14 @@ function TerraformVisualizerView:new()
 
   -- Canvas View state
   self.pan = { x = 60 * SCALE, y = 60 * SCALE }
+  self.pan_to = { x = 60 * SCALE, y = 60 * SCALE }
   self.zoom = 1.0
+  self.zoom_to = 1.0
+  self._zoom_mx = nil
+  self._zoom_my = nil
+  self._drawable_nodes_cache = nil
+  self._node_by_id_cache = nil
+  self._drawable_sig = nil
   self.is_panning = false
   self.pan_start = { x = 0, y = 0, px = 0, py = 0 }
   self.selected_node_id = nil
@@ -200,8 +215,44 @@ end
 
 function TerraformVisualizerView:update()
   TerraformVisualizerView.super.update(self)
+  local dt = core.frame_delta or (1 / (config.fps or 60))
   local dest = self.visible and self.target_size or 0
   self:move_towards(self.size, "x", dest, nil, "terraform_visualizer")
+
+  local moved = false
+  if self.mode == "canvas" then
+    if self.zoom_to and math.abs(self.zoom_to - (self.zoom or 1.0)) > 0.0015 then
+      local mx = self._zoom_mx or (self.position.x + self.size.x / 2)
+      local my = self._zoom_my or (self.position.y + HEADER_H + (self.size.y - HEADER_H) / 2)
+      local wx, wy = self:screen_to_world(mx, my)
+      local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, 18, dt)
+      if math.abs(self.zoom_to - next_z) <= 0.0015 then next_z = self.zoom_to end
+      self.zoom = next_z
+      local top_y = self.position.y + HEADER_H
+      self.pan.x = (mx - self.position.x) / self.zoom - wx
+      self.pan.y = (my - top_y) / self.zoom - wy
+      if self.pan_to then
+        self.pan_to.x = self.pan.x
+        self.pan_to.y = self.pan.y
+      end
+      moved = true
+    end
+    if not self.is_panning and self.pan_to then
+      if math.abs(self.pan_to.x - self.pan.x) > 0.2 then
+        self.pan.x = ui_smooth.lerp(self.pan.x, self.pan_to.x, 16, dt)
+        moved = true
+      else
+        self.pan.x = self.pan_to.x
+      end
+      if math.abs(self.pan_to.y - self.pan.y) > 0.2 then
+        self.pan.y = ui_smooth.lerp(self.pan.y, self.pan_to.y, 16, dt)
+        moved = true
+      else
+        self.pan.y = self.pan_to.y
+      end
+    end
+  end
+  if moved then core.redraw = true end
 end
 
 function TerraformVisualizerView:get_name()
@@ -737,6 +788,9 @@ function TerraformVisualizerView:scan_project()
     end
   end
 
+  self._drawable_nodes_cache = nil
+  self._node_by_id_cache = nil
+  self._drawable_sig = nil
   self:compute_canvas_layout()
   self:fit_to_view()
 
@@ -750,11 +804,19 @@ end
 -- ============================================================================
 
 function TerraformVisualizerView:get_all_drawable_nodes()
+  local sig = (self.last_scan_time or 0) .. ":" .. #(self.resources or {}) .. ":" .. #(self.data_sources or {}) .. ":" .. #(self.modules or {})
+  if self._drawable_nodes_cache and self._drawable_sig == sig then
+    return self._drawable_nodes_cache, self._node_by_id_cache
+  end
   local list = {}
-  for _, r in ipairs(self.resources or {}) do table.insert(list, r) end
-  for _, d in ipairs(self.data_sources or {}) do table.insert(list, d) end
-  for _, m in ipairs(self.modules or {}) do table.insert(list, m) end
-  return list
+  local by_id = {}
+  for _, r in ipairs(self.resources or {}) do table.insert(list, r); by_id[r.id] = r end
+  for _, d in ipairs(self.data_sources or {}) do table.insert(list, d); by_id[d.id] = d end
+  for _, m in ipairs(self.modules or {}) do table.insert(list, m); by_id[m.id] = m end
+  self._drawable_nodes_cache = list
+  self._node_by_id_cache = by_id
+  self._drawable_sig = sig
+  return list, by_id
 end
 
 function TerraformVisualizerView:update_container_bounds()
@@ -862,7 +924,9 @@ function TerraformVisualizerView:fit_to_view()
 
   if #all_items == 0 then
     self.pan = { x = 60 * SCALE, y = 60 * SCALE }
+    self.pan_to = { x = 60 * SCALE, y = 60 * SCALE }
     self.zoom = 1.0
+    self.zoom_to = 1.0
     return
   end
 
@@ -879,7 +943,9 @@ function TerraformVisualizerView:fit_to_view()
 
   if min_x == math.huge then
     self.pan = { x = 60 * SCALE, y = 60 * SCALE }
+    self.pan_to = { x = 60 * SCALE, y = 60 * SCALE }
     self.zoom = 1.0
+    self.zoom_to = 1.0
     return
   end
 
@@ -891,12 +957,14 @@ function TerraformVisualizerView:fit_to_view()
   local fit_scale = math.min(avail_w / gw, avail_h / gh)
   fit_scale = math.max(0.35, math.min(1.2, fit_scale))
   self.zoom = fit_scale
+  self.zoom_to = fit_scale
 
   -- Center the content in the viewport
   local cx_world = (min_x + max_x) / 2
   local cy_world = (min_y + max_y) / 2
   self.pan.x = (self.size.x / 2) / self.zoom - cx_world
   self.pan.y = ((self.size.y - HEADER_H) / 2) / self.zoom - cy_world
+  self.pan_to = { x = self.pan.x, y = self.pan.y }
   core.redraw = true
 end
 
@@ -961,17 +1029,15 @@ function TerraformVisualizerView:on_mouse_wheel(y, x)
         return true
       end
     end
-    local old_zoom = self.zoom
+    local cur_target = self.zoom_to or self.zoom or 1.0
     local factor = y > 0 and 1.15 or 0.87
-    local new_zoom = math.max(0.3, math.min(2.5, old_zoom * factor))
-
-    local wx, wy = self:screen_to_world(mx, my)
-
-    self.zoom = new_zoom
-    local top_y = self.position.y + HEADER_H
-    self.pan.x = (mx - self.position.x) / self.zoom - wx
-    self.pan.y = (my - top_y) / self.zoom - wy
-    core.redraw = true
+    local new_zoom = math.max(0.3, math.min(2.5, cur_target * factor))
+    if math.abs(new_zoom - cur_target) > 0.001 then
+      self._zoom_mx = mx
+      self._zoom_my = my
+      self.zoom_to = new_zoom
+      core.redraw = true
+    end
     return true
   else
     self.scroll.to.y = self.scroll.to.y - y * 40 * SCALE
@@ -1007,6 +1073,10 @@ function TerraformVisualizerView:on_mouse_moved(x, y, dx, dy)
     if self.is_panning then
       self.pan.x = self.pan.x + dx / self.zoom
       self.pan.y = self.pan.y + dy / self.zoom
+      if self.pan_to then
+        self.pan_to.x = self.pan.x
+        self.pan_to.y = self.pan.y
+      end
       core.redraw = true
       return true
     end
@@ -1315,13 +1385,6 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
   local cfont = style.code_font or font
   local fh = font:get_height()
 
-local _COLOR_GRID_DOT = { 255, 255, 255, 20 }
-local _COLOR_EDGE_DIM = { 80, 90, 110, 140 }
-local _COLOR_EDGE_FADED = { 50, 55, 70, 40 }
-local _COLOR_CARD_DOWN = { 55, 35, 40, 255 }
-local _COLOR_CARD_UP = { 30, 45, 65, 255 }
-local _COLOR_CARD_FADED = { 28, 30, 38, 120 }
-
 -- Subtle Blueprint Dot Grid
   local grid_size = 40 * SCALE * self.zoom
   if grid_size > 8 then
@@ -1334,7 +1397,7 @@ local _COLOR_CARD_FADED = { 28, 30, 38, 120 }
     end
   end
 
-  local all_drawable = self:get_all_drawable_nodes()
+  local all_drawable, cached_by_id = self:get_all_drawable_nodes()
 
   -- Empty state notice
   if #all_drawable == 0 then
@@ -1369,27 +1432,28 @@ local _COLOR_CARD_FADED = { 28, 30, 38, 120 }
     if cbox.w and cbox.w > 0 and cbox.h and cbox.h > 0 and cbox.x and cbox.y then
       local sx, sy = self:world_to_screen(cbox.x, cbox.y)
       local sw, sh = cbox.w * self.zoom, cbox.h * self.zoom
+      if sx + sw >= cx and sx <= cx + cw and sy + sh >= cy and sy <= cy + ch then
+        local fill_col = cbox.kind == "vpc" and COLOR_VPC or COLOR_SUBNET
+        local border_col = cbox.kind == "vpc" and COLOR_ACCENT or COLOR_STORAGE
 
-      local fill_col = cbox.kind == "vpc" and COLOR_VPC or COLOR_SUBNET
-      local border_col = cbox.kind == "vpc" and COLOR_ACCENT or COLOR_STORAGE
+        renderer.draw_rect(sx, sy, sw, sh, fill_col)
+        ui_smooth.draw_outline(sx, sy, sw, sh, border_col, 1)
 
-      renderer.draw_rect(sx, sy, sw, sh, fill_col)
-      renderer.draw_rect(sx, sy, sw, 1, border_col)
-      renderer.draw_rect(sx, sy + sh - 1, sw, 1, border_col)
-      renderer.draw_rect(sx, sy, 1, sh, border_col)
-      renderer.draw_rect(sx + sw - 1, sy, 1, sh, border_col)
-
-      local clabel = string.format("[%s] %s (%s)", cbox.kind:upper(), cbox.name or "", cbox.cidr or "")
-      local lw = cfont:get_width(clabel) + 12 * SCALE
-      local lh = cfont:get_height() + 4 * SCALE
-      renderer.draw_rect(sx + 8 * SCALE, sy + 6 * SCALE, lw, lh, COLOR_BG_CARD)
-      renderer.draw_text(cfont, clabel, sx + 14 * SCALE, sy + 8 * SCALE, border_col)
+        local clabel = string.format("[%s] %s (%s)", cbox.kind:upper(), cbox.name or "", cbox.cidr or "")
+        local lw = cfont:get_width(clabel) + 12 * SCALE
+        local lh = cfont:get_height() + 4 * SCALE
+        renderer.draw_rect(sx + 8 * SCALE, sy + 6 * SCALE, lw, lh, COLOR_BG_CARD)
+        renderer.draw_text(cfont, clabel, sx + 14 * SCALE, sy + 8 * SCALE, border_col)
+      end
     end
   end
 
   -- Draw Directed Dependency Edges (Phase 1 & 2 - Manhattan Orthogonal Routing)
-  local node_by_id = {}
-  for _, n in ipairs(all_drawable) do node_by_id[n.id] = n end
+  local node_by_id = cached_by_id
+  if not node_by_id then
+    node_by_id = {}
+    for _, n in ipairs(all_drawable) do node_by_id[n.id] = n end
+  end
 
   for _, e in ipairs(self.edges or {}) do
     local r1 = node_by_id[e.from]
@@ -1401,25 +1465,26 @@ local _COLOR_CARD_FADED = { 28, 30, 38, 120 }
       local rh2 = r2.h or (68 * SCALE)
       local x1, y1 = self:world_to_screen(r1.x + rw1, r1.y + rh1 / 2)
       local x2, y2 = self:world_to_screen(r2.x, r2.y + rh2 / 2)
+      if math.max(x1, x2) >= cx - 60 and math.min(x1, x2) <= cx + cw + 60 and math.max(y1, y2) >= cy - 60 and math.min(y1, y2) <= cy + ch + 60 then
+        local edge_color = _COLOR_EDGE_DIM
+        local edge_w = 1.5 * SCALE
 
-      local edge_color = _COLOR_EDGE_DIM
-      local edge_w = 1.5 * SCALE
-
-      if self.selected_node_id then
-        if self.blast_radius_ids[e.from] and self.blast_radius_ids[e.to] then
-          if self.blast_radius_ids[e.to] == "downstream" or e.from == self.selected_node_id then
-            edge_color = COLOR_AWS
-            edge_w = 3 * SCALE
+        if self.selected_node_id then
+          if self.blast_radius_ids[e.from] and self.blast_radius_ids[e.to] then
+            if self.blast_radius_ids[e.to] == "downstream" or e.from == self.selected_node_id then
+              edge_color = COLOR_AWS
+              edge_w = 3 * SCALE
+            else
+              edge_color = COLOR_GCP
+              edge_w = 2.5 * SCALE
+            end
           else
-            edge_color = COLOR_GCP
-            edge_w = 2.5 * SCALE
+            edge_color = _COLOR_EDGE_FADED
           end
-        else
-          edge_color = _COLOR_EDGE_FADED
         end
-      end
 
-      draw_orthogonal_edge(x1, y1, x2, y2, edge_color, edge_w)
+        draw_orthogonal_edge(x1, y1, x2, y2, edge_color, edge_w)
+      end
     end
   end
 
@@ -1612,7 +1677,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
   -- ── Security Findings Banner (Phase 5) ────────────────────────────────────
   if #self.security_all > 0 then
     local sec_h = 28 * SCALE
-    renderer.draw_rect(tx + pad, cy, inner_w, sec_h, c(50, 30, 35))
+    renderer.draw_rect(tx + pad, cy, inner_w, sec_h, _COLOR_SEC_BANNER)
     renderer.draw_rect(tx + pad, cy, 3 * SCALE, sec_h, COLOR_SEC_HIGH)
     local sec_msg = string.format("Shield: %d Security Findings Detected in IaC", #self.security_all)
     renderer.draw_text(font, sec_msg, tx + pad + 10 * SCALE, cy + (sec_h - fh) / 2, COLOR_SEC_HIGH)
@@ -1623,7 +1688,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
   if self.files_scanned == 0 then
     local empty_card_h = 90 * SCALE
     renderer.draw_rect(tx + pad, cy, inner_w, empty_card_h, COLOR_BG_CARD)
-    renderer.draw_rect(tx + pad, cy, inner_w, empty_card_h, COLOR_BORDER)
+    ui_smooth.draw_outline(tx + pad, cy, inner_w, empty_card_h, COLOR_BORDER, 1)
 
     local msg1 = "No Terraform files found in workspace."
     local msg2 = "Create or open *.tf files, then click 'Scan' to inspect resources."
@@ -1662,6 +1727,10 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
     local item_h = 42 * SCALE
     local item_x = tx + pad + 8 * SCALE
     local item_w = inner_w - 8 * SCALE
+    if cy + item_h < ty or cy > ty + th then
+      cy = cy + item_h + 3 * SCALE
+      return
+    end
 
     local is_hov = (self.hovered_idx == #self.items + 1)
     renderer.draw_rect(item_x, cy, item_w, item_h, is_hov and COLOR_BG_HOVER or COLOR_BG_CARD)

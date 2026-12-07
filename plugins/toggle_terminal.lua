@@ -21,6 +21,42 @@ end
 local View    = require "core.view"
 local process = require "process"
 local system  = require "system"
+local ui_smooth = require "libraries.ui_smooth"
+
+local _PORT_RED_COL   = { common.color "#FB4934" }
+local _DARK_BTN_FALL  = { common.color "#444444" }
+local _ACCENT_FALL    = { common.color "#E67E80" }
+local _CURSOR_FALL    = { common.color "#A9DC76" }
+local _ANSI_CACHE_KEY = nil
+local _ANSI_CACHE_PAL = nil
+local _ANSI_CACHE_BRT = nil
+local function get_ansi_palettes()
+  local sig = tostring(style.background3) .. ":" .. tostring(style.error) .. ":" .. tostring(style.accent) .. ":" .. tostring(style.text) .. ":" .. tostring(style.dim)
+  if _ANSI_CACHE_KEY ~= sig then
+    _ANSI_CACHE_KEY = sig
+    _ANSI_CACHE_PAL = {
+      [0] = style.background3 or { common.color("#333333") },
+      [1] = style.error or { common.color("#cc6666") },
+      [2] = style.accent or { common.color("#b5bd68") },
+      [3] = style.syntax.string or { common.color("#f0c674") },
+      [4] = style.syntax.keyword or { common.color("#81a2be") },
+      [5] = style.syntax.literal or { common.color("#b294bb") },
+      [6] = style.syntax.operator or { common.color("#8abeb7") },
+      [7] = style.text or { common.color("#c5c8c6") },
+    }
+    _ANSI_CACHE_BRT = {
+      [0] = style.dim or { common.color("#666666") },
+      [1] = { common.color("#d54e53") },
+      [2] = { common.color("#b9ca4a") },
+      [3] = { common.color("#e7c547") },
+      [4] = { common.color("#7aa6da") },
+      [5] = { common.color("#c397d8") },
+      [6] = { common.color("#70c0b1") },
+      [7] = { common.color("#ffffff") },
+    }
+  end
+  return _ANSI_CACHE_PAL, _ANSI_CACHE_BRT
+end
 
 local function shell_quote(value)
   value = tostring(value or "")
@@ -986,27 +1022,8 @@ function TermView:draw()
       local end_r = math.min(total_lines, math.ceil((out_top + out_h - text_y) / lh) + 1)
       local sel_fallback = style.selection or {common.color("#ffffff", 50)}
 
-      -- Hoist ANSI palette tables once per TermView:draw instead of per visible row
-      local ansi = {
-        [0] = style.background3 or {common.color("#333333")},
-        [1] = style.error or {common.color("#cc6666")},
-        [2] = style.accent or {common.color("#b5bd68")},
-        [3] = style.syntax.string or {common.color("#f0c674")},
-        [4] = style.syntax.keyword or {common.color("#81a2be")},
-        [5] = style.syntax.literal or {common.color("#b294bb")},
-        [6] = style.syntax.operator or {common.color("#8abeb7")},
-        [7] = style.text or {common.color("#c5c8c6")},
-      }
-      local ansi_bright = {
-        [0] = style.dim or {common.color("#666666")},
-        [1] = {common.color("#d54e53")},
-        [2] = {common.color("#b9ca4a")},
-        [3] = {common.color("#e7c547")},
-        [4] = {common.color("#7aa6da")},
-        [5] = {common.color("#c397d8")},
-        [6] = {common.color("#70c0b1")},
-        [7] = {common.color("#ffffff")},
-      }
+      -- Hoist ANSI palette tables once per theme instead of per draw
+      local ansi, ansi_bright = get_ansi_palettes()
 
       local current_str_parts = {}
       local cur_fg = nil
@@ -1108,7 +1125,9 @@ function TermView:draw()
       local is_focused = (i == self.active_idx)
       local bg_color = is_focused and ((style.mossy and style.mossy.active_row) or style.background3 or style.background) or right_bg
       renderer.draw_rect(rx + 1 * SCALE, ry, right_w - 1 * SCALE, 26 * SCALE, bg_color)
-      renderer.draw_rect(rx + 1 * SCALE, ry, 2 * SCALE, 26 * SCALE, style.accent or {common.color("#A9DC76")})
+      if is_focused then
+        renderer.draw_rect(rx + 1 * SCALE, ry, 2 * SCALE, 26 * SCALE, style.accent or _CURSOR_FALL)
+      end
       
       -- Draw tree branch prefix
       local prefix = (split_col == #self.split_indices) and "└─ " or "├─ "
@@ -1177,27 +1196,43 @@ function TermView:resolve_position(x, y)
   line = common.clamp(line, 1, total_lines)
   local col = 1
   
+  local mono_w = math.max(1, style.code_font:get_width(" "))
   if s.term then
     local row = s.term:get_absolute_line(line)
     if row then
-      local w = 0
+      local ascii_only = true
       for i = 1, s.term.cols do
         local cell = row[i]
         if not cell then break end
-        local char_w = style.code_font:get_width(cell.char)
-        if x < text_x + w + char_w / 2 then break end
-        w = w + char_w
-        col = i + 1
+        local ch = cell.char
+        if ch and #ch > 1 then ascii_only = false; break end
+      end
+      if ascii_only then
+        col = common.clamp(math.floor((x - text_x) / mono_w + 0.5) + 1, 1, s.term.cols + 1)
+      else
+        local w = 0
+        for i = 1, s.term.cols do
+          local cell = row[i]
+          if not cell then break end
+          local char_w = style.code_font:get_width(cell.char)
+          if x < text_x + w + char_w / 2 then break end
+          w = w + char_w
+          col = i + 1
+        end
       end
     end
   elseif s.lines[line] then
     local txt = strip_ansi(s.lines[line].text)
-    local w = 0
-    for i = 1, #txt do
-      local char_w = style.code_font:get_width(txt:sub(i, i))
-      if x < text_x + w + char_w / 2 then break end
-      w = w + char_w
-      col = i + 1
+    if not txt:find("[\128-\255]") then
+      col = common.clamp(math.floor((x - text_x) / mono_w + 0.5) + 1, 1, #txt + 1)
+    else
+      local w = 0
+      for i = 1, #txt do
+        local char_w = style.code_font:get_width(txt:sub(i, i))
+        if x < text_x + w + char_w / 2 then break end
+        w = w + char_w
+        col = i + 1
+      end
     end
   end
   return line, col
@@ -1246,14 +1281,14 @@ function TermView:draw_port_manager(x, y, w, h)
   
   -- Header
   local title_font = style.big_font or style.font
-  renderer.draw_text(title_font, "PORT MANAGER", cx, cy, style.accent or {common.color "#E67E80"})
+  renderer.draw_text(title_font, "PORT MANAGER", cx, cy, style.accent or _ACCENT_FALL)
   
   -- Refresh button
   local ref_w = style.font:get_width("Refresh") + 20*SCALE
   local ref_h = 24*SCALE
   local ref_x = cx + w - 40*SCALE - ref_w
   s.refresh_btn_rect = { x = ref_x, y = cy, w = ref_w, h = ref_h }
-  local ref_bg = style.background3 or {common.color "#444444"}
+  local ref_bg = style.background3 or _DARK_BTN_FALL
   renderer.draw_rect(ref_x, cy, ref_w, ref_h, ref_bg)
   renderer.draw_text(style.font, "Refresh", ref_x + 10*SCALE, cy + math.floor((ref_h - style.font:get_height())/2), style.text)
   
@@ -1261,14 +1296,14 @@ function TermView:draw_port_manager(x, y, w, h)
   local kill_sel_w = style.font:get_width("Kill Selected") + 20*SCALE
   local kill_sel_x = ref_x - kill_sel_w - 10*SCALE
   s.kill_sel_btn_rect = { x = kill_sel_x, y = cy, w = kill_sel_w, h = ref_h }
-  renderer.draw_rect(kill_sel_x, cy, kill_sel_w, ref_h, {common.color "#FB4934"})
+  renderer.draw_rect(kill_sel_x, cy, kill_sel_w, ref_h, _PORT_RED_COL)
   renderer.draw_text(style.font, "Kill Selected", kill_sel_x + 10*SCALE, cy + math.floor((ref_h - style.font:get_height())/2), _COLOR_CACHE_2)
   
   -- Port Forwarding button
   local pf_btn_w = style.font:get_width("Port Forwarding") + 20*SCALE
   local pf_btn_x = kill_sel_x - pf_btn_w - 10*SCALE
   s.pf_btn_rect = { x = pf_btn_x, y = cy, w = pf_btn_w, h = ref_h }
-  renderer.draw_rect(pf_btn_x, cy, pf_btn_w, ref_h, style.accent or {common.color "#E67E80"})
+  renderer.draw_rect(pf_btn_x, cy, pf_btn_w, ref_h, style.accent or _ACCENT_FALL)
   renderer.draw_text(style.font, "Port Forwarding", pf_btn_x + 10*SCALE, cy + math.floor((ref_h - style.font:get_height())/2), _COLOR_CACHE_2)
   
   cy = cy + 40*SCALE
@@ -1276,7 +1311,7 @@ function TermView:draw_port_manager(x, y, w, h)
   -- Search Box
   local search_h = 24*SCALE
   local search_w = math.min(w - 40*SCALE, 400*SCALE)
-  renderer.draw_rect(cx, cy, search_w, search_h, style.background3 or {common.color "#444444"})
+  renderer.draw_rect(cx, cy, search_w, search_h, style.background3 or _DARK_BTN_FALL)
   
   local placeholder = "Search ports/process..."
   local display_text = (s.input and #s.input > 0) and s.input or placeholder
@@ -1285,7 +1320,7 @@ function TermView:draw_port_manager(x, y, w, h)
   
   if core.active_view == self and (system.get_time() % 1 < 0.5) then
     local cursor_x = cx + 10*SCALE + style.font:get_width(s.input:sub(1, (s.cursor or (#s.input + 1)) - 1))
-    renderer.draw_rect(cursor_x, cy + 4*SCALE, 2*SCALE, search_h - 8*SCALE, style.accent or {common.color "#A9DC76"})
+    renderer.draw_rect(cursor_x, cy + 4*SCALE, 2*SCALE, search_h - 8*SCALE, style.accent or _CURSOR_FALL)
   end
   
   cy = cy + 40*SCALE
@@ -1314,12 +1349,14 @@ function TermView:draw_port_manager(x, y, w, h)
     return
   end
   
-  -- Table Header
+  -- Table Header (responsive column layout)
+  local kill_btn_w = style.font:get_width("KILL") + 16 * SCALE
   local c_check = cx
-  local c_port = cx + 40*SCALE
-  local c_name = cx + 120*SCALE
-  local c_pid = cx + 370*SCALE
-  local c_act = cx + 470*SCALE
+  local c_port = cx + 32 * SCALE
+  local c_name = cx + 105 * SCALE
+  local c_act = math.max(c_name + 160 * SCALE, x + w - 20 * SCALE - kill_btn_w)
+  local c_pid = math.max(c_name + 90 * SCALE, c_act - 88 * SCALE)
+  local max_name_w = math.max(40 * SCALE, c_pid - c_name - 12 * SCALE)
   
   -- Select All Button
   local sa_w = 14*SCALE
@@ -1331,7 +1368,7 @@ function TermView:draw_port_manager(x, y, w, h)
     if not (s.selected_ports and s.selected_ports[p.pid]) then any_unsel = true break end
   end
   if not any_unsel and #s.filtered_ports > 0 then
-    renderer.draw_rect(s.select_all_btn_rect.x + 2*SCALE, s.select_all_btn_rect.y + 2*SCALE, sa_w - 4*SCALE, sa_w - 4*SCALE, style.accent or {common.color "#E67E80"})
+    renderer.draw_rect(s.select_all_btn_rect.x + 2*SCALE, s.select_all_btn_rect.y + 2*SCALE, sa_w - 4*SCALE, sa_w - 4*SCALE, style.accent or _ACCENT_FALL)
   end
   
   renderer.draw_text(style.font, "PORT", c_port, cy, style.dim)
@@ -1351,9 +1388,13 @@ function TermView:draw_port_manager(x, y, w, h)
   local list_bot = y + h
   local max_scroll = math.max(0, #s.filtered_ports * lh - math.max(0, list_bot - list_top - 20 * SCALE))
   s.scroll_y = math.min(math.max(0, s.scroll_y or 0), max_scroll)
+  if s.target_scroll_y then
+    s.target_scroll_y = math.min(math.max(0, s.target_scroll_y), max_scroll)
+  end
 
   core.push_clip_rect(x, list_top, w, math.max(0, list_bot - list_top))
   local item_y = list_top - s.scroll_y
+  local font_h = style.font:get_height()
 
   for i, p in ipairs(s.filtered_ports) do
     if item_y + lh > list_top and item_y < list_bot then
@@ -1366,15 +1407,17 @@ function TermView:draw_port_manager(x, y, w, h)
       end
       renderer.draw_rect(c_check, cb_y, cb_size, cb_size, style.dim)
       if s.selected_ports and s.selected_ports[p.pid] then
-        renderer.draw_rect(c_check + 2*SCALE, cb_y + 2*SCALE, cb_size - 4*SCALE, cb_size - 4*SCALE, style.accent or {common.color "#E67E80"})
+        renderer.draw_rect(c_check + 2*SCALE, cb_y + 2*SCALE, cb_size - 4*SCALE, cb_size - 4*SCALE, style.accent or _ACCENT_FALL)
       end
 
-      renderer.draw_text(style.font, tostring(p.port), c_port, item_y, style.text)
-      renderer.draw_text(style.font, tostring(p.name), c_name, item_y, style.text)
-      renderer.draw_text(style.font, tostring(p.pid), c_pid, item_y, style.dim)
+      local row_ty = item_y + math.floor((lh - font_h) / 2)
+      local disp_name = ui_smooth.truncate_utf8(tostring(p.name), style.font, max_name_w)
+      renderer.draw_text(style.font, tostring(p.port), c_port, row_ty, style.text)
+      renderer.draw_text(style.font, disp_name, c_name, row_ty, style.text)
+      renderer.draw_text(style.font, tostring(p.pid), c_pid, row_ty, style.dim)
 
       -- Kill button
-      local btn_w = style.font:get_width("KILL") + 16*SCALE
+      local btn_w = kill_btn_w
       local btn_h = 20*SCALE
       local btn_x = c_act
       local btn_y = item_y + math.floor((lh - btn_h)/2)
@@ -1384,8 +1427,8 @@ function TermView:draw_port_manager(x, y, w, h)
         table.insert(s.port_buttons, { x = btn_x, y = bty1, w = btn_w, h = bty2 - bty1, pid = p.pid, pids = p.pids, port = p.port })
       end
 
-      renderer.draw_rect(btn_x, btn_y, btn_w, btn_h, {common.color "#FB4934"})
-      renderer.draw_text(style.font, "KILL", btn_x + 8*SCALE, btn_y + math.floor((btn_h - style.font:get_height())/2), _COLOR_CACHE_2)
+      renderer.draw_rect(btn_x, btn_y, btn_w, btn_h, _PORT_RED_COL)
+      renderer.draw_text(style.font, "KILL", btn_x + 8*SCALE, btn_y + math.floor((btn_h - font_h)/2), _COLOR_CACHE_2)
     end
     item_y = item_y + lh
   end
@@ -1399,6 +1442,7 @@ function TermView:scroll_to_end(sess)
   if not s then return end
   if s.clearing then
     s.scroll_y = 0
+    s.target_scroll_y = nil
     s.scroll_to_bottom = true
     core.redraw = true
     return
@@ -1408,6 +1452,7 @@ function TermView:scroll_to_end(sess)
   local out_h = self.size.y - 31 * SCALE
   local total_lines = s.term and s.term:get_content_height() or (#s.lines + 1)
   s.scroll_y = math.max(0, total_lines * lh - out_h + 10 * SCALE)
+  s.target_scroll_y = nil
   core.redraw = true
 end
 
@@ -1986,23 +2031,25 @@ end
 function TermView:on_mouse_wheel(dy, dx)
   local s = self:state()
   if s and s.shell and s.shell.is_port_manager then
-    s.scroll_y = math.max(0, (s.scroll_y or 0) - dy * 40)
+    local base_s = s.target_scroll_y or s.scroll_y or 0
+    s.target_scroll_y = math.max(0, base_s - dy * 45 * SCALE)
     core.redraw = true
     return true
   end
 
   local lh = style.code_font:get_height() + 2 * SCALE
-  s.scroll_y = math.max(0, s.scroll_y - dy * lh * 3)
-  
+  local base_s = s.target_scroll_y or s.scroll_y or 0
+  local target_s = math.max(0, base_s - dy * lh * 3)
+
   -- Clamp scroll
   local total = s.term and (s.term:get_content_height() * lh) or (#s.lines + 1) * lh
   local inner = math.max(0, self.size.y - 31 * SCALE)
   local max_scroll = math.max(0, total - inner)
-  s.scroll_y = math.max(0, math.min(max_scroll, s.scroll_y))
-  
+  s.target_scroll_y = math.max(0, math.min(max_scroll, target_s))
+
   dx = dx or 0
   s.scroll_x = math.max(0, (s.scroll_x or 0) - dx * 40)
-  
+
   s.scroll_to_bottom = false
   core.redraw = true
   return true
@@ -2204,6 +2251,21 @@ function TermView:update(...)
     if not self.visible or (self.size and (self.size.x <= 1 or self.size.y <= 1)) then return end
     local s = self:state()
     if not s then return end
+
+    if s.target_scroll_y ~= nil then
+      if s.scroll_to_bottom then
+        s.target_scroll_y = nil
+      else
+        local dt = core.frame_delta or (1 / (config.fps or 60))
+        if math.abs(s.target_scroll_y - (s.scroll_y or 0)) > 0.3 then
+          s.scroll_y = ui_smooth.lerp(s.scroll_y or 0, s.target_scroll_y, 20, dt)
+          core.redraw = true
+        else
+          s.scroll_y = s.target_scroll_y
+          s.target_scroll_y = nil
+        end
+      end
+    end
 
     -- Smart auto-scroll re-attach: If scrolled to bottom manually, re-enable tracking
     local lh = style.code_font:get_height() + 2 * SCALE

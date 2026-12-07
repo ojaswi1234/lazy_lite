@@ -58,9 +58,12 @@ end
 
 -- Clear hover state immediately when mouse exits title view to prevent stuck hover or accidental clicks
 function TitleView:on_mouse_left()
+  local had_hover = (self.hovered_item ~= nil)
   TitleView.super.on_mouse_left(self)
   self.hovered_item = nil
-  core.redraw = true
+  if had_hover then
+    core.redraw = true
+  end
 end
 
 -- 2. Prevent window title text from overlapping resource monitor and window control buttons
@@ -68,14 +71,16 @@ local old_draw_window_title = TitleView.draw_window_title
 function TitleView:draw_window_title()
   local icon_w = style.icon_font:get_width("_")
   local controls_width = (icon_w + icon_w) * 3 + icon_w
-  local res_mon_w = package.loaded["plugins.resource_monitor"] and (240 * SCALE) or 0
+  local res_mon_w = 0
+  if package.loaded["plugins.resource_monitor"] then
+    res_mon_w = (core.active_codespace ~= nil) and (360 * SCALE) or (240 * SCALE)
+  end
   local max_title_w = math.max(60 * SCALE, self.size.x - controls_width - res_mon_w - style.padding.x * 2)
 
   local ox, oy = self:get_content_offset()
   local x, y = ox + style.padding.x, oy + style.padding.y
-  local h = style.font:get_height()
 
-  core.push_clip_rect(x, y, max_title_w, h + style.padding.y * 2)
+  core.push_clip_rect(x, oy, max_title_w, self.size.y)
   old_draw_window_title(self)
   core.pop_clip_rect()
 end

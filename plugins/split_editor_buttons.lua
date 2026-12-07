@@ -87,6 +87,16 @@ end
 --   our slot  →  [real_right - 50*SCALE,             real_right           ]
 --     >>  →  [real_right - 50*SCALE,  real_right - 25*SCALE]
 --      v  →  [real_right - 25*SCALE,  real_right           ]
+-- [CACHED DISABLED COLOR]
+local _DISABLED_DIM = { 0, 0, 0, 80 }
+local function get_disabled_dim()
+  local d = style.dim
+  if d then
+    _DISABLED_DIM[1], _DISABLED_DIM[2], _DISABLED_DIM[3] = d[1] or 128, d[2] or 128, d[3] or 128
+  end
+  return _DISABLED_DIM
+end
+
 local old_draw_tabs = Node.draw_tabs
 function Node:draw_tabs(...)
   old_draw_tabs(self, ...)
@@ -96,8 +106,7 @@ function Node:draw_tabs(...)
   local real_right = self.position.x + (self._real_size_x or self.size.x)
   local btn_w = 25 * SCALE
 
-  local th = style.font:get_height() + (style.padding.y * 2)
-  if self.tab_height then th = self.tab_height end
+  local th = style.tab_height or (style.font:get_height() + (style.padding.y * 2))
 
   -- Detect split state and limit using built-in API
   local root = core.root_view.root_node
@@ -109,39 +118,50 @@ function Node:draw_tabs(...)
   local bx_down  = real_right - btn_w           -- v  (rightmost)
   local bx_right = real_right - 2 * btn_w       -- >> (left of v)
   local by    = self.position.y
-  local icon_y = by + (th - style.icon_font:get_height()) / 2
+  local icon_font = style.icon_font
+  local icon_y = by + math.floor((th - icon_font:get_height()) / 2)
 
   core.push_clip_rect(self.position.x, by, real_right - self.position.x, th)
 
   local hovered_right = (self.hovered_split == "right")
   local hovered_down  = (self.hovered_split == "down")
+  local hover_bg = (style.mossy and style.mossy.hover_row) or style.line_highlight
 
-  -- >> (split right): accent on hover, text when active, dim when idle,
-  --                   greyed to dim when at limit and not already split (can't open more)
+  -- >> (split right): subtle hover surface + centered glyph
+  if hovered_right and hover_bg then
+    renderer.draw_rect(bx_right, by + 2 * SCALE, btn_w, th - 4 * SCALE, hover_bg)
+  end
   local col_right
   if hovered_right then
     col_right = is_split_right and style.accent or (at_limit and style.dim or style.accent)
   elseif is_split_right then
-    col_right = style.text        -- active / lit up = can toggle OFF
+    col_right = style.text
   elseif at_limit then
-    col_right = {style.dim[1], style.dim[2], style.dim[3], 80} -- faded = disabled
+    col_right = get_disabled_dim()
   else
     col_right = style.dim
   end
-  renderer.draw_text(style.icon_font, "\u{f054}", bx_right, icon_y, col_right)
+  local r_glyph = "\u{f054}"
+  local r_x = bx_right + math.floor((btn_w - icon_font:get_width(r_glyph)) / 2)
+  renderer.draw_text(icon_font, r_glyph, r_x, icon_y, col_right)
 
-  -- v (split down)
+  -- v (split down): subtle hover surface + centered glyph
+  if hovered_down and hover_bg then
+    renderer.draw_rect(bx_down, by + 2 * SCALE, btn_w, th - 4 * SCALE, hover_bg)
+  end
   local col_down
   if hovered_down then
     col_down = is_split_down and style.accent or (at_limit and style.dim or style.accent)
   elseif is_split_down then
     col_down = style.text
   elseif at_limit then
-    col_down = {style.dim[1], style.dim[2], style.dim[3], 80}
+    col_down = get_disabled_dim()
   else
     col_down = style.dim
   end
-  renderer.draw_text(style.icon_font, "\u{f078}", bx_down, icon_y, col_down)
+  local d_glyph = "\u{f078}"
+  local d_x = bx_down + math.floor((btn_w - icon_font:get_width(d_glyph)) / 2)
+  renderer.draw_text(icon_font, d_glyph, d_x, icon_y, col_down)
 
   core.pop_clip_rect()
 end

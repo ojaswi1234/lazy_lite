@@ -155,6 +155,18 @@ end)
 -- Hook into TitleView to draw our mini charts!
 local TitleView = require "core.titleview"
 local old_draw = TitleView.draw
+local _RM_LABEL_CACHE = {}
+
+local function get_cached_rm_label(key, val, label_str)
+  local entry = _RM_LABEL_CACHE[key]
+  if entry and entry.v == val and entry.lbl == label_str and entry.font == style.font then
+    return entry.txt, entry.tw
+  end
+  local txt = string.format("%d%% %s", val, label_str)
+  local tw = style.font:get_width(txt)
+  _RM_LABEL_CACHE[key] = { v = val, lbl = label_str, font = style.font, txt = txt, tw = tw }
+  return txt, tw
+end
 
 function TitleView:draw()
   old_draw(self)
@@ -163,43 +175,45 @@ function TitleView:draw()
   local icon_w = style.icon_font:get_width("_")
   local controls_width = (icon_w + icon_w) * 3 + icon_w
   local h = style.font:get_height()
-  local y = self.position.y + style.padding.y
-  local max_h = h - 2 * SCALE
-  
+  local y = self.position.y + math.floor((self.size.y - h) / 2)
+  local max_h = math.max(8, h - 2 * SCALE)
+
   local cw = 40 * SCALE
   local gap = 15 * SCALE
   local n = config.resource_monitor.history
   local bar_w = cw / n
-  
+  local bar_px = math.max(1, math.floor(bar_w - 0.5))
+
   local current_x = self.size.x - controls_width - 15 * SCALE
   local safe_right = current_x
   core.push_clip_rect(self.position.x, self.position.y, safe_right, self.size.y)
 
-  local function draw_chart(history, current, label, col)
-    local txt = string.format("%d%% %s", current, label)
-    local tw = style.font:get_width(txt)
-    
+  local function draw_chart(cache_k, history, current, label, col)
+    local txt, tw = get_cached_rm_label(cache_k, current, label)
+
     current_x = current_x - cw
     local cx = current_x
-    
-    renderer.draw_rect(cx, y + 2*SCALE, cw, max_h, style.background3 or style.background)
-    
+
+    renderer.draw_rect(cx, y + 1 * SCALE, cw, max_h, style.background3 or style.background)
+
     for i = 1, #history do
       local val = history[i]
       local bar_h = math.max(1, math.floor((val / 100) * max_h))
       local bx = cx + (i - 1) * bar_w
-      renderer.draw_rect(math.floor(bx), y + 2*SCALE + (max_h - bar_h), math.ceil(bar_w), bar_h, col)
+      renderer.draw_rect(math.floor(bx), y + 1 * SCALE + (max_h - bar_h), bar_px, bar_h, col)
     end
-    
-    current_x = current_x - 6 * SCALE - tw
-    renderer.draw_rect(current_x, y, tw + 6 * SCALE, style.font:get_height() + 4 * SCALE, style.background2 or style.background)
+
+    current_x = current_x - 8 * SCALE - tw
+    local pad_x = 4 * SCALE
+    local pad_y = 2 * SCALE
+    renderer.draw_rect(current_x - pad_x, y - pad_y, tw + pad_x * 2, h + pad_y * 2, style.background2 or style.background)
     renderer.draw_text(style.font, txt, current_x, y, style.text)
     current_x = current_x - gap
   end
 
   local is_cloud = core.active_codespace ~= nil
-  draw_chart(ram_history, current_ram, is_cloud and "CLOUD RAM" or "RAM", _COLOR_CACHE_RAM)
-  draw_chart(cpu_history, current_cpu, is_cloud and "CLOUD CPU" or "CPU", _COLOR_CACHE_CPU)
+  draw_chart("ram", ram_history, current_ram, is_cloud and "CLOUD RAM" or "RAM", _COLOR_CACHE_RAM)
+  draw_chart("cpu", cpu_history, current_cpu, is_cloud and "CLOUD CPU" or "CPU", _COLOR_CACHE_CPU)
 
   if is_cloud and core.active_codespace.start_time then
     local elapsed = system.get_time() - core.active_codespace.start_time
@@ -207,8 +221,8 @@ function TitleView:draw()
     local secs = math.floor(elapsed % 60)
     local txt = string.format("CS UPTIME: %02d:%02d", mins, secs)
     local tw = style.font:get_width(txt)
-    current_x = current_x - tw
-    renderer.draw_rect(current_x, y, tw + 4 * SCALE, style.font:get_height() + 4 * SCALE, style.background2 or style.background)
+    current_x = current_x - tw - 4 * SCALE
+    renderer.draw_rect(current_x - 4 * SCALE, y - 2 * SCALE, tw + 8 * SCALE, h + 4 * SCALE, style.background2 or style.background)
     renderer.draw_text(style.font, txt, current_x, y, _COLOR_CACHE_0)
   end
 

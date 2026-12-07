@@ -13,52 +13,61 @@ local keymap = require "core.keymap"
 local style = require "core.style"
 local system = require "system"
 local View = require "core.view"
+local ui_s = require "libraries.ui_smooth"
 local ok_reg, AI_TOOLS = pcall(require, "plugins.ai_tool_registry")
 if not ok_reg then AI_TOOLS = nil end
 
--- Cached AGY account helper to completely eliminate synchronous disk I/O at 144 FPS
-local _cached_agy_email = nil
-local _cached_agy_initial = "A"
-local _cached_is_authed = nil
-local _last_agy_check = 0
+-- Background account info poll (eliminates synchronous disk I/O inside draw())
+local _cached_agy_email = os.getenv("USER") or os.getenv("USERNAME") or "User"
+local _cached_agy_initial = _cached_agy_email:sub(1, 1):upper()
+local _cached_is_authed = false
 
-local function get_agy_account_info()
-  local now = system.get_time()
-  if now - _last_agy_check < 10 and _cached_agy_email ~= nil then
-    return _cached_agy_email, _cached_agy_initial, _cached_is_authed
-  end
-  _last_agy_check = now
+local function refresh_agy_account_info_bg()
   local home = os.getenv("USERPROFILE") or os.getenv("HOME") or ""
   local sep = PLATFORM == "Windows" and "\\" or "/"
   local base_dir = home .. sep .. ".gemini" .. sep .. "antigravity-cli"
-  local state_path = base_dir .. sep .. "jetski_state.pbtxt"
-  local ag_state = base_dir .. sep .. "antigravity_state.pbtxt"
-  local settings_path = base_dir .. sep .. "settings.json"
-
+  local f = io.open(base_dir .. sep .. "jetski_state.pbtxt", "r")
+         or io.open(base_dir .. sep .. "antigravity_state.pbtxt", "r")
+         or io.open(base_dir .. sep .. "settings.json", "r")
   local uname = os.getenv("USER") or os.getenv("USERNAME") or "User"
-  _cached_agy_email = uname
-  _cached_agy_initial = uname:sub(1, 1):upper()
-  _cached_is_authed = false
-
-  local f = io.open(state_path, "r") or io.open(ag_state, "r") or io.open(settings_path, "r")
+  local new_email, new_init, new_auth = uname, uname:sub(1, 1):upper(), false
   if f then
     local content = f:read("*a")
     f:close()
     local email = content:match('email:%s*"([^"]+)"') or content:match("email:%s*'([^']+)'")
     if email then
-      _cached_agy_email = email
+      new_email = email
       local name = email:match("^([^@]+)") or email
-      _cached_agy_initial = (#name > 0) and name:sub(1, 1):upper() or "A"
+      new_init = (#name > 0) and name:sub(1, 1):upper() or "A"
     end
     if content:find("installation_uuid") or content:find("trustedWorkspaces") or content:find("completed_steps") then
-      _cached_is_authed = true
+      new_auth = true
     end
-  else
-    if system.get_file_info(base_dir) then
-      _cached_is_authed = true
-    end
+  elseif system.get_file_info(base_dir) then
+    new_auth = true
   end
+  if new_email ~= _cached_agy_email or new_init ~= _cached_agy_initial or new_auth ~= _cached_is_authed then
+    _cached_agy_email, _cached_agy_initial, _cached_is_authed = new_email, new_init, new_auth
+    core.redraw = true
+  end
+end
+
+core.add_thread(function()
+  coroutine.yield(0.2)
+  while true do
+    refresh_agy_account_info_bg()
+    coroutine.yield(10.0)
+  end
+end)
+
+local function get_agy_account_info()
   return _cached_agy_email, _cached_agy_initial, _cached_is_authed
+end
+
+local function draw_ab_tooltip_deferred(tx, ty, tw, th, text)
+  renderer.draw_rect(tx, ty, tw, th, style.background3 or style.background)
+  ui_s.draw_outline(tx, ty, tw, th, style.divider)
+  renderer.draw_text(style.font, text, tx + 8 * SCALE, ty + 4 * SCALE, style.text)
 end
 
 local ActivityBar = View:extend()
@@ -184,11 +193,18 @@ end
 
 function ActivityBar:draw()
   if not self.visible and self.size.x <= 1 then return end
-  self:draw_background(style.background3 or style.background)
+  local ab_bg = (style.mossy and style.mossy.activity_bg) or style.background3 or style.background
+  local fg_act = (style.mossy and style.mossy.sidebar_text) or style.text
+  local fg_dim = (style.mossy and style.mossy.sidebar_muted) or style.dim
+  local hov_bg = (style.mossy and style.mossy.hover_row) or _COLOR_CACHE_1
+  local sep_col = (style.mossy and style.mossy.border) or _COLOR_CACHE_2
+  self:draw_background(ab_bg)
   local x, y = self.position.x, self.position.y
   local cell = 48 * SCALE
-  
-  -- Suppress active highlight when the AI sidebar is the active view
+  local fixed_w = self.target_size or cell
+  local win_h = (core.root_view and core.root_view.size and core.root_view.size.y) or (y + self.size.y)
+  local root_w = (core.root_view and core.root_view.size and core.root_view.size.x) or (x + self.size.x)
+
   local sidebar = _G.get_sidebar_node and _G.get_sidebar_node(true)
   local ag_inst = rawget(_G, "_ag_instance")
   local ai_is_open = ag_inst and sidebar and (sidebar.active_view == ag_inst)
@@ -198,91 +214,65 @@ function ActivityBar:draw()
   for _, item in ipairs(self.items) do
     local is_active = (not ai_is_open) and (self.active_id == item.id)
     local hovered = self.mouse_x and self.mouse_x >= x and self.mouse_x < x + self.size.x and self.mouse_y and self.mouse_y >= item_y and self.mouse_y < item_y + cell
-    local color = (is_active or hovered) and style.text or style.dim
+    local color = (is_active or hovered) and fg_act or fg_dim
 
     if is_active then
-      renderer.draw_rect(x, item_y, 2 * SCALE, cell, style.accent)
+      renderer.draw_rect(x, item_y, math.max(2, math.floor(2 * SCALE)), cell, style.accent)
     end
     if hovered then
-      renderer.draw_rect(x, item_y, self.size.x, cell, _COLOR_CACHE_1)
+      renderer.draw_rect(x, item_y, self.size.x, cell, hov_bg)
       if item.tooltip and item.tooltip ~= "" then
         local text = item.tooltip
         local tw = style.font:get_width(text) + 16 * SCALE
         local th = style.font:get_height() + 8 * SCALE
         local tx = x + self.size.x + 6 * SCALE
-        local root_w = (core.root_view and core.root_view.size and core.root_view.size.x) or (x + self.size.x)
         if tx + tw > root_w then
           tx = math.max(4 * SCALE, x - tw - 6 * SCALE)
         end
-        local ty = item_y + (cell - th) / 2
-        core.root_view:defer_draw(function()
-          renderer.draw_rect(tx, ty, tw, th, style.background3 or style.background)
-          renderer.draw_rect(tx, ty, tw, 1, style.divider)
-          renderer.draw_rect(tx, ty + th - 1, tw, 1, style.divider)
-          renderer.draw_rect(tx, ty, 1, th, style.divider)
-          renderer.draw_rect(tx + tw - 1, ty, 1, th, style.divider)
-          renderer.draw_text(style.font, text, tx + 8 * SCALE, ty + 4 * SCALE, style.text)
-        end)
+        local ty = math.max(4 * SCALE, math.min(win_h - th - 4 * SCALE, item_y + (cell - th) / 2))
+        core.root_view:defer_draw(draw_ab_tooltip_deferred, tx, ty, tw, th, text)
       end
     end
-    
+
     local icon_w = style.icon_font:get_width(item.icon)
     local icon_h = style.icon_font:get_height()
-    local hx = x + (self.size.x - icon_w) / 2
-    local hy = item_y + (cell - icon_h) / 2
+    local hx = x + math.floor((fixed_w - icon_w) / 2)
+    local hy = item_y + math.floor((cell - icon_h) / 2)
     renderer.draw_text(style.icon_font, item.icon, hx, hy, color)
     item_y = item_y + cell
   end
-  
-  -- Draw bottom-anchored AGY Auth button
+
+  -- Draw bottom-anchored Auth button
   local auth = self.auth_item
   local auth_y = y + self.size.y - cell
-  if auth_y > item_y then -- only draw if it doesn't overlap items
-    local inst = rawget(_G, "_ag_instance")
+  if auth_y > item_y then
     local email, ini, is_cli_authed = get_agy_account_info()
-    local is_authed = (inst and inst.auth_status == "logged_in") or is_cli_authed
+    local is_authed = (ag_inst and ag_inst.auth_status == "logged_in") or is_cli_authed
     local hovered = self.mouse_x and self.mouse_x >= x and self.mouse_x < x + self.size.x and self.mouse_y and self.mouse_y >= auth_y and self.mouse_y < auth_y + cell
 
-    -- Subtle separator line above auth button
-    renderer.draw_rect(x + 8 * SCALE, auth_y, self.size.x - 16 * SCALE, math.max(1, SCALE), _COLOR_CACHE_2)
+    renderer.draw_rect(x + 8 * SCALE, auth_y, math.max(0, self.size.x - 16 * SCALE), math.max(1, math.floor(1 * SCALE)), sep_col)
 
     if hovered then
-      renderer.draw_rect(x, auth_y, self.size.x, cell, _COLOR_CACHE_1)
+      renderer.draw_rect(x, auth_y, self.size.x, cell, hov_bg)
       local text = self:get_auth_label() or "AGY Auth"
       local tw = style.font:get_width(text) + 16 * SCALE
       local th = style.font:get_height() + 8 * SCALE
       local tx = x + self.size.x + 6 * SCALE
-      local root_w = (core.root_view and core.root_view.size and core.root_view.size.x) or (x + self.size.x)
       if tx + tw > root_w then
         tx = math.max(4 * SCALE, x - tw - 6 * SCALE)
       end
-      local ty = auth_y + (cell - th) / 2
-      core.root_view:defer_draw(function()
-        renderer.draw_rect(tx, ty, tw, th, style.background3 or style.background)
-        renderer.draw_rect(tx, ty, tw, 1, style.divider)
-        renderer.draw_rect(tx, ty + th - 1, tw, 1, style.divider)
-        renderer.draw_rect(tx, ty, 1, th, style.divider)
-        renderer.draw_rect(tx + tw - 1, ty, 1, th, style.divider)
-        renderer.draw_text(style.font, text, tx + 8 * SCALE, ty + 4 * SCALE, style.text)
-      end)
+      local ty = math.max(4 * SCALE, math.min(win_h - th - 4 * SCALE, auth_y + (cell - th) / 2))
+      core.root_view:defer_draw(draw_ab_tooltip_deferred, tx, ty, tw, th, text)
     end
 
     local cur_tool = config.ai_sidebar and config.ai_sidebar.active_tool or "agy"
     if cur_tool == "cloud_api" then
-      local auth_color = hovered and style.text or style.dim
-      local icon_w = style.icon_font:get_width("\u{f084}") -- key icon
+      local auth_color = hovered and fg_act or fg_dim
+      local icon_w = style.icon_font:get_width("\u{f084}")
       local icon_h = style.icon_font:get_height()
-      local hx = x + (self.size.x - icon_w) / 2
-      local hy = auth_y + (cell - icon_h) / 2
-      renderer.draw_text(style.icon_font, "\u{f084}", hx, hy, auth_color)
+      renderer.draw_text(style.icon_font, "\u{f084}", x + math.floor((fixed_w - icon_w) / 2), auth_y + math.floor((cell - icon_h) / 2), auth_color)
     elseif is_authed then
-      local initial = "A"
-      local cur_tool = config.ai_sidebar and config.ai_sidebar.active_tool or "agy"
-      
-      if cur_tool == "agy" then
-        local _, ini = get_agy_account_info()
-        initial = ini or "A"
-      end
+      local initial = ini or "A"
       if initial == "A" then
         if cur_tool == "agy" then
           local uname = os.getenv("USER") or os.getenv("USERNAME") or "A"
@@ -294,37 +284,23 @@ function ActivityBar:draw()
         end
       end
 
-      -- Draw filled avatar circle (approximated with a square + corner clips)
-      local avatar_size = 28 * SCALE
-      local ax = x + (self.size.x - avatar_size) / 2
-      local ay = auth_y + (cell - avatar_size) / 2
-      local r = 6 * SCALE  -- corner clip radius
+      -- Clean framed badge (no hard notched corners)
+      local avatar_size = 26 * SCALE
+      local ax = x + math.floor((fixed_w - avatar_size) / 2)
+      local ay = auth_y + math.floor((cell - avatar_size) / 2)
       local accent = style.accent or _COLOR_CACHE_0
-
-      -- Main filled square
       renderer.draw_rect(ax, ay, avatar_size, avatar_size, accent)
-      -- Clip corners with background color to fake circle
-      local bg = style.background3 or style.background
-      renderer.draw_rect(ax,                   ay,                   r, r, bg)
-      renderer.draw_rect(ax + avatar_size - r, ay,                   r, r, bg)
-      renderer.draw_rect(ax,                   ay + avatar_size - r, r, r, bg)
-      renderer.draw_rect(ax + avatar_size - r, ay + avatar_size - r, r, r, bg)
+      ui_s.draw_outline(ax, ay, avatar_size, avatar_size, fg_act)
 
-      -- Draw the initial letter centered in the avatar
       local fw = style.font:get_width(initial)
       local fh = style.font:get_height()
-      local lx = ax + (avatar_size - fw) / 2
-      local ly = ay + (avatar_size - fh) / 2
-      renderer.draw_text(style.font, initial, lx, ly, _COLOR_CACHE_3)
+      renderer.draw_text(style.font, initial, ax + math.floor((avatar_size - fw) / 2), ay + math.floor((avatar_size - fh) / 2), ab_bg)
     else
-      -- Not logged in: show key icon
-      local auth_color = hovered and style.text or style.dim
+      local auth_color = hovered and fg_act or fg_dim
       local icon = auth.icon
       local icon_w = style.icon_font:get_width(icon)
       local icon_h = style.icon_font:get_height()
-      local hx = x + (self.size.x - icon_w) / 2
-      local hy = auth_y + (cell - icon_h) / 2
-      renderer.draw_text(style.icon_font, icon, hx, hy, auth_color)
+      renderer.draw_text(style.icon_font, icon, x + math.floor((fixed_w - icon_w) / 2), auth_y + math.floor((cell - icon_h) / 2), auth_color)
     end
   end
 end
@@ -374,10 +350,13 @@ function ActivityBar:on_mouse_moved(x, y)
 end
 
 function ActivityBar:on_mouse_left()
+  local had_hover = (self.mouse_x ~= nil or self.mouse_y ~= nil)
   self.mouse_x = nil
   self.mouse_y = nil
   core.request_cursor("arrow")
-  core.redraw = true
+  if had_hover then
+    core.redraw = true
+  end
 end
 
 function ActivityBar:on_mouse_pressed(button, x, y, clicks)

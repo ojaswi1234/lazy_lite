@@ -21,6 +21,9 @@ local View = require "core.view"
 local Doc = require "core.doc"
 local RootView = require "core.rootview"
 local process = require "process"
+local ui_smooth = require "libraries.ui_smooth"
+local _COLOR_SLIDE_FG_DARK  = { 20, 24, 30 }
+local _COLOR_SLIDE_FG_LIGHT = { 245, 245, 248 }
 
 config.plugins.pptx = common.merge({
   thumbnail_width = 220,
@@ -229,8 +232,13 @@ function PptxView:new(filename)
 
   -- Modes & Display Controls
   self.zoom = 1.0
+  self.zoom_to = 1.0
   self.pan_x = 0
   self.pan_y = 0
+  self.pan_to_x = 0
+  self.pan_to_y = 0
+  self._zoom_anchor_x = nil
+  self._zoom_anchor_y = nil
   self.dragging_canvas = false
   self.drag_moved = false
   self.drag_button = nil
@@ -399,16 +407,18 @@ function PptxView:clamp_pan(pw, ph, vw, vh)
   local max_py = (ph > vh) and ((ph - vh) / 2 + margin) or math.max(0, (vh - ph) / 2 - 12 * SCALE)
   self.pan_x = math.max(-max_px, math.min(max_px, self.pan_x or 0))
   self.pan_y = math.max(-max_py, math.min(max_py, self.pan_y or 0))
+  self.pan_to_x = math.max(-max_px, math.min(max_px, self.pan_to_x or self.pan_x or 0))
+  self.pan_to_y = math.max(-max_py, math.min(max_py, self.pan_to_y or self.pan_y or 0))
 end
 
 function PptxView:schedule_resolution_sync(delay)
   self._pending_res_sync_at = system.get_time() + (delay or 0.16)
 end
 
-function PptxView:set_zoom(new_zoom, anchor_x, anchor_y)
+function PptxView:_apply_zoom(new_zoom, anchor_x, anchor_y)
   new_zoom = math.max(0.25, math.min(4.0, new_zoom))
   local old_zoom = self.zoom or 1.0
-  if math.abs(new_zoom - old_zoom) < 0.005 then
+  if math.abs(new_zoom - old_zoom) < 0.001 then
     return
   end
 
@@ -425,9 +435,23 @@ function PptxView:set_zoom(new_zoom, anchor_x, anchor_y)
     local rel_y = (anchor_y - (center_y + (self.pan_y or 0))) / old_ph
     self.pan_x = anchor_x - center_x - rel_x * new_pw
     self.pan_y = anchor_y - center_y - rel_y * new_ph
+    self.pan_to_x = self.pan_x
+    self.pan_to_y = self.pan_y
   end
 
   self:clamp_pan(new_pw, new_ph, sw_b, sh_b)
+  core.redraw = true
+end
+
+function PptxView:set_zoom(new_zoom, anchor_x, anchor_y)
+  new_zoom = math.max(0.25, math.min(4.0, new_zoom))
+  local cur_target = self.zoom_to or self.zoom or 1.0
+  if math.abs(new_zoom - cur_target) < 0.002 and math.abs(new_zoom - (self.zoom or 1.0)) < 0.002 then
+    return
+  end
+  self.zoom_to = new_zoom
+  self._zoom_anchor_x = anchor_x
+  self._zoom_anchor_y = anchor_y
   self:schedule_resolution_sync(0.16)
   core.redraw = true
 end
@@ -510,11 +534,11 @@ function PptxView:scroll_thumbnail_into_view(idx)
   local card_gap = 6 * SCALE
   local target_y = (idx - 1) * (card_h + card_gap)
   local view_h = self.size.y - self.toolbar_h - 40 * SCALE
-  if target_y < self.thumbnail_scroll.y then
-    self.thumbnail_scroll.y = target_y
+  if target_y < (self.thumbnail_scroll.to.y or self.thumbnail_scroll.y) then
+    self.thumbnail_scroll.to.y = target_y
     core.redraw = true
-  elseif target_y + card_h > self.thumbnail_scroll.y + view_h then
-    self.thumbnail_scroll.y = math.max(0, target_y + card_h - view_h)
+  elseif target_y + card_h > (self.thumbnail_scroll.to.y or self.thumbnail_scroll.y) + view_h then
+    self.thumbnail_scroll.to.y = math.max(0, target_y + card_h - view_h)
     core.redraw = true
   end
 end
@@ -531,6 +555,8 @@ function PptxView:goto_slide(slide_idx)
   self.slide = slide_idx
   self.pan_x = 0
   self.pan_y = 0
+  self.pan_to_x = 0
+  self.pan_to_y = 0
   self.scroll.to.x = 0
   self.scroll.to.y = 0
   self.scroll.x = 0
@@ -1128,10 +1154,46 @@ end
 function PptxView:update()
   PptxView.super.update(self)
 
+  local dt = core.frame_delta or (1 / (config.fps or 60))
+
+  -- Smooth zoom, pan, and thumbnail deck scroll
+  if self.zoom_to and math.abs(self.zoom_to - (self.zoom or 1.0)) > 0.002 then
+    local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, 18, dt)
+    if math.abs(self.zoom_to - next_z) <= 0.002 then next_z = self.zoom_to end
+    self:_apply_zoom(next_z, self._zoom_anchor_x, self._zoom_anchor_y)
+  elseif self.zoom_to and self.zoom ~= self.zoom_to then
+    self:_apply_zoom(self.zoom_to, self._zoom_anchor_x, self._zoom_anchor_y)
+  end
+
+  local pan_moving = false
+  if self.pan_to_x and math.abs(self.pan_to_x - (self.pan_x or 0)) > 0.25 then
+    self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, 16, dt)
+    pan_moving = true
+  else
+    self.pan_x = self.pan_to_x or self.pan_x or 0
+  end
+  if self.pan_to_y and math.abs(self.pan_to_y - (self.pan_y or 0)) > 0.25 then
+    self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, 16, dt)
+    pan_moving = true
+  else
+    self.pan_y = self.pan_to_y or self.pan_y or 0
+  end
+
+  if self.thumbnail_scroll and self.thumbnail_scroll.to then
+    local ty = self.thumbnail_scroll.to.y or 0
+    if math.abs(ty - (self.thumbnail_scroll.y or 0)) > 0.5 then
+      self.thumbnail_scroll.y = ui_smooth.lerp(self.thumbnail_scroll.y or 0, ty, 16, dt)
+      pan_moving = true
+    else
+      self.thumbnail_scroll.y = ty
+    end
+  end
+  if pan_moving then core.redraw = true end
+
   -- Update HUD auto-hide timer during slideshow
   if self.slideshow_mode and self.hud_visible and self.hud_timer > 0 then
     if not self.hovered_btn then
-      self.hud_timer = self.hud_timer - 0.05
+      self.hud_timer = self.hud_timer - dt
       if self.hud_timer <= 0 then
         self.hud_visible = false
         core.redraw = true
@@ -1143,7 +1205,7 @@ function PptxView:update()
 
   -- Fade out temporary snap confirmation flash badge
   if self.snap_flash_timer and self.snap_flash_timer > 0 then
-    self.snap_flash_timer = self.snap_flash_timer - 0.05
+    self.snap_flash_timer = self.snap_flash_timer - dt
     if self.snap_flash_timer <= 0 then
       self.snap_flash_timer = 0
       self.snap_flash_text = nil
@@ -1381,7 +1443,7 @@ function PptxView:draw_toolbar()
                     or (is_hover and _COLOR_TEXT or (style.dim or _COLOR_TEXT_DIM)))
 
     renderer.draw_rect(bx, by, bw, bh, btn_bg)
-    renderer.draw_rect(bx, by, bw, bh, border)
+    ui_smooth.draw_outline(bx, by, bw, bh, border, 1)
     common.draw_text(style.font, btn_fg, label, "center", bx, by, bw, bh)
 
     table.insert(self.toolbar_buttons, { id = id, x = bx, y = by, w = bw, h = bh, tooltip = tooltip })
@@ -1441,7 +1503,7 @@ function PptxView:draw_toolbar()
   local sx = x + w - search_w - 8 * SCALE
   local s_hover = (self.hovered_btn == "search")
   renderer.draw_rect(sx, by, search_w, bh, s_hover and (style.background2 or _COLOR_BORDER) or bg)
-  renderer.draw_rect(sx, by, search_w, bh, border)
+  ui_smooth.draw_outline(sx, by, search_w, bh, border, 1)
   common.draw_text(style.font, self.search_query and _COLOR_ACCENT or (s_hover and _COLOR_TEXT or style.dim), search_lbl, "center", sx, by, search_w, bh)
   table.insert(self.toolbar_buttons, { id = "search", x = sx, y = by, w = search_w, h = bh, tooltip = "Search Presentation (Ctrl+F)" })
 end
@@ -1469,7 +1531,7 @@ function PptxView:draw_thumbnails(x, y, w, h)
   -- Collapse Button [ ◂ ]
   local is_close_hover = (self.hovered_btn == "deck_close")
   renderer.draw_rect(close_x, y + 3 * SCALE, close_w, header_h - 6 * SCALE, is_close_hover and _COLOR_BORDER or (style.background2 or _COLOR_BG_DARK))
-  renderer.draw_rect(close_x, y + 3 * SCALE, close_w, header_h - 6 * SCALE, style.divider or _COLOR_BORDER)
+  ui_smooth.draw_outline(close_x, y + 3 * SCALE, close_w, header_h - 6 * SCALE, style.divider or _COLOR_BORDER, 1)
   common.draw_text(style.font, is_close_hover and _COLOR_TEXT or _COLOR_TEXT_DIM, "◂", "center", close_x, y + 3 * SCALE, close_w, header_h - 6 * SCALE)
   table.insert(self.thumbnail_buttons, {
     id = "deck_close",
@@ -1488,19 +1550,20 @@ function PptxView:draw_thumbnails(x, y, w, h)
   local card_w = w - 16 * SCALE
 
   for idx = 1, self.slide_count do
-    local card_x = x + 8 * SCALE
-    local is_active = (idx == self.slide)
-    local is_hover = (self.hovered_btn == ("thumb_" .. idx))
+    if cur_y + card_h >= y + header_h and cur_y <= y + h then
+      local card_x = x + 8 * SCALE
+      local is_active = (idx == self.slide)
+      local is_hover = (self.hovered_btn == ("thumb_" .. idx))
 
-    local meta = self.slides_meta[idx]
-    local title = meta and meta.title or ("Slide " .. idx)
-    local has_notes = meta and meta.has_notes
+      local meta = self.slides_meta[idx]
+      local title = meta and meta.title or ("Slide " .. idx)
+      local has_notes = meta and meta.has_notes
 
-    -- Card Background & Border
-    local card_bg = is_active and _COLOR_CARD_ACTIVE or (is_hover and _COLOR_BORDER or _COLOR_CARD_BG)
-    local card_border = is_active and _COLOR_ACCENT or (is_hover and _COLOR_BORDER_LIGHT or _COLOR_BORDER)
-    renderer.draw_rect(card_x, cur_y, card_w, card_h, card_bg)
-    renderer.draw_rect(card_x, cur_y, card_w, card_h, card_border)
+      -- Card Background & Border
+      local card_bg = is_active and _COLOR_CARD_ACTIVE or (is_hover and _COLOR_BORDER or _COLOR_CARD_BG)
+      local card_border = is_active and _COLOR_ACCENT or (is_hover and _COLOR_BORDER_LIGHT or _COLOR_BORDER)
+      renderer.draw_rect(card_x, cur_y, card_w, card_h, card_bg)
+      ui_smooth.draw_outline(card_x, cur_y, card_w, card_h, card_border, 1)
 
     if card_w < 100 * SCALE then
       -- Compact mode: Big centered slide number
@@ -1551,6 +1614,7 @@ function PptxView:draw_thumbnails(x, y, w, h)
         h = ty2 - ty1,
         tooltip = string.format("Slide %d: %s", idx, title)
       })
+    end
     end
 
     cur_y = cur_y + card_h + card_gap
@@ -1666,17 +1730,32 @@ function PptxView:draw_hd_slide(page_data, cx, cy, pw, ph)
     if iy + ih >= view_top and iy <= view_bot then
       local spans = img.spans or {}
       for _, sp in ipairs(spans) do
-        local px1 = math.floor(ix + sp[1] * scale_x + 0.5)
-        local px2 = math.floor(ix + (sp[1] + sp[3]) * scale_x + 0.5)
-        local py1 = math.floor(iy + sp[2] * scale_y + 0.5)
-        local py2 = math.floor(iy + (sp[2] + (sp[4] or 1)) * scale_y + 0.5)
-        local pw_sp = math.max(1, px2 - px1)
-        local ph_sp = math.max(1, py2 - py1)
         local alpha = sp[8] or 255
         if alpha >= 12 then
-          local base = { sp[5], sp[6], sp[7], alpha }
-          local col = invert_color(base, self.inverted)
-          renderer.draw_rect(px1, py1, pw_sp, ph_sp, col)
+          local py1 = math.floor(iy + sp[2] * scale_y + 0.5)
+          local py2 = math.floor(iy + (sp[2] + (sp[4] or 1)) * scale_y + 0.5)
+          if py2 >= view_top and py1 <= view_bot then
+            local px1 = math.floor(ix + sp[1] * scale_x + 0.5)
+            local px2 = math.floor(ix + (sp[1] + sp[3]) * scale_x + 0.5)
+            local pw_sp = math.max(1, px2 - px1)
+            local ph_sp = math.max(1, py2 - py1)
+            local base = sp._color
+            if not base then
+              base = { sp[5], sp[6], sp[7], alpha }
+              sp._color = base
+            end
+            local col
+            if self.inverted then
+              col = sp._inv_color
+              if not col then
+                col = invert_color(base, true)
+                sp._inv_color = col
+              end
+            else
+              col = base
+            end
+            renderer.draw_rect(px1, py1, pw_sp, ph_sp, col)
+          end
         end
       end
     end
@@ -1691,144 +1770,159 @@ function PptxView:draw_hd_slide(page_data, cx, cy, pw, ph)
     local by = cy + tb.y * ph
     local bw = math.max(12, tb.w * pw)
     local bh = math.max(10, (tb.h or 0.1) * ph)
+    local max_box_h = math.max(bh, tb._total_h or bh)
+    if by + max_box_h < view_top or by > view_bot then return end
 
     local in_x = bx + (tb.ins_l or 0) * pw
     local in_y = by + (tb.ins_t or 0) * ph
     local in_w = math.max(12, bw - ((tb.ins_l or 0) + (tb.ins_r or 0)) * pw)
     local in_h = math.max(10, bh - ((tb.ins_t or 0) + (tb.ins_b or 0)) * ph)
 
-    local paras = tb.paragraphs or {}
-    local laid_out = {}
-    local total_h = 0
+    local is_light_bg = (bg_lum > 128)
+    local laid_out = tb._laid_out
+    local total_h = tb._total_h
 
-    for p_idx, p in ipairs(paras) do
-      local p_text = p.text or ""
-      if p_text == "" then
-        local gap_h = 10 * scale_factor
-        table.insert(laid_out, { kind = "gap", h = gap_h })
-        total_h = total_h + gap_h
-      else
-        if p.spc_b and p.spc_b > 0 and p_idx > 1 then
-          local bh_spc = p.spc_b * scale_factor
-          table.insert(laid_out, { kind = "gap", h = bh_spc })
-          total_h = total_h + bh_spc
-        end
+    if not laid_out or tb._lo_pw ~= pw or tb._lo_ph ~= ph or tb._lo_inv ~= self.inverted or tb._lo_light ~= is_light_bg then
+      local paras = tb.paragraphs or {}
+      laid_out = {}
+      total_h = 0
 
-        local font = get_slide_font(p.size or 18, p.bold, scale_factor, p.font, p.italic)
-        local raw_fg = p.color or (bg_lum > 128 and { 20, 24, 30 } or { 245, 245, 248 })
-        local fg = invert_color(raw_fg, self.inverted)
-        local indent = (p.level or 0) * 18 * scale_factor
-        local text_x = in_x + indent
-        local max_line_w = math.max(12, in_w - indent)
-        local px_sz = (p.size or 18) * scale_factor
-        local base_lh = math.max(font:get_height(), math.floor(px_sz * 1.12))
-        local lh = base_lh * (p.ln_spc or 1.0)
-
-        local runs = p.runs
-        if runs and #runs > 1 then
-          local tokens = {}
-          local space_w = font:get_width(" ")
-          for _, r in ipairs(runs) do
-            local r_text = r.text or ""
-            local r_font = get_slide_font(r.size or p.size or 18, r.bold, scale_factor, r.font or p.font, r.italic)
-            local r_fg = invert_color(r.color or raw_fg, self.inverted)
-            for seg, br in (r_text .. "\n"):gmatch("([^\n]*)\n()") do
-              local lead_ws, rest_seg = seg:match("^(%s*)(.*)$")
-              local pending_lead = (#lead_ws > 0) and (#lead_ws * space_w * 0.85) or 0
-              if rest_seg == "" and pending_lead > 0 and #tokens > 0 then
-                tokens[#tokens].trail_px = (tokens[#tokens].trail_px or 0) + pending_lead
-                pending_lead = 0
-              else
-                for word, trail_ws in rest_seg:gmatch("(%S+)(%s*)") do
-                  local trail_px = (#trail_ws > 0) and (#trail_ws * space_w * 0.85) or 0
-                  table.insert(tokens, {
-                    text = word,
-                    lead_px = pending_lead,
-                    trail_px = trail_px,
-                    font = r_font,
-                    color = r_fg,
-                    w = r_font:get_width(word)
-                  })
-                  pending_lead = 0
-                end
-              end
-              if br <= #r_text then
-                table.insert(tokens, { newline = true })
-              end
-            end
-          end
-
-          local cur_line = {}
-          local cur_line_w = 0
-
-          for _, tok in ipairs(tokens) do
-            if tok.newline then
-              table.insert(laid_out, { kind = "rich", items = cur_line, w = cur_line_w, x = text_x, bw = in_w, align = p.align, h = lh })
-              total_h = total_h + lh
-              cur_line = {}
-              cur_line_w = 0
-            else
-              local prev_trail = (#cur_line > 0) and (cur_line[#cur_line].trail_px or 0) or 0
-              local gap_px = (#cur_line > 0) and (prev_trail + (tok.lead_px or 0)) or 0
-              if cur_line_w + gap_px + tok.w > max_line_w and #cur_line > 0 then
-                table.insert(laid_out, { kind = "rich", items = cur_line, w = cur_line_w, x = text_x, bw = in_w, align = p.align, h = lh })
-                total_h = total_h + lh
-                cur_line = { tok }
-                cur_line_w = tok.w
-              else
-                tok._gap_before = gap_px
-                table.insert(cur_line, tok)
-                cur_line_w = cur_line_w + gap_px + tok.w
-              end
-            end
-          end
-          if #cur_line > 0 then
-            table.insert(laid_out, { kind = "rich", items = cur_line, w = cur_line_w, x = text_x, bw = in_w, align = p.align, h = lh })
-            total_h = total_h + lh
-          end
+      for p_idx, p in ipairs(paras) do
+        local p_text = p.text or ""
+        if p_text == "" then
+          local gap_h = 10 * scale_factor
+          table.insert(laid_out, { kind = "gap", h = gap_h })
+          total_h = total_h + gap_h
         else
-          local sp_w = font:get_width(" ")
-          for subline in (p_text .. "\n"):gmatch("(.-)\n") do
-            local lead_ws, rest_sub = subline:match("^(%s*)(.*)$")
-            local lead_px = (#lead_ws > 0) and (#lead_ws * sp_w * 0.85) or 0
-            local words = {}
-            for w_word in rest_sub:gmatch("%S+") do
-              table.insert(words, w_word)
-            end
-            if #words == 0 and p_text:find("\n") then
-              table.insert(laid_out, { kind = "gap", h = lh * 0.6 })
-              total_h = total_h + lh * 0.6
-            else
-              local cur_line = {}
-              local avail_w = math.max(12, max_line_w - lead_px)
-              for _, w_word in ipairs(words) do
-                table.insert(cur_line, w_word)
-                local test_str = table.concat(cur_line, " ")
-                if font:get_width(test_str) > avail_w and #cur_line > 1 then
-                  table.remove(cur_line)
-                  local lstr = table.concat(cur_line, " ")
-                  table.insert(laid_out, { kind = "line", text = lstr, font = font, color = fg, x = text_x + lead_px, in_x = in_x, bw = in_w, align = p.align, h = lh })
-                  total_h = total_h + lh
-                  cur_line = { w_word }
+          if p.spc_b and p.spc_b > 0 and p_idx > 1 then
+            local bh_spc = p.spc_b * scale_factor
+            table.insert(laid_out, { kind = "gap", h = bh_spc })
+            total_h = total_h + bh_spc
+          end
+
+          local font = get_slide_font(p.size or 18, p.bold, scale_factor, p.font, p.italic)
+          local raw_fg = p.color or (is_light_bg and _COLOR_SLIDE_FG_DARK or _COLOR_SLIDE_FG_LIGHT)
+          local fg = invert_color(raw_fg, self.inverted)
+          local indent = (p.level or 0) * 18 * scale_factor
+          local rel_text_x = indent
+          local max_line_w = math.max(12, in_w - indent)
+          local px_sz = (p.size or 18) * scale_factor
+          local base_lh = math.max(font:get_height(), math.floor(px_sz * 1.12))
+          local lh = base_lh * (p.ln_spc or 1.0)
+
+          local runs = p.runs
+          if runs and #runs > 1 then
+            local tokens = {}
+            local space_w = font:get_width(" ")
+            for _, r in ipairs(runs) do
+              local r_text = r.text or ""
+              local r_font = get_slide_font(r.size or p.size or 18, r.bold, scale_factor, r.font or p.font, r.italic)
+              local r_fg = invert_color(r.color or raw_fg, self.inverted)
+              for seg, br in (r_text .. "\n"):gmatch("([^\n]*)\n()") do
+                local lead_ws, rest_seg = seg:match("^(%s*)(.*)$")
+                local pending_lead = (#lead_ws > 0) and (#lead_ws * space_w * 0.85) or 0
+                if rest_seg == "" and pending_lead > 0 and #tokens > 0 then
+                  tokens[#tokens].trail_px = (tokens[#tokens].trail_px or 0) + pending_lead
+                  pending_lead = 0
+                else
+                  for word, trail_ws in rest_seg:gmatch("(%S+)(%s*)") do
+                    local trail_px = (#trail_ws > 0) and (#trail_ws * space_w * 0.85) or 0
+                    table.insert(tokens, {
+                      text = word,
+                      lead_px = pending_lead,
+                      trail_px = trail_px,
+                      font = r_font,
+                      color = r_fg,
+                      w = r_font:get_width(word)
+                    })
+                    pending_lead = 0
+                  end
+                end
+                if br <= #r_text then
+                  table.insert(tokens, { newline = true })
                 end
               end
-              if #cur_line > 0 then
-                local lstr = table.concat(cur_line, " ")
-                table.insert(laid_out, { kind = "line", text = lstr, font = font, color = fg, x = text_x + lead_px, in_x = in_x, bw = in_w, align = p.align, h = lh })
+            end
+
+            local cur_line = {}
+            local cur_line_w = 0
+
+            for _, tok in ipairs(tokens) do
+              if tok.newline then
+                table.insert(laid_out, { kind = "rich", items = cur_line, w = cur_line_w, rel_x = rel_text_x, bw = in_w, align = p.align, h = lh })
                 total_h = total_h + lh
+                cur_line = {}
+                cur_line_w = 0
+              else
+                local prev_trail = (#cur_line > 0) and (cur_line[#cur_line].trail_px or 0) or 0
+                local gap_px = (#cur_line > 0) and (prev_trail + (tok.lead_px or 0)) or 0
+                if cur_line_w + gap_px + tok.w > max_line_w and #cur_line > 0 then
+                  table.insert(laid_out, { kind = "rich", items = cur_line, w = cur_line_w, rel_x = rel_text_x, bw = in_w, align = p.align, h = lh })
+                  total_h = total_h + lh
+                  cur_line = { tok }
+                  cur_line_w = tok.w
+                else
+                  tok._gap_before = gap_px
+                  table.insert(cur_line, tok)
+                  cur_line_w = cur_line_w + gap_px + tok.w
+                end
+              end
+            end
+            if #cur_line > 0 then
+              table.insert(laid_out, { kind = "rich", items = cur_line, w = cur_line_w, rel_x = rel_text_x, bw = in_w, align = p.align, h = lh })
+              total_h = total_h + lh
+            end
+          else
+            local sp_w = font:get_width(" ")
+            for subline in (p_text .. "\n"):gmatch("(.-)\n") do
+              local lead_ws, rest_sub = subline:match("^(%s*)(.*)$")
+              local lead_px = (#lead_ws > 0) and (#lead_ws * sp_w * 0.85) or 0
+              local words = {}
+              for w_word in rest_sub:gmatch("%S+") do
+                table.insert(words, w_word)
+              end
+              if #words == 0 and p_text:find("\n") then
+                table.insert(laid_out, { kind = "gap", h = lh * 0.6 })
+                total_h = total_h + lh * 0.6
+              else
+                local cur_line = {}
+                local avail_w = math.max(12, max_line_w - lead_px)
+                for _, w_word in ipairs(words) do
+                  table.insert(cur_line, w_word)
+                  local test_str = table.concat(cur_line, " ")
+                  if font:get_width(test_str) > avail_w and #cur_line > 1 then
+                    table.remove(cur_line)
+                    local lstr = table.concat(cur_line, " ")
+                    table.insert(laid_out, { kind = "line", text = lstr, text_w = font:get_width(lstr), font = font, color = fg, rel_x = rel_text_x + lead_px, bw = in_w, align = p.align, h = lh })
+                    total_h = total_h + lh
+                    cur_line = { w_word }
+                  end
+                end
+                if #cur_line > 0 then
+                  local lstr = table.concat(cur_line, " ")
+                  table.insert(laid_out, { kind = "line", text = lstr, text_w = font:get_width(lstr), font = font, color = fg, rel_x = rel_text_x + lead_px, bw = in_w, align = p.align, h = lh })
+                  total_h = total_h + lh
+                end
               end
             end
           end
-        end
 
-        if p_idx < #paras then
-          local para_gap = (p.spc_a ~= nil) and (p.spc_a * scale_factor) or math.max(2, math.floor(px_sz * 0.16))
-          if para_gap > 0 then
-            table.insert(laid_out, { kind = "gap", h = para_gap })
-            total_h = total_h + para_gap
+          if p_idx < #paras then
+            local para_gap = (p.spc_a ~= nil) and (p.spc_a * scale_factor) or math.max(2, math.floor(px_sz * 0.16))
+            if para_gap > 0 then
+              table.insert(laid_out, { kind = "gap", h = para_gap })
+              total_h = total_h + para_gap
+            end
           end
         end
       end
+
+      tb._laid_out = laid_out
+      tb._total_h = total_h
+      tb._lo_pw = pw
+      tb._lo_ph = ph
+      tb._lo_inv = self.inverted
+      tb._lo_light = is_light_bg
     end
 
     local cur_y = in_y
@@ -1846,18 +1940,18 @@ function PptxView:draw_hd_slide(page_data, cx, cy, pw, ph)
         cur_y = cur_y + item.h
       elseif item.kind == "line" then
         if cur_y + item.h >= view_top and cur_y <= view_bot then
-          local draw_x = item.x
+          local draw_x = in_x + item.rel_x
           if item.align == "center" then
-            draw_x = (item.in_x or item.x) + math.max(0, (item.bw - item.font:get_width(item.text)) / 2)
+            draw_x = in_x + math.max(0, (item.bw - item.text_w) / 2)
           elseif item.align == "right" then
-            draw_x = (item.in_x or item.x) + math.max(0, item.bw - item.font:get_width(item.text))
+            draw_x = in_x + math.max(0, item.bw - item.text_w)
           end
           renderer.draw_text(item.font, item.text, math.floor(draw_x + 0.5), math.floor(cur_y + 0.5), item.color)
         end
         cur_y = cur_y + item.h
       elseif item.kind == "rich" then
         if cur_y + item.h >= view_top and cur_y <= view_bot then
-          local draw_x = item.x
+          local draw_x = in_x + item.rel_x
           if item.align == "center" then
             draw_x = in_x + math.max(0, (item.bw - item.w) / 2)
           elseif item.align == "right" then
@@ -1994,7 +2088,7 @@ function PptxView:draw_slideshow_hud(tx, ty, tw, th)
 
   -- Frosted Floating Capsule
   renderer.draw_rect(hud_x, hud_y, hud_w, hud_h, _COLOR_BG_HUD)
-  renderer.draw_rect(hud_x, hud_y, hud_w, hud_h, _COLOR_BORDER_LIGHT)
+  ui_smooth.draw_outline(hud_x, hud_y, hud_w, hud_h, _COLOR_BORDER_LIGHT, 1)
 
   local bx = hud_x + pad_x
   local by = hud_y + 6 * SCALE
@@ -2008,7 +2102,7 @@ function PptxView:draw_slideshow_hud(tx, ty, tw, th)
     local btn_fg = (b.accent or b.active or is_hover) and _COLOR_WHITE or _COLOR_TEXT
 
     renderer.draw_rect(bx, by, b.w, bh, btn_bg)
-    renderer.draw_rect(bx, by, b.w, bh, _COLOR_BORDER)
+    ui_smooth.draw_outline(bx, by, b.w, bh, _COLOR_BORDER, 1)
     common.draw_text(font, btn_fg, b.label, "center", bx, by, b.w, bh)
 
     table.insert(self.hud_buttons, { id = b.id, x = bx, y = by, w = b.w, h = bh })
@@ -2029,7 +2123,7 @@ function PptxView:draw_slideshow_side_nav(tx, ty, tw, th)
     local is_left_hover = (self.hovered_btn == "side_prev")
     local left_bg = is_left_hover and _COLOR_ACCENT or _COLOR_BG_HUD
     renderer.draw_rect(left_x, side_btn_y, side_btn_w, side_btn_h, left_bg)
-    renderer.draw_rect(left_x, side_btn_y, side_btn_w, side_btn_h, _COLOR_BORDER_LIGHT)
+    ui_smooth.draw_outline(left_x, side_btn_y, side_btn_w, side_btn_h, _COLOR_BORDER_LIGHT, 1)
     common.draw_text(style.font, _COLOR_WHITE, "<", "center", left_x, side_btn_y, side_btn_w, side_btn_h)
     table.insert(self.hud_buttons, { id = "side_prev", x = left_x, y = side_btn_y, w = side_btn_w, h = side_btn_h })
   end
@@ -2040,7 +2134,7 @@ function PptxView:draw_slideshow_side_nav(tx, ty, tw, th)
     local is_right_hover = (self.hovered_btn == "side_next")
     local right_bg = is_right_hover and _COLOR_ACCENT or _COLOR_BG_HUD
     renderer.draw_rect(right_x, side_btn_y, side_btn_w, side_btn_h, right_bg)
-    renderer.draw_rect(right_x, side_btn_y, side_btn_w, side_btn_h, _COLOR_BORDER_LIGHT)
+    ui_smooth.draw_outline(right_x, side_btn_y, side_btn_w, side_btn_h, _COLOR_BORDER_LIGHT, 1)
     common.draw_text(style.font, _COLOR_WHITE, ">", "center", right_x, side_btn_y, side_btn_w, side_btn_h)
     table.insert(self.hud_buttons, { id = "side_next", x = right_x, y = side_btn_y, w = side_btn_w, h = side_btn_h })
   end
@@ -2055,7 +2149,7 @@ function PptxView:draw_slideshow_notes_overlay(tx, ty, tw, th)
   local card_y = ty + 30 * SCALE
 
   renderer.draw_rect(card_x, card_y, card_w, card_h, _COLOR_NOTES_BG)
-  renderer.draw_rect(card_x, card_y, card_w, card_h, _COLOR_ACCENT)
+  ui_smooth.draw_outline(card_x, card_y, card_w, card_h, _COLOR_ACCENT, 1)
 
   local meta = self.slides_meta[self.slide]
   local s_title = meta and meta.title or ("Slide " .. self.slide)
@@ -2068,7 +2162,7 @@ function PptxView:draw_slideshow_notes_overlay(tx, ty, tw, th)
   local close_btn_y = card_y + 8 * SCALE
   local is_close_hover = (self.hovered_btn == "notes_close")
   renderer.draw_rect(close_btn_x, close_btn_y, close_btn_w, close_btn_h, is_close_hover and _COLOR_ACCENT or _COLOR_BORDER)
-  renderer.draw_rect(close_btn_x, close_btn_y, close_btn_w, close_btn_h, _COLOR_BORDER_LIGHT)
+  ui_smooth.draw_outline(close_btn_x, close_btn_y, close_btn_w, close_btn_h, _COLOR_BORDER_LIGHT, 1)
   common.draw_text(style.font, _COLOR_WHITE, "Close", "center", close_btn_x, close_btn_y, close_btn_w, close_btn_h)
   table.insert(self.hud_buttons, { id = "notes_close", x = close_btn_x, y = close_btn_y, w = close_btn_w, h = close_btn_h })
 
@@ -2264,7 +2358,7 @@ function PptxView:draw()
 
     renderer.draw_rect(tip_x - 2, tip_y - 2, tip_w + 4, tip_h + 4, _COLOR_SHADOW)
     renderer.draw_rect(tip_x, tip_y, tip_w, tip_h, _COLOR_BG_DARK)
-    renderer.draw_rect(tip_x, tip_y, tip_w, tip_h, _COLOR_BORDER_LIGHT)
+    ui_smooth.draw_outline(tip_x, tip_y, tip_w, tip_h, _COLOR_BORDER_LIGHT, 1)
     common.draw_text(font, _COLOR_TEXT, tip, "center", tip_x, tip_y, tip_w, tip_h)
   end
 end
@@ -2291,6 +2385,8 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
       end
       self.pan_x = (self.drag_scroll_x or 0) + dx_drag
       self.pan_y = (self.drag_scroll_y or 0) + dy_drag
+      self.pan_to_x = self.pan_x
+      self.pan_to_y = self.pan_y
       self:clamp_pan()
       core.request_cursor("hand")
       core.redraw = true
@@ -2337,6 +2433,8 @@ function PptxView:on_mouse_moved(px, py, dx, dy)
     local dx_drag = px - (self.drag_start_x or px)
     self.pan_x = (self.drag_scroll_x or 0) + dx_drag
     self.pan_y = (self.drag_scroll_y or 0) + dy_drag
+    self.pan_to_x = self.pan_x
+    self.pan_to_y = self.pan_y
     self:clamp_pan()
     core.request_cursor("hand")
     core.redraw = true
@@ -2508,17 +2606,21 @@ function PptxView:on_mouse_pressed(button, px, py, clicks)
           elseif btn.id == "toggle_thumbnails" then self:toggle_thumbnails()
           elseif btn.id == "toggle_notes" then self:toggle_notes()
           elseif btn.id == "zoom_in" then
-            self:set_zoom((self.zoom or 1.0) + 0.15)
+            self:set_zoom((self.zoom_to or self.zoom or 1.0) + 0.15)
           elseif btn.id == "zoom_out" then
-            self:set_zoom((self.zoom or 1.0) - 0.15)
+            self:set_zoom((self.zoom_to or self.zoom or 1.0) - 0.15)
           elseif btn.id == "zoom_reset" then
             self.pan_x = 0
             self.pan_y = 0
+            self.pan_to_x = 0
+            self.pan_to_y = 0
             self:set_zoom(1.0)
             core.redraw = true
           elseif btn.id == "zoom_fit" then
             self.pan_x = 0
             self.pan_y = 0
+            self.pan_to_x = 0
+            self.pan_to_y = 0
             self:set_zoom(1.0)
             core.redraw = true
           elseif btn.id == "mode_hd" then
@@ -2620,14 +2722,6 @@ function PptxView:on_mouse_released(button, px, py)
     end
     return true
   end
-  local old_pptx_quit = core.quit
-function core.quit(force)
-  for v in pairs(_ACTIVE_PPTX_VIEWS) do
-    pcall(function() v:stop_snap_detector(true) end)
-    pcall(function() v:stop_presenter_window(true) end)
-  end
-  if old_pptx_quit then return old_pptx_quit(force) end
-end
 
 return PptxView.super.on_mouse_released(self, button, px, py)
 end
@@ -2636,7 +2730,7 @@ function PptxView:on_mouse_wheel(y, x)
   if self.slideshow_mode then
     if keymap.modkeys["ctrl"] then
       local step = (y > 0) and 0.12 or -0.12
-      self:set_zoom((self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
+      self:set_zoom((self.zoom_to or self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
       return true
     end
     if y < 0 then
@@ -2655,22 +2749,22 @@ function PptxView:on_mouse_wheel(y, x)
     local total_h = self.slide_count * (card_h + card_gap) + 40 * SCALE
     local view_h = self.size.y - self.toolbar_h
     local max_scroll = math.max(0, total_h - view_h)
-    self.thumbnail_scroll.y = math.max(0, math.min(max_scroll, self.thumbnail_scroll.y - y * 60 * SCALE))
+    self.thumbnail_scroll.to.y = math.max(0, math.min(max_scroll, (self.thumbnail_scroll.to.y or self.thumbnail_scroll.y or 0) - y * 60 * SCALE))
     core.redraw = true
     return true
   end
 
   if keymap.modkeys["ctrl"] then
     local step = (y > 0) and 0.12 or -0.12
-    self:set_zoom((self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
+    self:set_zoom((self.zoom_to or self.zoom or 1.0) + step, self.last_mouse_x, self.last_mouse_y)
     return true
   end
 
   -- Wheel panning on normal canvas when zoomed or panned
   if keymap.modkeys["shift"] or (x and x ~= 0) then
-    self.pan_x = (self.pan_x or 0) + ((x and x ~= 0) and x or y) * 48 * SCALE
+    self.pan_to_x = (self.pan_to_x or self.pan_x or 0) + ((x and x ~= 0) and x or y) * 48 * SCALE
   else
-    self.pan_y = (self.pan_y or 0) + y * 48 * SCALE
+    self.pan_to_y = (self.pan_to_y or self.pan_y or 0) + y * 48 * SCALE
   end
   self:clamp_pan()
   core.redraw = true

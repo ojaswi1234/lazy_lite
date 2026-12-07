@@ -97,8 +97,10 @@ function Node:draw_tabs(...)
   
   local is_hover = (hovered_node == self)
   
-  -- Draw hover state
-  renderer.draw_rect(bx, by, xw, bh, is_hover and style.background3 or style.background2)
+  -- Draw hover state matching mossy tab bar background
+  local idle_bg = (style.mossy and (style.tab_bar_background or style.mossy.activity_bg)) or style.background2
+  local hover_bg = (style.mossy and style.mossy.hover_row) or style.background3
+  renderer.draw_rect(bx, by, xw, bh, is_hover and hover_bg or idle_bg)
   local ds = style.divider_size
   renderer.draw_rect(bx, by + bh - ds, xw, ds, style.divider)
   

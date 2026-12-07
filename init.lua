@@ -9,6 +9,14 @@ local keymap  = require "core.keymap"
 local command = require "core.command"
 local common  = require "core.common"
 
+-- Idempotency guard: plugins.settings invokes core.load_user_directory() during core.run()
+if core._mossy_init_loaded then
+  config.fps = 120
+  config.animation_rate = 2.2
+  return
+end
+core._mossy_init_loaded = true
+
 -- ── Notification & Error/Warning Stream Listener ──────────────────────────────
 do
   local notif_log_path = USERDIR .. "/notifications_stream.log"
@@ -329,6 +337,16 @@ config.ignore_files           = {
 
 -- ── 5. Hybrid Theme Universal Patches ──────────────────────────────────────────
 local Node = require "core.node"
+local renderer = require "renderer"
+local real_draw_text = renderer.draw_text
+local hide_tab_arrows_active = false
+local function filtered_tab_draw_text(font, text, x, y, color)
+  if hide_tab_arrows_active and (text == "\u{f104}" or text == "\u{f105}" or text == "\u{f107}") then
+    return x
+  end
+  return real_draw_text(font, text, x, y, color)
+end
+
 local old_node_draw_tabs = Node.draw_tabs
 function Node:draw_tabs(...)
   local old_text = style.text
@@ -337,12 +355,20 @@ function Node:draw_tabs(...)
   if style.mossy then
     style.background2 = style.tab_bar_background or style.mossy.activity_bg or style.background2
     style.text = style.syntax.normal or style.text
-    style.dim = style.mossy.sidebar_text or style.dim
+    style.dim = style.mossy.sidebar_muted or style.mossy.sidebar_text or style.dim
   end
-  old_node_draw_tabs(self, ...)
+  local prev_draw_text = renderer.draw_text
+  real_draw_text = prev_draw_text
+  hide_tab_arrows_active = true
+  renderer.draw_text = filtered_tab_draw_text
+  local ok_tab, res = pcall(old_node_draw_tabs, self, ...)
+  hide_tab_arrows_active = false
+  renderer.draw_text = prev_draw_text
   style.text = old_text
   style.dim = old_dim
   style.background2 = old_bg2
+  if not ok_tab then error(res) end
+  return res
 end
 
 local TreeView_ok, TreeView = pcall(require, "plugins.treeview")
@@ -379,7 +405,7 @@ if TitleView_ok then
       style.background2 = style.titlebar_background or style.mossy.activity_bg or style.background2
       style.background3 = style.titlebar_background or style.mossy.activity_bg or style.background3
       style.text = style.titlebar_text or style.mossy.sidebar_text or style.text
-      style.dim = style.titlebar_text or style.mossy.sidebar_muted or style.dim
+      style.dim = style.mossy.sidebar_muted or style.dim
     end
     old_title_draw(self, ...)
     style.background2 = old_bg2
@@ -514,9 +540,6 @@ function core.add_project_directory(path)
 end
 
 -- ── 8. Responsive Filesystem Indexing ──────────────────────────────────────────
--- Keep UI silky smooth (60 FPS) while project files are indexed progressively
-config.max_project_files = 10000
-
 config.borderless = true
 safe_require "plugins.resource_monitor"
 
@@ -616,29 +639,7 @@ command.add(nil, {
   end
 })
 
--- ── 14. Hide Tab Overflow Arrows Visually ────────────────────────────────────
-local Node = require "core.node"
-local old_draw = Node.draw_tabs
-local renderer = require "renderer"
-local real_draw_text = renderer.draw_text
-local hide_tab_arrows_active = false
-local function filtered_tab_draw_text(font, text, x, y, color)
-  if hide_tab_arrows_active and (text == "\u{f104}" or text == "\u{f105}" or text == "\u{f107}") then
-    return x
-  end
-  return real_draw_text(font, text, x, y, color)
-end
-
-function Node:draw_tabs(...)
-  local prev_draw_text = renderer.draw_text
-  real_draw_text = prev_draw_text
-  hide_tab_arrows_active = true
-  renderer.draw_text = filtered_tab_draw_text
-  local res = old_draw(self, ...)
-  hide_tab_arrows_active = false
-  renderer.draw_text = prev_draw_text
-  return res
-end
+-- (Tab overflow arrows hidden in merged Node:draw_tabs wrapper above)
 
 -- ── Auto-Close Editor Splits on Startup ───────────────────────────────────────
 core.add_thread(function()
@@ -731,13 +732,10 @@ core.add_thread(function()
 end)
 
 
--- 15. System-Level UI Performance & Smoothness Enhancements
--- Uncap the engine frame rate for high-refresh-rate monitors (144Hz+)
-config.fps = 144
-
--- Accelerate the internal spring-physics transition math. 
--- This makes sidebars, terminals, and menus snap open much faster while keeping the smooth deceleration.
-config.animation_rate = 2.5
+-- ── 15. System-Level UI Performance & Smoothness Enhancements ─────────────────
+-- 120 FPS gives crisp animation pacing without starving coroutine frame budgets (4.3ms+ thread budget)
+config.fps = 120
+config.animation_rate = 2.2
 
 -- Tune the Lua Garbage Collector for high-frequency game loop rendering.
 -- A lower pause (110 instead of 200) forces GC to run more frequently in tiny increments,

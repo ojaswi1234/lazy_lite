@@ -13,6 +13,11 @@ local process = require "process"
 local View    = require "core.view"
 local Doc     = require "core.doc"
 local DocView = require "core.docview"
+local ui_s    = require "libraries.ui_smooth"
+
+local _C_PG_BAR_TXT = { 255, 255, 255, 180 }
+local _C_PG_SPIN_OK = { 80, 200, 80, 255 }
+local _C_PG_ERR_RED = { 220, 80, 80, 255 }
 
 -- ── Constants ─────────────────────────────────────────────────────────────────
 local PLUGIN_DIR = USERDIR .. PATHSEP .. "plugins"
@@ -606,8 +611,8 @@ local function complexity_bar(x, y, w, val)
   -- braille overlay
   local bars = ""
   for i=1,10 do bars = bars .. (i<=val and "▓" or "░") end
-  renderer.draw_text(style.code_font, bars, x + sp(4), y, c(255,255,255,160))
-  renderer.draw_text(style.font, val .. PATHSEP .. "10", x + w + sp(8), y, style.text)
+  renderer.draw_text(style.code_font, bars, x + sp(4), y, _C_PG_BAR_TXT)
+  renderer.draw_text(style.font, val .. "/10", x + w + sp(8), y, style.text)
   return y + bar_h + sp(4)
 end
 
@@ -817,8 +822,8 @@ function AIPluginGen:draw_loading(mode)
   local inner_w = panel_w - sp(36)
 
   -- Spinner + title
-  local spinners = {"/", "-", "\\", "|"}
-  local spin = spinners[(math.floor(t*10) % #spinners) + 1]
+  local spinners = {"\u{f110}", "\u{f021}", "\u{f110}", "\u{f021}"}
+  local spin = spinners[(math.floor(t * 6) % #spinners) + 1]
   local eng_lbl = (self.engine == "cloud_api") and ((self.cloud_provider or "Cloud AI"):upper()) or "AGY"
   local title = mode=="planning" and ("\u{f0e7}  " .. eng_lbl .. " PLANNING...") or ("\u{f0e7}  " .. eng_lbl .. " BUILDING...")
   renderer.draw_text(style.font, spin, cx, cy+(bfh-fh)/2, pc)
@@ -873,11 +878,6 @@ function AIPluginGen:draw_loading(mode)
   local fl = flavors[(math.floor(t*0.4) % #flavors) + 1]
   cy = cy + sp(16)
   draw_icon_text(style.font, "\u{f05a}  agy is "..fl, cx, cy, style.dim)
-
-  if not self._last_load_redraw or (t - self._last_load_redraw) >= 0.066 then
-    self._last_load_redraw = t
-    core.redraw = true
-  end
 end
 
 -- ── State: PLAN PAGE ──────────────────────────────────────────────────────────
@@ -1265,10 +1265,6 @@ function AIPluginGen:draw_success()
   draw_btn(bx+bw+sp(12), cy, bw, bh, "Done",              hov_c)
   table.insert(self.buttons, {x=bx,         y=cy, w=bw, h=bh, id="open_result"})
   table.insert(self.buttons, {x=bx+bw+sp(12), y=cy, w=bw, h=bh, id="done_success"})
-  if not self._last_succ_redraw or (t - self._last_succ_redraw) >= 0.05 then
-    self._last_succ_redraw = t
-    core.redraw = true
-  end
 end
 
 -- ── State: ERROR ──────────────────────────────────────────────────────────────
@@ -1282,11 +1278,11 @@ function AIPluginGen:draw_error()
 
   local icon = "\u{f057}"
   local iw   = bfont:get_width(icon)
-  renderer.draw_text(bfont, icon, x+w/2-iw/2, cy, c(220,80,80))
+  renderer.draw_text(bfont, icon, x+w/2-iw/2, cy, _C_PG_ERR_RED)
   cy = cy + bfh + sp(10)
   local title = "Error During Generation"
   local tw    = bfont:get_width(title)
-  renderer.draw_text(bfont, title, x+w/2-tw/2, cy, c(220,80,80))
+  renderer.draw_text(bfont, title, x+w/2-tw/2, cy, _C_PG_ERR_RED)
   cy = cy + bfh + sp(12)
 
   if self.error_msg then
@@ -1307,13 +1303,44 @@ function AIPluginGen:draw_error()
   table.insert(self.buttons, {x=bx, y=cy, w=bw, h=bh, id="back_error"})
 end
 -- ── Main draw & update ────────────────────────────────────────────────────────
+function AIPluginGen:get_scrollable_size()
+  if self.state == STATE.DESCRIBE then
+    return sp(460) + (#store.installed * sp(32))
+  elseif self.state == STATE.PLAN then
+    return self.plan_total_h or 0
+  end
+  return 0
+end
+
 function AIPluginGen:update()
   AIPluginGen.super.update(self)
+  local now = system.get_time()
+  local dt = self._last_up_t and (now - self._last_up_t) or 0.016
+  self._last_up_t = now
+
   self.target_size = self.target_size or (400 * SCALE)
   self:move_towards(self.size, "x", self.target_size)
-  if self.state == STATE.DESCRIBE then
+
+  local moving = false
+  if self.plan_target_scroll ~= nil then
+    local nv, m = ui_s.lerp(self.plan_scroll or 0, self.plan_target_scroll, dt, 20)
+    self.plan_scroll = nv
+    if m then moving = true else self.plan_target_scroll = nil end
+  end
+  if self.model_picker_target_scroll ~= nil then
+    local nv, m = ui_s.lerp(self.model_picker_scroll or 0, self.model_picker_target_scroll, dt, 22)
+    self.model_picker_scroll = nv
+    if m then moving = true else self.model_picker_target_scroll = nil end
+  end
+  if moving then core.redraw = true end
+
+  if self.state == STATE.LOADING or self.state == STATE.BUILDING then
+    if not self._last_load_redraw or (now - self._last_load_redraw) >= 0.066 then
+      self._last_load_redraw = now
+      core.redraw = true
+    end
+  elseif self.state == STATE.DESCRIBE then
     self.doc_view:update()
-    -- Automatically hand off global keyboard focus to our inline editor
     if core.active_view == self then
       core.set_active_view(self.doc_view)
     end
@@ -1642,7 +1669,8 @@ function AIPluginGen:on_mouse_wheel(dy, dx)
     self.show_model_picker = false
   end
   if self.show_model_picker then
-    self.model_picker_scroll = math.max(0, math.min(self.model_picker_max_scroll or 1000, (self.model_picker_scroll or 0) - dy * sp(20)))
+    local cur_t = self.model_picker_target_scroll or self.model_picker_scroll or 0
+    self.model_picker_target_scroll = math.max(0, math.min(self.model_picker_max_scroll or 1000, cur_t - dy * sp(28)))
     core.redraw = true
     return true
   end
@@ -1652,14 +1680,18 @@ function AIPluginGen:on_mouse_wheel(dy, dx)
     local r = self.input_rect
     if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
       self.doc_view:on_mouse_wheel(dy, dx)
+      return true
     end
+    self.scroll.to.y = math.max(0, math.min(math.max(0, self:get_scrollable_size() - self.size.y), (self.scroll.to.y or 0) - dy * sp(45)))
+    core.redraw = true
     return true
   end
   if self.state == STATE.PLAN then
     local ch = self.size.y - sp(50)
-    self.plan_scroll = math.max(0, math.min(
+    local cur_t = self.plan_target_scroll or self.plan_scroll or 0
+    self.plan_target_scroll = math.max(0, math.min(
       math.max(0, self.plan_total_h - ch),
-      self.plan_scroll - dy * sp(40)
+      cur_t - dy * sp(48)
     ))
     core.redraw = true; return true
   end

@@ -31,6 +31,7 @@ local command = require "core.command"
 local style   = require "core.style"
 local process = require "process"
 local common  = require "core.common"
+local ui_smooth = require "libraries.ui_smooth"
 
 -- ─── Tiny JSON helpers ────────────────────────────────────────────────────────
 
@@ -63,15 +64,39 @@ local function parse_json_array(text)
   return items
 end
 
+local _CONTRAST_CACHE = {}
 local function luminance(r,g,b) return r*.299+g*.587+b*.114 end
 local function contrast_bg(base)
   if type(base)~="table" then return base end
-  local r,g,b,a=base[1],base[2],base[3],base[4] or 255
+  local r,g,b,a=base[1] or 0, base[2] or 0, base[3] or 0, base[4] or 255
+  local key = r .. ":" .. g .. ":" .. b .. ":" .. a
+  local cached = _CONTRAST_CACHE[key]
+  if cached then return cached end
+  local out
   if luminance(r,g,b)>128 then
-    return{math.max(0,math.floor(r*.92)),math.max(0,math.floor(g*.92)),math.max(0,math.floor(b*.92)),a}
+    out = {math.max(0,math.floor(r*.92)),math.max(0,math.floor(g*.92)),math.max(0,math.floor(b*.92)),a}
   else
-    return{math.min(255,math.floor(r+(255-r)*.08)),math.min(255,math.floor(g+(255-g)*.08)),math.min(255,math.floor(b+(255-b)*.08)),a}
+    out = {math.min(255,math.floor(r+(255-r)*.08)),math.min(255,math.floor(g+(255-g)*.08)),math.min(255,math.floor(b+(255-b)*.08)),a}
   end
+  _CONTRAST_CACHE[key] = out
+  return out
+end
+
+local _ALPHA_COLOR_CACHE = {}
+local function with_alpha(col, alpha)
+  if type(col) ~= "table" then return col end
+  local r, g, b = col[1] or 120, col[2] or 120, col[3] or 120
+  local key = r .. ":" .. g .. ":" .. b .. ":" .. alpha
+  local cached = _ALPHA_COLOR_CACHE[key]
+  if not cached then
+    cached = { r, g, b, alpha }
+    _ALPHA_COLOR_CACHE[key] = cached
+  end
+  return cached
+end
+
+local function get_actions_row_h(fh)
+  return math.floor(fh * 2.1 + 10 * SCALE)
 end
 
 local function small_font()
@@ -99,7 +124,9 @@ local gh_state = {
   actions_loading= false,
   actions_error  = nil,
   actions_scroll = 0,
+  actions_target_scroll = 0,
   actions_tab_rects = {},
+  run_details_target_scroll = 0,
 
   -- Insights data  
   insights       = nil,  -- { stars, forks, watchers, open_issues, language, description }
@@ -107,6 +134,7 @@ local gh_state = {
   insights_loading = false,
   insights_error  = nil,
   insights_scroll = 0,
+  insights_target_scroll = 0,
   -- rate limiting
   last_actions_refresh = 0,
   last_insights_refresh = 0,
@@ -358,7 +386,7 @@ end
 local function draw_actions_panel(x, y, w, h)
   local sf   = get_sf()
   local fh   = math.floor(sf:get_height())
-  local row_h= math.floor(fh * 1.8 + 4*SCALE)
+  local row_h= get_actions_row_h(fh)
   local pad  = 10*SCALE
   local base = style.background or _COLOR_CACHE_18
   local bg   = contrast_bg(base)
@@ -404,53 +432,52 @@ local function draw_actions_panel(x, y, w, h)
       renderer.draw_rect(x+pad, ry, w-pad*2, math.ceil(SCALE), _COLOR_CACHE_13)
     end
 
-    -- Status icon + color
+    -- Status icon + color + top/bottom line baselines
     local c   = conclusion_color(run.conclusion, run.status)
     local ico = status_icon(run.conclusion, run.status)
-    local ico_y = math.floor(ry + (row_h - fh)*0.5)
-    renderer.draw_text(sf, ico, x+pad, ico_y, c)
+    local top_y = math.floor(ry + 4 * SCALE)
+    local bot_y = math.floor(ry + fh + 6 * SCALE)
+    renderer.draw_text(sf, ico, x+pad, top_y, c)
     local ico_w = sf:get_width(ico) + 8*SCALE
 
-    -- Workflow name (dim, small)
-    local wf_name = run.workflowName or "Workflow"
-    local wf_w    = sf:get_width(wf_name)
-    renderer.draw_text(sf, wf_name, x+pad+ico_w, ico_y, style.dim)
-
-    -- Run title (main)
-    local title = run.displayTitle or run.name or "Run"
-    local title_x = x+pad+ico_w+wf_w+8*SCALE
+    -- Right-side metrics (Date + Conclusion badge)
     local date_str = fmt_date(run.createdAt or "")
     local date_w   = sf:get_width(date_str)
-    local title_max = x+w-pad-date_w-8*SCALE - title_x
-    if title_max > 20*SCALE then
-      local dots_w = sf:get_width("...")
-      if sf:get_width(title) > title_max then
-        local bud = title_max - dots_w
-        while #title>0 and sf:get_width(title)>bud do title=title:sub(1,-2) end
-        title = title~="" and title.."..." or ""
-      end
-      renderer.draw_text(sf, title, title_x, ico_y, style.text)
-    end
-
-    -- Branch (second line)
-    local branch = run.headBranch or ""
-    if branch ~= "" then
-      local branch_y = ry + math.floor(row_h*0.5 + fh*0.1)
-      renderer.draw_text(sf, " " .. branch, x+pad+ico_w, branch_y,
-        {style.dim[1] or 120, style.dim[2] or 120, style.dim[3] or 120, 180})
-    end
-
-    -- Date
-    renderer.draw_text(sf, date_str, x+w-pad-date_w, ico_y,
-      {style.dim[1] or 120, style.dim[2] or 120, style.dim[3] or 120, 140})
-
-    -- Conclusion badge
     local badge = (run.conclusion or run.status or "pending"):upper()
     badge = badge:gsub("_"," ")
     local badge_w = sf:get_width(badge) + 8*SCALE
-    local badge_x = x+w-pad-date_w-badge_w-8*SCALE
-    local badge_y2 = math.floor(ry + (row_h - fh - 4*SCALE)*0.5)
-    renderer.draw_rect(math.floor(badge_x), badge_y2, math.ceil(badge_w), math.ceil(fh+4*SCALE), {c[1],c[2],c[3],40})
+    local badge_x = x + w - pad - date_w - badge_w - 8*SCALE
+    local badge_y2 = math.floor(top_y - 2*SCALE)
+
+    -- Workflow name (dim, small, clamped cleanly)
+    local wf_name = run.workflowName or "Workflow"
+    local max_wf_w = math.max(40 * SCALE, (badge_x - (x + pad + ico_w)) * 0.42)
+    wf_name = ui_smooth.truncate_utf8(wf_name, sf, max_wf_w)
+    local wf_w = sf:get_width(wf_name)
+    renderer.draw_text(sf, wf_name, x+pad+ico_w, top_y, style.dim)
+
+    -- Run title (main, clamped before badge_x so it never collides)
+    local title = run.displayTitle or run.name or "Run"
+    local title_x = x+pad+ico_w+wf_w+8*SCALE
+    local title_max = badge_x - 8*SCALE - title_x
+    if title_max > 20*SCALE then
+      title = ui_smooth.truncate_utf8(title, sf, title_max)
+      renderer.draw_text(sf, title, title_x, top_y, style.text)
+    end
+
+    -- Branch (second line, clipped before right edge)
+    local branch = run.headBranch or ""
+    if branch ~= "" then
+      local branch_max = math.max(30*SCALE, w - pad*2 - ico_w)
+      local btxt = ui_smooth.truncate_utf8("branch: " .. branch, sf, branch_max)
+      renderer.draw_text(sf, btxt, x+pad+ico_w, bot_y, with_alpha(style.dim, 180))
+    end
+
+    -- Date
+    renderer.draw_text(sf, date_str, x+w-pad-date_w, top_y, with_alpha(style.dim, 140))
+
+    -- Conclusion badge
+    renderer.draw_rect(math.floor(badge_x), badge_y2, math.ceil(badge_w), math.ceil(fh+4*SCALE), with_alpha(c, 40))
     renderer.draw_text(sf, badge, math.floor(badge_x+4*SCALE), math.floor(badge_y2+2*SCALE), c)
 
     ::skip::
@@ -462,6 +489,7 @@ local function draw_actions_panel(x, y, w, h)
   local total_h = #items * row_h
   local max_s   = math.max(0, total_h - h)
   gh_state.actions_scroll = math.max(0, math.min(gh_state.actions_scroll, max_s))
+  gh_state.actions_target_scroll = math.max(0, math.min(gh_state.actions_target_scroll or gh_state.actions_scroll, max_s))
 end
 
 local function draw_stat_card(x, y, w, h, label, value, color, sf, fh)
@@ -635,6 +663,7 @@ local function draw_insights_panel(x, y, w, h)
   local total_content = cy - (y - gh_state.insights_scroll) + pad
   local max_s = math.max(0, total_content - h)
   gh_state.insights_scroll = math.max(0, math.min(gh_state.insights_scroll, max_s))
+  gh_state.insights_target_scroll = math.max(0, math.min(gh_state.insights_target_scroll or gh_state.insights_scroll, max_s))
 end
 
 -- ─── Hook into TermView:draw ──────────────────────────────────────────────────
@@ -682,22 +711,15 @@ core.add_thread(function()
       end
       if self.tab_rects and #self.tab_rects > 0 then
         local last = self.tab_rects[#self.tab_rects]
-        tabs_end_x = math.max(tabs_end_x, last.x + last.w + 2*SCALE)
+        tabs_end_x = math.max(tabs_end_x, last.x + last.w + 6 * SCALE)
       end
-
-      -- Draw separator before extra tabs
-      local sep_x = tabs_end_x
-      renderer.draw_rect(math.floor(sep_x), y + 2*SCALE + 4*SCALE,
-                         math.ceil(SCALE), math.ceil(hdr_h - 8*SCALE),
-                         _COLOR_CACHE_3)
-      local cur_x = sep_x + 4*SCALE
 
       local extra_tabs = {
         {id=PANEL_INSIGHTS, label="Insights", icon=""},
         {id=PANEL_ACTIONS,  label="Actions",  icon=""},
       }
-      
-      -- Anchor from the rightmost buttons
+
+      -- Anchor from the rightmost buttons while guarding against left tab collision
       local right_edge = x + w - 80 * SCALE
       if self.right_btns and #self.right_btns > 0 then
         right_edge = self.right_btns[#self.right_btns].x
@@ -705,37 +727,46 @@ core.add_thread(function()
         right_edge = self.btn_rect.x
       end
       local cur_x = right_edge - 12 * SCALE
+      local leftmost_x = cur_x
 
       for _, tab in ipairs(extra_tabs) do
         local is_active = (gh_state.active_panel == tab.id)
         local icon_w = style.icon_font:get_width(tab.icon)
         local lbl_w = icon_w + sf:get_width(tab.label) + 14*SCALE
-        
+
+        if cur_x - lbl_w - 2*SCALE < tabs_end_x + 6*SCALE then
+          break
+        end
         cur_x = cur_x - lbl_w - 2*SCALE
-        
+        leftmost_x = cur_x
+
         local tab_fg = is_active and (style.mossy and style.mossy.terminal_text or style.text) or style.dim
-        
-        -- Draw active underline (no background box!)
+
         if is_active then
           local ac = style.accent or _COLOR_CACHE_8
           renderer.draw_rect(math.floor(cur_x), y + hdr_h - 2*SCALE, math.ceil(lbl_w), math.ceil(2*SCALE), ac)
         end
-        
-        -- Draw icon
+
         renderer.draw_text(style.icon_font, tab.icon,
           math.floor(cur_x + 5*SCALE),
           y + math.floor((hdr_h - style.icon_font:get_height())*0.5),
           tab_fg)
-          
-        -- Draw label
+
         renderer.draw_text(sf, tab.label,
           math.floor(cur_x + 5*SCALE + icon_w + 4*SCALE),
           y + math.floor((hdr_h - sf:get_height())*0.5),
           tab_fg)
-          
+
         table.insert(self._gh_extra_tab_rects, {
           x=cur_x, y=y, w=lbl_w, h=hdr_h, id=tab.id
         })
+      end
+
+      if #self._gh_extra_tab_rects > 0 then
+        local sep_x = leftmost_x - 6*SCALE
+        renderer.draw_rect(math.floor(sep_x), y + 6*SCALE,
+                           math.ceil(SCALE), math.ceil(hdr_h - 12*SCALE),
+                           _COLOR_CACHE_3)
       end
 
       -- If an extra panel is active, OVERDRAW the content area
@@ -815,7 +846,7 @@ core.add_thread(function()
 
             local sf = get_sf()
             local fh = math.floor(sf:get_height())
-            local row_h = math.floor(fh * 1.8 + 4*SCALE)
+            local row_h = get_actions_row_h(fh)
             local run_idx = math.floor((my + gh_state.actions_scroll - out_top) / row_h) + 1
             if run_idx >= 1 and run_idx <= #gh_state.actions_items then
             local run = gh_state.actions_items[run_idx]
@@ -946,7 +977,7 @@ core.add_thread(function()
             else
               local sf = get_sf()
               local fh = math.floor(sf:get_height())
-              local row_h = math.floor(fh * 1.8 + 4*SCALE)
+              local row_h = get_actions_row_h(fh)
               local run_idx = math.floor((my + gh_state.actions_scroll - out_top) / row_h) + 1
               if run_idx >= 1 and run_idx <= #gh_state.actions_items then
                 gh_state.actions_hover = run_idx
@@ -974,23 +1005,63 @@ core.add_thread(function()
       if orig_mouse_left then return orig_mouse_left(self) end
     end
 
-    -- Patch on_mouse_wheel
+    -- Patch on_mouse_wheel & update for smooth scroll
     local orig_wheel = TermClass.on_mouse_wheel
     TermClass.on_mouse_wheel = function(self, dy, ...)
       if gh_state.active_panel == PANEL_ACTIONS then
         if gh_state.run_details_id then
-          gh_state.run_details_scroll = math.max(0, (gh_state.run_details_scroll or 0) - dy * 30 * SCALE)
+          local base_s = gh_state.run_details_target_scroll or gh_state.run_details_scroll or 0
+          gh_state.run_details_target_scroll = math.max(0, base_s - dy * 45 * SCALE)
         else
-          gh_state.actions_scroll = math.max(0, gh_state.actions_scroll - dy * 30 * SCALE)
+          local base_s = gh_state.actions_target_scroll or gh_state.actions_scroll or 0
+          gh_state.actions_target_scroll = math.max(0, base_s - dy * 45 * SCALE)
         end
         core.redraw = true
         return true
       elseif gh_state.active_panel == PANEL_INSIGHTS then
-        gh_state.insights_scroll = math.max(0, gh_state.insights_scroll - dy * 30 * SCALE)
+        local base_s = gh_state.insights_target_scroll or gh_state.insights_scroll or 0
+        gh_state.insights_target_scroll = math.max(0, base_s - dy * 45 * SCALE)
         core.redraw = true
         return true
       end
       return orig_wheel and orig_wheel(self, dy, ...)
+    end
+
+    local orig_gh_update = TermClass.update
+    TermClass.update = function(self, ...)
+      if orig_gh_update then orig_gh_update(self, ...) end
+      if not gh_state.active_panel then return end
+      local dt = core.frame_delta or (1 / (config.fps or 60))
+      if gh_state.active_panel == PANEL_ACTIONS then
+        if gh_state.run_details_id then
+          local t = gh_state.run_details_target_scroll or 0
+          local c = gh_state.run_details_scroll or 0
+          if math.abs(t - c) > 0.3 then
+            gh_state.run_details_scroll = ui_smooth.lerp(c, t, 18, dt)
+            core.redraw = true
+          else
+            gh_state.run_details_scroll = t
+          end
+        else
+          local t = gh_state.actions_target_scroll or 0
+          local c = gh_state.actions_scroll or 0
+          if math.abs(t - c) > 0.3 then
+            gh_state.actions_scroll = ui_smooth.lerp(c, t, 18, dt)
+            core.redraw = true
+          else
+            gh_state.actions_scroll = t
+          end
+        end
+      elseif gh_state.active_panel == PANEL_INSIGHTS then
+        local t = gh_state.insights_target_scroll or 0
+        local c = gh_state.insights_scroll or 0
+        if math.abs(t - c) > 0.3 then
+          gh_state.insights_scroll = ui_smooth.lerp(c, t, 18, dt)
+          core.redraw = true
+        else
+          gh_state.insights_scroll = t
+        end
+      end
     end
   end
 
