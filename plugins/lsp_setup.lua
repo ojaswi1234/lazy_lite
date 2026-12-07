@@ -76,13 +76,15 @@ if lspconfig then
     core.log_quiet("[LSP Setup] 'gopls' not found on system. Go LSP will remain disabled until installed.")
   end
   
-  -- 3. Java (JDTLS): Restrict JVM Memory and provide dedicated data directory
-  local jdtls_bat = "C:\\Users\\ojasw\\.config\\lite-xl\\jdtls\\bin\\jdtls.bat"
+  -- 3. Java (JDTLS): Dynamically resolve per-user USERDIR paths cleanly
+  local jdtls_bin_name = (PLATFORM == "Windows") and "jdtls.bat" or "jdtls"
+  local jdtls_local = USERDIR .. PATHSEP .. "jdtls" .. PATHSEP .. "bin" .. PATHSEP .. jdtls_bin_name
+  local jdtls_data  = USERDIR .. PATHSEP .. "jdtls_data"
   local jdtls_cmd = nil
-  if util.file_exists(jdtls_bat) then
-    jdtls_cmd = { jdtls_bat, "-data", "C:\\Users\\ojasw\\.config\\lite-xl\\jdtls_data" }
+  if util.file_exists(jdtls_local) then
+    jdtls_cmd = { jdtls_local, "-data", jdtls_data }
   elseif util.command_exists("jdtls") then
-    jdtls_cmd = { "jdtls", "-data", "C:\\Users\\ojasw\\.config\\lite-xl\\jdtls_data" }
+    jdtls_cmd = { "jdtls", "-data", jdtls_data }
   end
 
   if jdtls_cmd then
@@ -117,12 +119,18 @@ if lspconfig then
     })
   end
   
-  -- 5. JS/TS (TSServer): Auto-resolve tsserver.js for reliable startup
+  -- 5. JS/TS (TSServer): Auto-resolve tsserver.js cleanly across Windows/macOS/Linux
   local tsserver_path = nil
+  local appdata_npm = os.getenv("APPDATA")
+  local npm_prefix = os.getenv("NPM_CONFIG_PREFIX")
+  local home_dir = HOME or os.getenv("USERPROFILE") or os.getenv("HOME")
   local ts_candidates = {
     core.project_dir and (core.project_dir .. "/node_modules/typescript/lib/tsserver.js"),
-    "C:/Users/ojasw/AppData/Roaming/npm/node_modules/eas-cli/node_modules/typescript/lib/tsserver.js",
-    "C:/Users/ojasw/AppData/Roaming/npm/node_modules/typescript/lib/tsserver.js"
+    npm_prefix and (npm_prefix .. "/node_modules/typescript/lib/tsserver.js"),
+    appdata_npm and (appdata_npm .. "/npm/node_modules/typescript/lib/tsserver.js"),
+    appdata_npm and (appdata_npm .. "/npm/node_modules/eas-cli/node_modules/typescript/lib/tsserver.js"),
+    home_dir and (home_dir .. "/.npm-global/lib/node_modules/typescript/lib/tsserver.js"),
+    "/usr/local/lib/node_modules/typescript/lib/tsserver.js",
   }
   for _, p in ipairs(ts_candidates) do
     if p and util.file_exists(p) then

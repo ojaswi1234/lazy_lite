@@ -756,11 +756,13 @@ if PLATFORM == "Windows" then
                 _G.podman_resource_warned = true
                 
                 local function update_wsl_mem(new_mem)
-                  local f = io.open("C:\\Users\\ojasw\\.wslconfig", "r")
+                  local win_home = HOME or os.getenv("USERPROFILE") or os.getenv("HOME") or ""
+                  local wslcfg = win_home .. "\\.wslconfig"
+                  local f = io.open(wslcfg, "r")
                   local content = f and f:read("*a") or ""
                   if f then f:close() end
                   content = content:gsub("memory=%d+GB", "memory=" .. new_mem)
-                  local fw = io.open("C:\\Users\\ojasw\\.wslconfig", "w")
+                  local fw = io.open(wslcfg, "w")
                   if fw then 
                     fw:write(content)
                     fw:close() 

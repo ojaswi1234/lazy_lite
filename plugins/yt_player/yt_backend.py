@@ -52,7 +52,9 @@ class YTPlayerBackend:
                 
             output = ""
             if provider == "groq":
-                key_path = r"C:\Users\ojasw\.config\lite-xl\scripts\ai_api_keys.json"
+                key_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "ai_api_keys.json"))
+                if not os.path.exists(key_path):
+                    key_path = os.path.join(os.path.expanduser("~"), ".config", "lite-xl", "scripts", "ai_api_keys.json")
                 api_key = None
                 if os.path.exists(key_path):
                     with open(key_path, 'r') as f:

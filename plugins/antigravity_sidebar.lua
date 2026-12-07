@@ -2744,7 +2744,7 @@ end
 
 function AGView:_build_agy_usage_text()
   local lines = {}
-  table.insert(lines, "  Account: ojaswideep2020@gmail.com\n")
+  table.insert(lines, "  Account: Antigravity CLI Session\n")
   
   local gemini = {}
   local claude = {}

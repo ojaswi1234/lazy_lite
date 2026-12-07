@@ -71,13 +71,39 @@ function Safe-Download {
     }
 }
 
-# Handle piped in-memory execution (clone repo if running directly from irm | iex)
+function Refresh-EnvPath {
+    $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath    = [Environment]::GetEnvironmentVariable("Path", "User")
+    $env:Path    = ($machinePath, $userPath | Where-Object { $_ }) -join ";"
+}
+
+# Handle piped in-memory execution (clone repo or download zip if running directly from irm | iex)
 if (-not (Test-Path -LiteralPath "$srcDir\plugins")) {
     $tempCloneDir = "$env:TEMP\lazylite-bootstrap-$([System.Guid]::NewGuid().ToString().Substring(0,8))"
     Write-Host "[*] Fetching LazyLite setup bundle from GitHub..." -ForegroundColor Cyan
     $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+    if (-not $gitCmd) {
+        $wg = Get-Command "winget" -ErrorAction SilentlyContinue
+        if ($wg) {
+            Write-Host "[*] Installing Git automatically..." -ForegroundColor Cyan
+            try { winget install -e --id Git.Git --accept-source-agreements --accept-package-agreements --silent | Out-Null; Refresh-EnvPath } catch {}
+            $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+        }
+    }
     if ($gitCmd) {
         & git clone --depth 1 https://github.com/ojaswi1234/lazy_lite.git $tempCloneDir 2>$null | Out-Null
+    }
+    if (-not (Test-Path -LiteralPath "$tempCloneDir\plugins")) {
+        $zipPath = "$env:TEMP\lazylite-main.zip"
+        if (Safe-Download "https://github.com/ojaswi1234/lazy_lite/archive/refs/heads/main.zip" $zipPath "LazyLite Archive") {
+            try {
+                Expand-Archive -LiteralPath $zipPath -DestinationPath "$tempCloneDir-zip" -Force
+                $extracted = Get-ChildItem -LiteralPath "$tempCloneDir-zip" -Directory | Select-Object -First 1
+                if ($extracted -and (Test-Path -LiteralPath "$($extracted.FullName)\plugins")) {
+                    $tempCloneDir = $extracted.FullName
+                }
+            } catch {}
+        }
     }
     if (Test-Path -LiteralPath "$tempCloneDir\plugins") {
         $srcDir = $tempCloneDir
@@ -114,6 +140,7 @@ if (-not $SkipLiteXl) {
                 if ($dlOk -and (Test-Path -LiteralPath $installer)) {
                     Write-Host "Running Lite-XL installer..."
                     Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+                    Refresh-EnvPath
                 } else {
                     Write-Host "WARNING: Could not download installer. Placing configuration in $configDir." -ForegroundColor Yellow
                 }
@@ -132,6 +159,7 @@ if (-not $ghCmd) {
         Write-Host "GitHub CLI (gh) not found. Installing via winget..."
         try {
             winget install --id GitHub.cli --accept-source-agreements --accept-package-agreements --silent
+            Refresh-EnvPath
         } catch {}
     }
 }
@@ -204,30 +232,62 @@ if (-not $Unattended -and -not $SkipMongo) {
 
 $wingetAvailable = [bool](Get-Command "winget" -ErrorAction SilentlyContinue)
 
-# Real Python Runtime Check (Avoids Windows Store Alias)
+# Real Python Runtime Check (Avoids Windows Store Alias + Auto-Installs via winget if needed)
 $realPython = $false
 $pyExe = "python"
 $pyPreArgs = @()
-foreach ($cand in @(
-    @{ exe = "python";  pre = @() },
-    @{ exe = "python3"; pre = @() },
-    @{ exe = "py";      pre = @("-3") }
-)) {
-    try {
-        $pyTest = & $cand.exe @($cand.pre + @("-c", "import sys; print(sys.version_info[0])")) 2>$null
-        if ($pyTest -match "3") {
-            $realPython = $true
-            $pyExe = $cand.exe
-            $pyPreArgs = $cand.pre
-            break
-        }
-    } catch {}
+
+function Find-RealPython {
+    $cands = @(
+        @{ exe = "python";  pre = @() },
+        @{ exe = "python3"; pre = @() },
+        @{ exe = "py";      pre = @("-3") },
+        @{ exe = "C:\Python314\python.exe"; pre = @() },
+        @{ exe = "C:\Python313\python.exe"; pre = @() },
+        @{ exe = "C:\Python312\python.exe"; pre = @() },
+        @{ exe = "C:\Python311\python.exe"; pre = @() },
+        @{ exe = "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe"; pre = @() },
+        @{ exe = "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"; pre = @() },
+        @{ exe = "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe"; pre = @() }
+    )
+    foreach ($cand in $cands) {
+        try {
+            $cmdPath = Get-Command $cand.exe -ErrorAction SilentlyContinue
+            if (-not $cmdPath -and -not (Test-Path -LiteralPath $cand.exe)) { continue }
+            if ($cmdPath -and $cmdPath.Source -match "WindowsApps") { continue }
+            $pyTest = & $cand.exe @($cand.pre + @("-c", "import sys; print(sys.version_info[0])")) 2>$null
+            if ($pyTest -match "3") {
+                return @{ found = $true; exe = $cand.exe; pre = $cand.pre }
+            }
+        } catch {}
+    }
+    return @{ found = $false; exe = "python"; pre = @() }
 }
+
+$pyRes = Find-RealPython
+if (-not $pyRes.found -and $wingetAvailable) {
+    $installPy = "Y"
+    if (-not $Unattended) {
+        $installPy = Read-Host "Python 3 not detected. Install Python 3.12 automatically via winget? (Y/N) [default: Y]"
+        if ([string]::IsNullOrWhiteSpace($installPy)) { $installPy = "Y" }
+    }
+    if ($installPy -match "^[yY]") {
+        Write-Host "[*] Installing Python 3.12 via winget..." -ForegroundColor Cyan
+        try {
+            winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements --silent | Out-Null
+            Refresh-EnvPath
+            $pyRes = Find-RealPython
+        } catch {}
+    }
+}
+$realPython = $pyRes.found
+$pyExe = $pyRes.exe
+$pyPreArgs = $pyRes.pre
 
 if ($setupLeetcode) {
     if ($realPython) {
         Write-Host "Installing required Python dependencies for LeetCode API & ML engine..."
-        try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "--quiet")) 2>$null } catch {}
+        try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
     }
 }
 
@@ -243,6 +303,7 @@ if ($setupMongo) {
         Write-Host "Installing official MongoDB Shell (mongosh) via winget..." -ForegroundColor Cyan
         try {
             winget install -e --id MongoDB.mongosh --accept-source-agreements --accept-package-agreements --silent
+            Refresh-EnvPath
             $mongoshCheck = Get-Command "mongosh" -ErrorAction SilentlyContinue
             if ($mongoshCheck) { $mongoshInstalled = $true }
         } catch {}
@@ -269,14 +330,16 @@ if ($setupMongo) {
     }
 
     if ($realPython) {
-        try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "pymongo", "--quiet")) 2>$null } catch {}
+        try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "pymongo", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
     }
 }
 
 if ($realPython) {
-    Write-Host "Installing Core AI, Memory Tree & Voice Dependencies (LangGraph, SQLite Checkpoint, MCP, etc.)..." -ForegroundColor Cyan
-    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "pypdfium2", "pypdf", "Pillow", "pyfiglet", "numpy", "sounddevice", "onnxruntime", "--quiet")) 2>$null } catch {}
-    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "langchain-core", "langchain-google-genai", "langchain-groq", "langchain-openai", "langchain-anthropic", "langgraph", "langgraph-checkpoint-sqlite", "groq", "openai", "anthropic", "mcp", "langchain-mcp-adapters", "graphifyy", "duckduckgo-search", "psutil", "google-genai", "--quiet")) 2>$null } catch {}
+    Write-Host "Installing Core AI, Memory Tree, YouTube & Voice Dependencies..." -ForegroundColor Cyan
+    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "pypdfium2", "pypdf", "Pillow", "pyfiglet", "numpy", "sounddevice", "onnxruntime", "yt-dlp", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
+    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "langchain-core", "langchain-google-genai", "langchain-groq", "langchain-openai", "langchain-anthropic", "langgraph", "langgraph-checkpoint-sqlite", "groq", "openai", "anthropic", "mcp", "langchain-mcp-adapters", "graphifyy", "duckduckgo-search", "psutil", "google-genai", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
+} else {
+    Write-Host "[!] Notice: System Python 3 not found. Bundled runtime will be used where possible; install Python 3 for full AI/PDF/LeetCode features." -ForegroundColor Yellow
 }
 
 Animate-Progress "Installing Lite-XL Mossy Configuration & Plugins..."
@@ -296,11 +359,22 @@ foreach ($d in $dirsToCreate) {
     }
 }
 
-# Copy all plugins (lua, json, py, exe) with -LiteralPath protection
+# Copy all runtime plugins (.lua, .json, .exe, and referenced .py helpers) cleanly
+$devPyScratch = @(
+    "add_tool_args.py", "add_tool_logic.py", "draft.py", "expand_mcp_db.py",
+    "fix_btns.py", "fix_diff.py", "fix_diff2.py", "fix_diff3.py", "fix_diff4.py",
+    "fix_final.py", "fix_indent.py", "fix_install.py", "fix_out_file.py",
+    "fix_py_installed.py", "fix_py_payload.py", "fix_stream.py", "fix_syntax.py",
+    "fix_title.py", "migrate_mcp2.py", "migrate_mcp_async.py", "migrate_nodes.py",
+    "replace_funcs.py", "replace_mcp.py", "replace_mcp2.py", "restore_marketplace_full.py",
+    "scratch_replace.py", "update_tool_env.py", "update_tools.py"
+)
 if (Test-Path -LiteralPath "$srcDir\plugins") {
     Get-ChildItem -LiteralPath "$srcDir\plugins" | ForEach-Object {
         if ($_.PSIsContainer) {
             # Subdirectories handled below
+        } elseif ($devPyScratch -contains $_.Name) {
+            # Skip internal dev scratch scripts
         } elseif (($_.Name -eq "leetcode.lua" -or $_.Name -eq "leetcode_assessment.lua" -or $_.Name -eq "company_tags.json" -or $_.Name -eq "problem_tags.json" -or $_.Name -eq "company_scores.json") -and -not $setupLeetcode) {
             # skip
         } elseif ($_.Name -eq "mongodb_explorer.lua" -and -not $setupMongo) {
@@ -309,6 +383,14 @@ if (Test-Path -LiteralPath "$srcDir\plugins") {
             Copy-Item -LiteralPath $_.FullName -Destination "$configDir\plugins\" -Force
         }
     }
+}
+
+# Copy core overrides (e.g., core/rootview.lua)
+if (Test-Path -LiteralPath "$srcDir\core") {
+    if (-not (Test-Path -LiteralPath "$configDir\core")) {
+        New-Item -ItemType Directory -Force -Path "$configDir\core" | Out-Null
+    }
+    Copy-Item -LiteralPath "$srcDir\core\*" -Destination "$configDir\core\" -Recurse -Force
 }
 
 # Copy color schemes
@@ -433,6 +515,15 @@ config.ai_sidebar.active_tool = "cloud_api"
     Add-Content -LiteralPath $initFile -Value $apiFallbackCode -Encoding utf8
     Write-Host "[+] Configured AI Sidebar to default to API Mode (cloud_api)." -ForegroundColor Green
 }
+Write-Host ""
+Write-Host ""
+Write-Host "=== Setup Verification Summary ===" -ForegroundColor Cyan
+$liteOk = [bool](Get-Command "lite-xl" -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath "$env:ProgramFiles\Lite XL\lite-xl.exe") -or (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Lite XL\lite-xl.exe") -or (Test-Path -LiteralPath "$env:LOCALAPPDATA\Programs\Lite XL\lite-xl.exe")
+$plugCount = (Get-ChildItem -LiteralPath "$configDir\plugins" -Filter "*.lua" -ErrorAction SilentlyContinue | Measure-Object).Count
+Write-Host ("  Lite-XL binary : " + $(if ($liteOk) { "OK" } else { "NOT FOUND (install Lite XL v2.1.8+)" })) -ForegroundColor $(if ($liteOk) { "Green" } else { "Yellow" })
+Write-Host ("  Python 3       : " + $(if ($realPython) { "OK ($pyExe)" } else { "MISSING (optional for AI/PDF/LeetCode)" })) -ForegroundColor $(if ($realPython) { "Green" } else { "Yellow" })
+Write-Host ("  Plugins synced : $plugCount Lua plugins in $configDir\plugins") -ForegroundColor Green
+Write-Host ("  Init config    : " + $(if (Test-Path -LiteralPath $initFile) { "OK ($initFile)" } else { "MISSING" })) -ForegroundColor $(if (Test-Path -LiteralPath $initFile) { "Green" } else { "Yellow" })
 Write-Host ""
 Write-Host "==================================================================" -ForegroundColor Green
 Write-Host "  Installation complete! Restart Lite-XL to enjoy LazyLite." -ForegroundColor Green

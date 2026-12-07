@@ -442,11 +442,12 @@ lspconfig.vscode_html_ls = add_lsp {
 --- __Status__: Works
 --- __Site__: https://github.com/eclipse/eclipse.jdt.ls
 --- __Installation__: https://github.com/eclipse-jdtls/eclipse.jdt.ls?tab=readme-ov-file#installation
+local jdtls_bin = USERDIR .. PATHSEP .. "jdtls" .. PATHSEP .. "bin" .. PATHSEP .. ((PLATFORM == "Windows") and "jdtls.bat" or "jdtls")
 lspconfig.jdtls = add_lsp {
   name = "jdtls",
   language = "java",
   file_patterns = { "%.java$" },
-  command = { "C:\\Users\\ojasw\\.config\\lite-xl\\jdtls\\bin\\jdtls.bat" },
+  command = { util.file_exists(jdtls_bin) and jdtls_bin or "jdtls" },
   verbose = false
 }
 
@@ -898,10 +899,15 @@ lspconfig.taplo = add_lsp {
 --- __Site__: https://github.com/typescript-language-server/typescript-language-server
 --- __Installation__: https://github.com/typescript-language-server/typescript-language-server?tab=readme-ov-file#installing
 local default_ts_init = {}
+local _appdata = os.getenv("APPDATA")
+local _npm_prefix = os.getenv("NPM_CONFIG_PREFIX")
+local _home = HOME or os.getenv("USERPROFILE") or os.getenv("HOME")
 local default_ts_candidates = {
   core.project_dir and (core.project_dir .. "/node_modules/typescript/lib/tsserver.js"),
-  "C:/Users/ojasw/AppData/Roaming/npm/node_modules/eas-cli/node_modules/typescript/lib/tsserver.js",
-  "C:/Users/ojasw/AppData/Roaming/npm/node_modules/typescript/lib/tsserver.js"
+  _npm_prefix and (_npm_prefix .. "/node_modules/typescript/lib/tsserver.js"),
+  _appdata and (_appdata .. "/npm/node_modules/typescript/lib/tsserver.js"),
+  _appdata and (_appdata .. "/npm/node_modules/eas-cli/node_modules/typescript/lib/tsserver.js"),
+  _home and (_home .. "/.npm-global/lib/node_modules/typescript/lib/tsserver.js"),
 }
 for _, p in ipairs(default_ts_candidates) do
   if p and util.file_exists(p) then

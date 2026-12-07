@@ -149,8 +149,8 @@ if %errorlevel% equ 0 (
     if /i "!SETUP_MONGO!"=="y" (
         python -m pip install pymongo --quiet >nul 2>nul
     )
-    echo Installing Core AI, Memory Tree & Voice Dependencies (LangGraph, SQLite Checkpoint, MCP, etc.)...
-    python -m pip install requests pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime --quiet >nul 2>nul
+    echo Installing Core AI, Memory Tree, YouTube ^& Voice Dependencies...
+    python -m pip install requests pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp --quiet >nul 2>nul
     python -m pip install langchain-core langchain-google-genai langchain-groq langchain-openai langchain-anthropic langgraph langgraph-checkpoint-sqlite groq openai anthropic mcp langchain-mcp-adapters graphifyy duckduckgo-search psutil google-genai --quiet >nul 2>nul
 )
 
@@ -186,7 +186,8 @@ if not exist "%CONFIG_DIR%\scripts" mkdir "%CONFIG_DIR%\scripts" >nul 2>nul
 if not exist "%CONFIG_DIR%\attachments" mkdir "%CONFIG_DIR%\attachments" >nul 2>nul
 if not exist "%CONFIG_DIR%\libraries" mkdir "%CONFIG_DIR%\libraries" >nul 2>nul
 
-:: Copy libraries
+:: Copy core overrides & libraries
+if exist "%SRC_DIR%core\" xcopy /y /e /q "%SRC_DIR%core\*" "%CONFIG_DIR%\core\" >nul 2>nul
 if exist "%SRC_DIR%libraries\" xcopy /y /e /q "%SRC_DIR%libraries\*" "%CONFIG_DIR%\libraries\" >nul 2>nul
 
 :: Copy all plugin files (.lua, .json, .py, .exe)

@@ -272,10 +272,10 @@ if command -v python3 &> /dev/null; then
     python3 -m pip install requests langchain-core langchain-google-genai langchain-groq langchain-openai langchain-anthropic langgraph langgraph-checkpoint-sqlite groq openai anthropic mcp langchain-mcp-adapters graphifyy duckduckgo-search psutil google-genai --user --quiet 2>/dev/null || \
     python3 -m pip install requests langchain-core langchain-google-genai langchain-groq langchain-openai langchain-anthropic langgraph langgraph-checkpoint-sqlite groq openai anthropic mcp langchain-mcp-adapters graphifyy duckduckgo-search psutil google-genai --quiet 2>/dev/null || true
     
-    echo "Installing PDF, UI Splash & Audio Dependencies..."
-    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime --break-system-packages --quiet 2>/dev/null || \
-    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime --user --quiet 2>/dev/null || \
-    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime --quiet 2>/dev/null || true
+    echo "Installing PDF, UI Splash, YouTube & Audio Dependencies..."
+    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp --break-system-packages --quiet 2>/dev/null || \
+    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp --user --quiet 2>/dev/null || \
+    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp --quiet 2>/dev/null || true
 fi
 
 # 3.5. LeetCode & Assessment Suite Dependencies
@@ -331,16 +331,26 @@ animate_progress "Installing Lite-XL Mossy Configuration & Plugins..."
 # Create target directories
 mkdir -p "$CONFIG_DIR/plugins" "$CONFIG_DIR/colors" "$CONFIG_DIR/scripts" "$CONFIG_DIR/fonts" "$CONFIG_DIR/attachments" "$CONFIG_DIR/libraries"
 
+# Copy core overrides
+if [ -d "$SRC_DIR/core" ]; then
+    mkdir -p "$CONFIG_DIR/core"
+    cp -rf "$SRC_DIR"/core/* "$CONFIG_DIR/core/" 2>/dev/null || true
+fi
+
 # Copy libraries
 if [ -d "$SRC_DIR/libraries" ]; then
     cp -rf "$SRC_DIR"/libraries/* "$CONFIG_DIR/libraries/" 2>/dev/null || true
 fi
 
-# Copy main plugins (.lua, .json, .py, .exe)
+# Copy main plugins (.lua, .json, .py, .exe), skipping internal dev scratch scripts
 if [ -d "$SRC_DIR/plugins" ]; then
     for plugin in "$SRC_DIR"/plugins/*; do
         [ -f "$plugin" ] || continue
         plugin_name=$(basename "$plugin")
+        case "$plugin_name" in
+            fix_*.py|migrate_*.py|add_tool_*.py|draft.py|expand_mcp_db.py|replace_*.py|restore_marketplace_full.py|scratch_replace.py|update_*.py)
+                continue ;;
+        esac
         if { [ "$plugin_name" = "leetcode.lua" ] || [ "$plugin_name" = "leetcode_assessment.lua" ] || [ "$plugin_name" = "company_tags.json" ] || [ "$plugin_name" = "problem_tags.json" ] || [ "$plugin_name" = "company_scores.json" ]; } && [ "$INSTALL_LEETCODE" = false ]; then continue; fi
         if [ "$plugin_name" = "mongodb_explorer.lua" ] && [ "$INSTALL_MONGO" = false ]; then continue; fi
         cp -f "$plugin" "$CONFIG_DIR/plugins/"

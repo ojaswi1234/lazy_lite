@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -72,11 +73,55 @@ type YTInfo struct {
 }
 
 const (
-	ffmpegExe   = `C:\Users\ojasw\.spci\bin\ffmpeg.exe`
-	vlcExe      = `C:\Program Files\VideoLAN\VLC\vlc.exe`
-	apiKeysPath = `C:\Users\ojasw\.config\lite-xl\scripts\ai_api_keys.json`
-	vlcPort     = "9090"
+	vlcPort = "9090"
 )
+
+func resolveVlcExe() string {
+	if p, err := exec.LookPath("vlc"); err == nil && p != "" {
+		return p
+	}
+	candidates := []string{
+		filepath.Join(os.Getenv("ProgramFiles"), "VideoLAN", "VLC", "vlc.exe"),
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), "VideoLAN", "VLC", "vlc.exe"),
+		"/Applications/VLC.app/Contents/MacOS/VLC",
+	}
+	for _, c := range candidates {
+		if c != "" {
+			if _, err := os.Stat(c); err == nil {
+				return c
+			}
+		}
+	}
+	return "vlc"
+}
+
+func resolveApiKeysPath() string {
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "..", "scripts", "ai_api_keys.json"))
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".config", "lite-xl", "scripts", "ai_api_keys.json")
+	}
+	return "ai_api_keys.json"
+}
+
+func resolvePythonExe() string {
+	if exe, err := os.Executable(); err == nil {
+		bundled := filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "python_runtime", "python.exe"))
+		if _, err := os.Stat(bundled); err == nil {
+			return bundled
+		}
+	}
+	for _, name := range []string{"python", "python3"} {
+		if p, err := exec.LookPath(name); err == nil && !strings.Contains(strings.ToLower(p), "windowsapps") {
+			return p
+		}
+	}
+	return "python"
+}
 
 var (
 	sendMu sync.Mutex
@@ -136,7 +181,7 @@ func hideCmd(cmd *exec.Cmd) *exec.Cmd {
 func sendErr(msg string)  { send(Event{"event": "error", "message": msg}) }
 
 func ytdlp(ctx context.Context, args ...string) *exec.Cmd {
-	return hideCmd(exec.CommandContext(ctx, "python", append([]string{"-m", "yt_dlp", "--no-warnings", "--quiet", "--extractor-args", "youtube:player_client=mweb,default"}, args...)...))
+	return hideCmd(exec.CommandContext(ctx, resolvePythonExe(), append([]string{"-m", "yt_dlp", "--no-warnings", "--quiet", "--extractor-args", "youtube:player_client=mweb,default"}, args...)...))
 }
 
 func extractInfo(ctx context.Context, url string) (*YTInfo, error) {
@@ -625,7 +670,7 @@ func (b *Backend) OpenVideo(videoID string, language string, sponsorBlock bool) 
 	b.vlcHTTP("pl_stop")
 	b.mu.Lock(); b.activeVlcPort = prevPort; b.mu.Unlock()
 
-	vlcGUI := hideCmd(exec.Command(vlcExe, vlcArgs...))
+	vlcGUI := hideCmd(exec.Command(resolveVlcExe(), vlcArgs...))
 	if err := vlcGUI.Start(); err != nil {
 		sendErr("VLC GUI: " + err.Error())
 		return
@@ -641,7 +686,7 @@ func (b *Backend) OpenVideo(videoID string, language string, sponsorBlock bool) 
 }
 
 func readAPIKey() string {
-	data, _ := os.ReadFile(apiKeysPath)
+	data, _ := os.ReadFile(resolveApiKeysPath())
 	var keys map[string]string
 	json.Unmarshal(data, &keys)
 	return keys["groq"]
@@ -849,7 +894,7 @@ func main() {
 	defer bk.cancel()
 
 	// Start headless VLC with HTTP interface (will be restarted on Play)
-	vlcProc := hideCmd(exec.Command(vlcExe,
+	vlcProc := hideCmd(exec.Command(resolveVlcExe(),
 		"--intf", "http",
 		"--http-host", "127.0.0.1",
 		"--http-port", vlcPort,
