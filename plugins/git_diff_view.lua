@@ -19,7 +19,9 @@ local GitDiffView = DocView:extend()
 
 function GitDiffView:new(diff_text, filename)
   local doc = Doc()
-  local orig_name = filename:match("^(.+) %(Diff%)$") or filename
+  local orig_name = filename:match("^(.+) %(Diff%)$")
+    or filename:match("^(.+) %(Current vs Incoming%)$")
+    or filename
   doc.filename = nil
   pcall(function()
     local syntax = require "core.syntax"

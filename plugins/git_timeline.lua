@@ -1,115 +1,67 @@
 -- mod-version:3
-local core = require "core"
-local config = require "core.config"
+-- Full Git Source Control, Upstream/Downstream Sync, Commit Graph, Branches/Remotes,
+-- and GitHub Issues & PRs panel for Lite XL.
 
--- [AUTO-GENERATED CACHED COLORS FOR GC OPTIMIZATION]
-local _COLOR_CACHE_0 = {255, 100, 100}
-local _COLOR_CACHE_1 = {210,  90, 220}
-local _COLOR_CACHE_2 = {255, 170,  50}
-local _COLOR_CACHE_3 = { 80, 210, 210}
-local _COLOR_CACHE_4 = {255, 215,  80}
-local _COLOR_CACHE_5 = {180,  80,  80, 255}
-local _COLOR_CACHE_6 = {255,255,255,20}
-local _COLOR_CACHE_7 = {255, 100, 100, 255}
-local _COLOR_CACHE_8 = {100, 180, 255}
-local _COLOR_CACHE_9 = {150, 100, 220, 255}
-local _COLOR_CACHE_10 = {0, 0, 0}
-local _COLOR_CACHE_11 = {255,255,255,15}
-local _COLOR_CACHE_12 = {100, 180, 255, 255}
-local _COLOR_CACHE_13 = {220,80,80,255}
-local _COLOR_CACHE_14 = {255, 255, 255, 255}
-local _COLOR_CACHE_15 = {255, 255, 255, 10}
-local _COLOR_CACHE_16 = {100, 220, 100}
-local _COLOR_CACHE_17 = {100, 210, 100, 255}
-local command = require "core.command"
-local style = require "core.style"
-local View = require "core.view"
-local process = require "process"
+local core     = require "core"
+local common   = require "core.common"
+local command  = require "core.command"
+local style    = require "core.style"
+local View     = require "core.view"
 local treeview = require "plugins.treeview"
+local git_core = require "libraries.git_core"
 
-local GitTimelineView = View:extend()
-
--- ─── Helpers ──────────────────────────────────────────────────────────────────
-
-local function split_ws(str)
-  local result = {}
-  for word in str:gmatch("%S+") do
-    table.insert(result, word)
-  end
-  return result
-end
-
--- Try to load a smaller font (85% of code_font size) for VS Code-like density.
--- Falls back gracefully to style.code_font if font loading isn't supported.
-local function make_small_font()
-  local ok, result = pcall(function()
-    -- renderer.font.load is available in Lite XL 2.1+
-    -- get_path() and get_size() are available on font objects
-    local base = style.code_font
-    local path = base:get_path()
-    local size = math.floor(base:get_size() * 0.82)
-    size = math.max(size, 8)
-    return renderer.font.load(path, size, {antialiasing="subpixel", hinting="slight"})
-  end)
-  if ok and result then return result end
-  return style.code_font  -- graceful fallback
-end
-
--- ─── Configuration ────────────────────────────────────────────────────────────
-
-local config = {
-  max_commits    = 100,
-  col_w          = 16,   -- graph column width (pre-scale)  — narrow like VS Code
-  node_size      = 4,    -- commit node radius (pre-scale)
-  line_thickness = 2,    -- branch line width (pre-scale)
-  margin_left    = 6,    -- left margin (pre-scale)
-  margin_right   = 6,    -- right margin (pre-scale)
-  margin_top     = 4,    -- top margin inside content area (pre-scale)
-  pad_h          = 6,    -- horizontal gap between elements (pre-scale)
-  pad_v          = 1,    -- vertical padding (very tight, like VS Code)
-  row_extra_px   = 4,    -- extra px above/below text per row (pre-scale)
-  max_columns    = 8,    -- hard cap on graph columns
-  date_min_w     = 60,   -- minimum width reserved for date column (pre-scale)
-  author_min_w   = 60,   -- minimum width reserved for author column (pre-scale)
-  branch_colors  = {
-    _COLOR_CACHE_8,  -- blue  (main/master)
-    _COLOR_CACHE_16,  -- green
-    _COLOR_CACHE_2,  -- orange
-    _COLOR_CACHE_1,  -- purple
-    _COLOR_CACHE_0,  -- red
-    _COLOR_CACHE_3,  -- cyan
-    _COLOR_CACHE_4,  -- yellow
-  },
+-- Read-only cached color palette (never mutate these tables!)
+local C = {
+  red       = { 240, 100, 100, 255 },
+  red_bg    = { 220,  75,  75,  45 },
+  purple    = { 175, 130, 245, 255 },
+  purple_bg = { 160, 110, 235,  42 },
+  orange    = { 245, 175,  65, 255 },
+  orange_bg = { 235, 155,  50,  45 },
+  cyan      = {  80, 205, 215, 255 },
+  yellow    = { 245, 210,  75, 255 },
+  blue      = {  95, 175, 255, 255 },
+  blue_bg   = {  75, 145, 235,  45 },
+  green     = {  85, 210, 130, 255 },
+  green_bg  = {  65, 185, 105,  45 },
+  muted     = { 160, 168, 182, 255 },
+  white     = { 255, 255, 255, 255 },
+  row_hover = { 255, 255, 255,  14 },
+  row_div   = { 255, 255, 255,  22 },
+  pill_bg   = { 255, 255, 255,  18 },
+  pill_hov  = { 255, 255, 255,  36 },
+  black     = {   0,   0,   0, 255 },
 }
 
--- ─── Constructor ──────────────────────────────────────────────────────────────
+local BRANCH_COLORS = {
+  C.blue, C.green, C.orange, C.purple, C.red, C.cyan, C.yellow,
+}
 
+local function split_ws(str)
+  local res = {}
+  for w in str:gmatch("%S+") do res[#res + 1] = w end
+  return res
+end
 
-local function small_font()
+local function make_small_font()
   local emoji_font = nil
   pcall(function()
-    local sz = math.max(8, math.floor(style.code_font:get_size() * 0.82))
+    local sz = math.max(9, math.floor(style.code_font:get_size() * 0.84))
     local candidates = {}
     if PLATFORM == "Windows" then
       local windir = os.getenv("WINDIR") or "C:\\Windows"
-      table.insert(candidates, windir .. "\\Fonts\\seguiemj.ttf")
-      table.insert(candidates, windir .. "\\Fonts\\seguisym.ttf")
-      table.insert(candidates, windir .. "\\Fonts\\arialuni.ttf")
-      table.insert(candidates, USERDIR .. "/fonts/NotoEmoji-Regular.ttf")
-      table.insert(candidates, USERDIR .. "/fonts/NotoColorEmoji.ttf")
+      candidates = {
+        windir .. "\\Fonts\\seguisym.ttf",
+        windir .. "\\Fonts\\seguiemj.ttf",
+        windir .. "\\Fonts\\arialuni.ttf",
+      }
     else
-      table.insert(candidates, USERDIR .. "/fonts/NotoEmoji-Regular.ttf")
-      for _, p in ipairs({
-        "/System/Library/Fonts/Apple Color Emoji.ttc",
-        "/Library/Fonts/Apple Color Emoji.ttc",
-        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
-        "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
+      candidates = {
         "/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf",
-      }) do table.insert(candidates, p) end
-      table.insert(candidates, USERDIR .. "/fonts/NotoColorEmoji.ttf")
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        USERDIR .. "/fonts/NotoEmoji-Regular.ttf",
+      }
     end
-
     local loaded = {}
     for _, path in ipairs(candidates) do
       local f = io.open(path, "rb")
@@ -117,29 +69,22 @@ local function small_font()
         f:close()
         local ok, fnt = pcall(renderer.font.load, path, sz)
         if ok and fnt then
-          table.insert(loaded, fnt)
-          if PLATFORM == "Windows" and #loaded >= 2 then break
-          elseif PLATFORM ~= "Windows" and #loaded >= 1 then break end
+          loaded[#loaded + 1] = fnt
+          if #loaded >= 2 then break end
         end
       end
     end
-
-    if #loaded > 1 then
-      local ok, grp = pcall(renderer.font.group, loaded)
-      emoji_font = (ok and grp) or loaded[1]
-    elseif #loaded == 1 then
-      emoji_font = loaded[1]
-    end
+    if #loaded > 0 then emoji_font = loaded end
   end)
 
   local ok, f = pcall(function()
-    local primary = renderer.font.load(
-      style.code_font:get_path(),
-      math.max(8, math.floor(style.code_font:get_size() * 0.82)),
-      {antialiasing="subpixel", hinting="slight"}
-    )
+    local sz = math.max(9, math.floor(style.code_font:get_size() * 0.84))
+    local primary = renderer.font.load(style.code_font:get_path(), sz, { antialiasing = "subpixel", hinting = "slight" })
     if emoji_font then
-      return renderer.font.group({primary, emoji_font})
+      local list = { primary }
+      for _, ef in ipairs(emoji_font) do list[#list + 1] = ef end
+      local ok_grp, grp = pcall(renderer.font.group, list)
+      if ok_grp and grp then return grp end
     end
     return primary
   end)
@@ -151,149 +96,141 @@ local function time_ago(iso)
   return iso:match("^(%d+%-%d+%-%d+)") or iso
 end
 
+local function truncate_text(font, txt, max_w)
+  if not txt or txt == "" or max_w <= 12 * SCALE then return "" end
+  if font:get_width(txt) <= max_w then return txt end
+  local dots = "..."
+  local budget = max_w - font:get_width(dots)
+  if budget <= 0 then return "" end
+  local s = txt
+  while #s > 0 and font:get_width(s) > budget do
+    s = s:sub(1, -2)
+  end
+  return s ~= "" and (s .. dots) or ""
+end
+
 local function status_color(state)
   state = (state or ""):lower()
-  if state == "open"   then return _COLOR_CACHE_17 end
-  if state == "closed" then return _COLOR_CACHE_5 end
-  if state == "merged" then return _COLOR_CACHE_9 end
+  if state == "open"   then return C.green  end
+  if state == "closed" then return C.red    end
+  if state == "merged" then return C.purple end
   return style.text
 end
 
-local function parse_json_array(text)
-  local items = {}
-  local depth, start = 0, nil
-  for i = 1, #text do
-    local c = text:byte(i)
-    if c == 123 then
-      depth = depth + 1
-      if depth == 1 then start = i end
-    elseif c == 125 then
-      depth = depth - 1
-      if depth == 0 and start then
-        local obj_str = text:sub(start, i)
-        local item = {}
-        for k, v in obj_str:gmatch('"([^"]+)"%s*:%s*"([^"]*)"') do item[k] = v end
-        for k, v in obj_str:gmatch('"([^"]+)"%s*:%s*(-?%d+)') do if not item[k] then item[k] = tonumber(v) end end
-        for k in obj_str:gmatch('"([^"]+)"%s*:%s*null') do if not item[k] then item[k] = nil end end
-        if next(item) then table.insert(items, item) end
-        start = nil
-      end
-    end
+local function open_url(url)
+  if not url or url == "" then return end
+  if PLATFORM == "Windows" then
+    system.exec('start "" "' .. url:gsub('"', "") .. '"')
+  elseif PLATFORM == "Mac OS X" then
+    system.exec("open " .. string.format("%q", url))
+  else
+    system.exec("xdg-open " .. string.format("%q", url))
   end
-  return items
 end
+
+local GitTimelineView = View:extend()
+
+local cfg = {
+  max_commits    = 120,
+  col_w          = 16,
+  node_size      = 4,
+  line_thickness = 2,
+  margin_left    = 8,
+  margin_right   = 8,
+  margin_top     = 4,
+  pad_h          = 6,
+  pad_v          = 2,
+  row_extra_px   = 6,
+  max_columns    = 8,
+}
 
 function GitTimelineView:new()
   GitTimelineView.super.new(self)
   self.scrollable = true
+  self.sf = make_small_font()
+  self.small_font = self.sf
+  self.fh = self.sf:get_height()
+  self.row_height = math.floor(self.fh + cfg.row_extra_px * SCALE)
+  self.size.y = 320 * SCALE
+
+  self.tabs = { "Changes", "Commits", "Branches", "Issues", "PRs" }
+  self.active_tab = 2 -- Default to Commits while keeping Changes right beside it
+  self.scroll_pos = {}
+  self.hit_rects = {}
+  self.hover_id = nil
+
+  -- Repo tracking, upstream/downstream, & working tree state
+  self.summary = nil
+  self.busy_action = nil
+  self.action_feedback = nil
+  self.branches = {}
+
+  -- Commit graph state
   self.commits = {}
+  self.selected_commit = nil
   self.loading = true
   self.error_msg = nil
-  self.sf = small_font()
-  self.small_font = self.sf
-  self.row_height = math.floor(self.sf:get_height() * SCALE * 1.5 + 4 * SCALE)
-  self.scroll_pos = _COLOR_CACHE_10
-  
-  self.size.y = 300 * SCALE
+  self.total_columns = 1
 
-  self.tabs = {"Commits", "Issues", "PRs"}
-  self.active_tab = 1
-  self.tab_rects = {}
-  self.commit_rects = {}
-  
-  -- GH issues state
-  self.gh_items = {{}, {}}
-  self.gh_loading = {false, false}
-  self.gh_error = {nil, nil}
+  -- GitHub Issues (index 1) & PRs (index 2) state
+  self.gh_items   = { {}, {} }
+  self.gh_loading = { false, false }
+  self.gh_error   = { nil, nil }
+  self.gh_states  = { "open", "open" } -- "open" | "closed" | "merged" | "all"
+  self.gh_filters = { "", "" }
   self.gh_hovered = nil
-  self.gh_item_rects = {}
-  self.refresh_rect = nil
-  
-  self:update_commits()
-  self:fetch_gh(1)
-  self:fetch_gh(2)
-end
-local function install_gh_cli(on_complete)
-  core.add_thread(function()
-    local cmd
-    if PLATFORM == "Windows" then
-      cmd = {"winget", "install", "--id", "GitHub.cli", "-e", "--source", "winget", "--accept-source-agreements", "--accept-package-agreements"}
-    elseif PLATFORM == "Mac OS X" then
-      cmd = {"brew", "install", "gh"}
-    else
-      cmd = {"bash", "-c", "curl -sS https://webi.sh/gh | sh"}
-    end
-    local p = process.start(cmd, { stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE })
-    if p then
-      while p:returncode() == nil do
-        p:read_stdout(8192)
-        p:read_stderr(8192)
-        coroutine.yield(0.1)
-      end
-    end
-    if on_complete then on_complete() end
-  end)
-end
 
-
-function GitTimelineView:fetch_gh(tab_idx)
-  self.gh_loading[tab_idx] = true
-  self.gh_error[tab_idx]   = nil
-  core.redraw = true
-  core.add_thread(function()
-    local p_dir = core.project_dir or ""
-    local cmd
-    if tab_idx == 1 then
-      cmd = {"gh", "issue", "list", "--json", "number,title,state,labels,createdAt,url", "--limit", "50", "--state", "open"}
-    else
-      cmd = {"gh", "pr", "list", "--json", "number,title,state,author,createdAt,url", "--limit", "50", "--state", "open"}
-    end
-    local p = process.start(cmd, { stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE, cwd = p_dir ~= "" and p_dir or nil })
-    if not p then
-      if not self.installing_gh and not self.gh_install_attempted then
-        self.installing_gh = true
-        self.gh_install_attempted = true
-        self.gh_error[tab_idx] = "Installing GitHub CLI... Please wait."
-        core.redraw = true
-        install_gh_cli(function()
-          self.installing_gh = false
-          self:fetch_gh(tab_idx)
-        end)
-        return
-      end
-      self.gh_error[tab_idx] = "Failed to start gh or install it."
-      self.gh_loading[tab_idx] = false
-      core.redraw = true
-      return
-    end
-    local out, err = "", ""
-    while p:returncode() == nil do
-      out = out .. (p:read_stdout(4096) or "")
-      err = err .. (p:read_stderr(4096) or "")
-      coroutine.yield(0.05)
-    end
-    while true do
-      local c = p:read_stdout(4096) or ""; if c=="" then break end; out=out..c
-    end
-    while true do
-      local c = p:read_stderr(4096) or ""; if c=="" then break end; err=err..c
-    end
-    if p:returncode() ~= 0 then
-      self.gh_error[tab_idx] = err:match("%S") and err:gsub("[\r\n]+", " ") or "gh error (are you authenticated?)"
-    else
-      self.gh_items[tab_idx] = parse_json_array(out)
-    end
-    self.gh_loading[tab_idx] = false
-    core.redraw = true
-  end)
+  self:refresh_all()
 end
-
 
 function GitTimelineView:get_name()
   return "Git Graph"
 end
 
--- ─── Resize detection ─────────────────────────────────────────────────────────
+function GitTimelineView:set_feedback(msg, is_err)
+  self.action_feedback = { msg = msg, is_err = is_err, at = system.get_time() }
+  if is_err then
+    core.error("[Git] %s", tostring(msg))
+  else
+    core.log("[Git] %s", tostring(msg))
+  end
+  core.redraw = true
+end
+
+function GitTimelineView:refresh_summary()
+  local p_dir = core.project_dir or ""
+  if p_dir == "" then return end
+  git_core.get_repo_summary(p_dir, function(summary, err)
+    if summary then
+      self.summary = summary
+      local cmap = {}
+      for _, c in ipairs(summary.conflicts or {}) do
+        local abs = (p_dir:gsub("[/\\]+$", "") .. PATHSEP .. c.path:gsub("[/\\]+", PATHSEP)):lower()
+        cmap[abs] = c.code
+      end
+      core.git_conflict_files = cmap
+      if core.refresh_git_status_indicator then
+        core.refresh_git_status_indicator()
+      end
+    elseif err then
+      self.summary = nil
+    end
+    core.redraw = true
+  end)
+  git_core.list_branches(p_dir, function(branches)
+    if branches then
+      self.branches = branches
+      core.redraw = true
+    end
+  end)
+end
+
+function GitTimelineView:refresh_all()
+  self:refresh_summary()
+  self:update_commits()
+  self:fetch_gh(1)
+  self:fetch_gh(2)
+end
 
 function GitTimelineView:update()
   GitTimelineView.super.update(self)
@@ -302,9 +239,60 @@ function GitTimelineView:update()
     self.cached_layout = self:calculate_layout(self.size.x)
     core.redraw = true
   end
+  if self.action_feedback and (system.get_time() - self.action_feedback.at) > 6 then
+    self.action_feedback = nil
+    core.redraw = true
+  end
 end
 
--- ─── Git data fetching ────────────────────────────────────────────────────────
+--------------------------------------------------------------------------------
+-- GitHub CLI Fetching (with full nested JSON decoding & state filtering)
+--------------------------------------------------------------------------------
+
+function GitTimelineView:fetch_gh(gh_idx)
+  self.gh_loading[gh_idx] = true
+  self.gh_error[gh_idx]   = nil
+  core.redraw = true
+
+  local p_dir = core.project_dir or ""
+  local state_arg = self.gh_states[gh_idx] or "open"
+  local cmd
+  if gh_idx == 1 then
+    cmd = {
+      "issue", "list",
+      "--json", "number,title,state,author,labels,comments,createdAt,url",
+      "--limit", "50",
+      "--state", state_arg,
+    }
+  else
+    cmd = {
+      "pr", "list",
+      "--json", "number,title,state,author,labels,headRefName,baseRefName,headRepositoryOwner,isCrossRepository,isDraft,mergeable,reviewDecision,createdAt,url",
+      "--limit", "50",
+      "--state", state_arg,
+    }
+  end
+
+  git_core.run_gh(cmd, p_dir, function(out, err)
+    if err then
+      self.gh_error[gh_idx] = err
+    else
+      local parsed, perr = git_core.decode_json(out or "[]")
+      if type(parsed) == "table" then
+        self.gh_items[gh_idx] = parsed
+      else
+        self.gh_items[gh_idx] = {}
+        self.gh_error[gh_idx] = perr or "Invalid JSON from gh"
+      end
+    end
+    self.gh_loading[gh_idx] = false
+    core.redraw = true
+  end)
+end
+
+--------------------------------------------------------------------------------
+-- Commit Graph Fetching & Layout
+--------------------------------------------------------------------------------
 
 function GitTimelineView:update_commits()
   self.loading       = true
@@ -312,100 +300,47 @@ function GitTimelineView:update_commits()
   self.cached_layout = nil
   core.redraw = true
 
-  core.add_thread(function()
-    local git_format = "%H|%P|%D|%s|%an|%ar"
-    local cmd = {}
-    local p_dir = core.project_dir or ""
-
-    if core.active_codespace then
-      local inner = "cd '" .. core.active_codespace.remote_dir ..
-                    "' && git --no-pager log --all --pretty=format:'" .. git_format ..
-                    "' -n " .. config.max_commits
-      local safe = "'" .. inner:gsub("'", "'\\''") .. "'"
-      cmd = {"gh", "cs", "ssh", "-c", core.active_codespace.name, "--", "sh", "-c", safe}
-    else
-      cmd = {"git", "-C", p_dir, "--no-pager", "log", "--all",
-             "--pretty=format:" .. git_format, "-n", tostring(config.max_commits)}
-    end
-
-    local p = process.start(cmd, {stdout = process.REDIRECT_PIPE,
-                                   stderr = process.REDIRECT_PIPE})
-    if not p then
-      self.error_msg = "Failed to start git process"
-      self.loading   = false
-      core.redraw    = true
-      return
-    end
-
-    local out, err = self:read_process_output(p)
-
-    if p:returncode() ~= 0 then
-      self.error_msg = (err:match("%S") and err:gsub("[\r\n]+", " ")) or "Not a git repository"
-      self.loading   = false
-      core.redraw    = true
-      return
-    end
-
-    self:parse_and_build_graph(out)
-    
-    -- Check for uncommitted changes
-    local cmd_status = {"git", "-C", p_dir, "status", "--porcelain"}
-    if core.active_codespace then
-      local safe = "'cd " .. core.active_codespace.remote_dir .. " && git status --porcelain'"
-      cmd_status = {"gh", "cs", "ssh", "-c", core.active_codespace.name, "--", "sh", "-c", safe}
-    end
-    local p_stat = process.start(cmd_status, {stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE})
-    if p_stat then
-      local stat_out = self:read_process_output(p_stat)
-      if p_stat:returncode() == 0 and stat_out:match("%S") then
-        table.insert(self.commits, 1, {
-          hash = "UNCOMMITTED",
-          short_hash = "Working Dir",
-          parents = {},
-          refs = {},
-          message = "Uncommitted Changes",
-          author = "You",
-          date = "now",
-          color = _COLOR_CACHE_14,
-          row_index = 1,
-          column = 0
-        })
-        for i = 2, #self.commits do
-          self.commits[i].row_index = i
-        end
+  local p_dir = core.project_dir or ""
+  local git_format = "%H|%P|%D|%s|%an|%ar"
+  git_core.run_git(
+    { "log", "--all", "--pretty=format:" .. git_format, "-n", tostring(cfg.max_commits) },
+    p_dir,
+    function(out, err)
+      if err then
+        self.error_msg = err
+        self.loading   = false
+        core.redraw    = true
+        return
       end
+
+      self:parse_and_build_graph(out or "")
+      git_core.run_git({ "status", "--porcelain" }, p_dir, function(stat_out, s_err)
+        if not s_err and stat_out and stat_out:match("%S") then
+          table.insert(self.commits, 1, {
+            hash       = "UNCOMMITTED",
+            short_hash = "Working",
+            parents    = {},
+            refs       = nil,
+            message    = "Working Tree Changes",
+            author     = "You",
+            date       = "now",
+            color      = C.orange,
+            row_index  = 1,
+            column     = 0,
+          })
+          for i = 2, #self.commits do
+            self.commits[i].row_index = i
+          end
+        end
+        self.loading = false
+        core.redraw  = true
+      end)
     end
-
-    self.loading = false
-    core.redraw  = true
-  end)
+  )
 end
-
-function GitTimelineView:read_process_output(p)
-  local out, err = "", ""
-  while p:returncode() == nil do
-    out = out .. (p:read_stdout(4096) or "")
-    err = err .. (p:read_stderr(4096) or "")
-    coroutine.yield(0.05)
-  end
-  while true do
-    local chunk = p:read_stdout(4096) or ""
-    if chunk == "" then break end
-    out = out .. chunk
-  end
-  while true do
-    local chunk = p:read_stderr(4096) or ""
-    if chunk == "" then break end
-    err = err .. chunk
-  end
-  return out, err
-end
-
--- ─── Parsing ──────────────────────────────────────────────────────────────────
 
 function GitTimelineView:parse_and_build_graph(output)
   self.commits = {}
-
   for line in output:gmatch("[^\r\n]+") do
     local hash, parents_str, refs, msg, author, date =
       line:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$")
@@ -415,30 +350,22 @@ function GitTimelineView:parse_and_build_graph(output)
         short_hash = hash:sub(1, 7),
         parents    = (parents_str ~= "") and split_ws(parents_str) or {},
         refs       = (refs ~= "") and refs or nil,
-        message    = msg    or "",
+        message    = msg or "",
         author     = author or "",
-        date       = date   or "",
+        date       = date or "",
         row_index  = #self.commits + 1,
         column     = 0,
-        color      = config.branch_colors[1],
+        color      = BRANCH_COLORS[1],
       })
     end
   end
-
   self:assign_graph_columns()
-
-  local sf = self.small_font
-  -- VS Code-like: very tight rows, just font height + tiny padding
-  self.row_height = math.floor(sf:get_height() * SCALE + config.row_extra_px * SCALE)
+  self.fh = self.small_font:get_height()
+  self.row_height = math.floor(self.fh + cfg.row_extra_px * SCALE)
 end
 
--- ─── Graph layout algorithm ───────────────────────────────────────────────────
-
 function GitTimelineView:assign_graph_columns()
-  local active_cols = {}
-  local used_cols   = {}
-  local max_col     = -1
-
+  local active_cols, used_cols, max_col = {}, {}, -1
   local function alloc_col()
     local c = 0
     while used_cols[c] do c = c + 1 end
@@ -448,15 +375,14 @@ function GitTimelineView:assign_graph_columns()
   end
 
   for _, commit in ipairs(self.commits) do
-    local col
-    if active_cols[commit.hash] then
-      col = active_cols[commit.hash]
+    local col = active_cols[commit.hash]
+    if col then
       active_cols[commit.hash] = nil
     else
       col = alloc_col()
     end
     commit.column = col
-    commit.color  = config.branch_colors[(col % #config.branch_colors) + 1]
+    commit.color  = BRANCH_COLORS[(col % #BRANCH_COLORS) + 1]
 
     local first_assigned = false
     for j, ph in ipairs(commit.parents) do
@@ -465,12 +391,10 @@ function GitTimelineView:assign_graph_columns()
           active_cols[ph] = col
           first_assigned  = true
         else
-          local nc = alloc_col()
-          active_cols[ph] = nc
+          active_cols[ph] = alloc_col()
         end
       end
     end
-
     if not first_assigned or #commit.parents == 0 then
       used_cols[col] = nil
     end
@@ -483,60 +407,41 @@ function GitTimelineView:assign_graph_columns()
   self.total_columns = real_max + 1
 end
 
--- ─── Ref/branch parsing ───────────────────────────────────────────────────────
-
 function GitTimelineView:parse_branches(ref_string)
   if type(ref_string) ~= "string" then return {} end
   local branches = {}
   for part in ref_string:gmatch("[^,]+") do
     part = part:match("^%s*(.-)%s*$")
-    -- HEAD -> main  →  {name="main", is_head=true}
     local name = part:match("^HEAD %-> (.+)$")
     if name then
-      table.insert(branches, {name = name, is_head = true})
-    else
-      -- plain remote or local branch (skip bare HEAD)
-      if not part:match("^HEAD$") and not part:match("^tag: ") then
-        if part ~= "" then
-          table.insert(branches, {name = part, is_head = false})
-        end
-      end
+      branches[#branches + 1] = { name = name, is_head = true }
+    elseif not part:match("^HEAD$") and not part:match("^tag: ") and part ~= "" then
+      branches[#branches + 1] = { name = part, is_head = false }
     end
   end
   return branches
 end
 
--- ─── Layout calculation ───────────────────────────────────────────────────────
--- All returned coordinates are ABSOLUTE screen X values.
-
 function GitTimelineView:calculate_layout(view_width)
   local sf = self.small_font
-  local ml = config.margin_left  * SCALE
-  local mr = config.margin_right * SCALE
-  local ph = config.pad_h        * SCALE
+  local ml = cfg.margin_left  * SCALE
+  local mr = cfg.margin_right * SCALE
+  local ph = cfg.pad_h        * SCALE
 
-  local eff_cols  = math.min(self.total_columns, config.max_columns)
-  local col_w     = config.col_w * SCALE
-  local graph_w   = col_w * math.max(1, eff_cols)
+  local eff_cols    = math.min(self.total_columns, cfg.max_columns)
+  local col_w       = cfg.col_w * SCALE
+  local graph_w     = col_w * math.max(1, eff_cols)
+  local hash_w      = sf:get_width("a1b2c3d") + ph
+  local date_w      = sf:get_width("12 months ago") + ph
+  local author_w    = sf:get_width("W. Shakespeare") + ph
 
-  -- hash column: fixed width based on font
-  local hash_w    = sf:get_width("a1b2c3d") + ph
-
-  -- right-side columns (date, author) — only shown if room
-  local date_w    = sf:get_width("12 months ago") + ph
-  local author_w  = sf:get_width("W. Shakespeare") + ph  -- typical max
-
-  local graph_abs_x = self.position.x + ml
-  local hash_abs_x  = graph_abs_x + graph_w + ph
-  local msg_abs_x   = hash_abs_x + hash_w
-
-  -- remaining space after graph+hash
-  local right_edge  = self.position.x + view_width - mr
-  -- try to fit date column on right; author before it
+  local graph_abs_x  = self.position.x + ml
+  local hash_abs_x   = graph_abs_x + graph_w + ph
+  local msg_abs_x    = hash_abs_x + hash_w
+  local right_edge   = self.position.x + view_width - mr
   local date_abs_x   = right_edge - date_w
   local author_abs_x = date_abs_x - author_w
 
-  -- message gets everything between msg_abs_x and author (or right_edge if no room)
   local msg_max_w
   local show_meta = (author_abs_x - msg_abs_x) > sf:get_width("short msg") * 2
   if show_meta then
@@ -545,390 +450,323 @@ function GitTimelineView:calculate_layout(view_width)
     msg_max_w = right_edge - msg_abs_x
     show_meta = false
   end
-  msg_max_w = math.max(msg_max_w, 30 * SCALE)
 
   return {
-    col_w        = col_w,
-    eff_cols     = eff_cols,
-    graph_abs_x  = graph_abs_x,
-    hash_abs_x   = hash_abs_x,
-    hash_w       = hash_w,
-    msg_abs_x    = msg_abs_x,
-    msg_max_w    = msg_max_w,
-    show_meta    = show_meta,
-    author_abs_x = author_abs_x,
-    author_w     = author_w,
-    date_abs_x   = date_abs_x,
-    date_w       = date_w,
-    right_edge   = right_edge,
+    col_w = col_w, eff_cols = eff_cols, graph_abs_x = graph_abs_x,
+    hash_abs_x = hash_abs_x, hash_w = hash_w, msg_abs_x = msg_abs_x,
+    msg_max_w = math.max(msg_max_w, 30 * SCALE), show_meta = show_meta,
+    author_abs_x = author_abs_x, author_w = author_w,
+    date_abs_x = date_abs_x, date_w = date_w, right_edge = right_edge,
   }
 end
 
--- ─── Branch line drawing ──────────────────────────────────────────────────────
+--------------------------------------------------------------------------------
+-- Drawing Helpers
+--------------------------------------------------------------------------------
 
-function GitTimelineView:draw_branch_line(x1, y1, x2, y2, color)
-  local t    = math.max(1, config.line_thickness * SCALE)
-  local c    = {color[1], color[2], color[3], 200}
-  local half = t * 0.5
-
-  if math.abs(x1 - x2) < 1 then
-    renderer.draw_rect(math.floor(x1 - half), math.floor(y1),
-                       math.ceil(t), math.ceil(y2 - y1), c)
-  else
-    -- elbow: vertical → horizontal → vertical
-    local mid_y = math.floor(y1 + (y2 - y1) * 0.5)
-    -- top vertical
-    renderer.draw_rect(math.floor(x1 - half), math.floor(y1),
-                       math.ceil(t), mid_y - math.floor(y1), c)
-    -- horizontal bar
-    local lx = math.floor(math.min(x1, x2) - half)
-    local rw = math.ceil(math.abs(x2 - x1) + t)
-    renderer.draw_rect(lx, math.floor(mid_y - half), rw, math.ceil(t), c)
-    -- bottom vertical
-    renderer.draw_rect(math.floor(x2 - half), mid_y,
-                       math.ceil(t), math.ceil(y2 - mid_y), c)
-  end
+function GitTimelineView:add_btn(id, label, x, y, h, fg, bg, payload)
+  local sf = self.sf
+  local pad = math.floor(7 * SCALE)
+  local w = math.ceil(sf:get_width(label) + pad * 2)
+  local is_hov = (self.hover_id == id)
+  local draw_bg = is_hov and C.pill_hov or (bg or C.pill_bg)
+  renderer.draw_rect(math.floor(x), math.floor(y), w, math.ceil(h), draw_bg)
+  renderer.draw_text(sf, label, math.floor(x + pad), math.floor(y + (h - self.fh) * 0.5), fg or style.text)
+  self.hit_rects[#self.hit_rects + 1] = { id = id, x = x, y = y, w = w, h = h, payload = payload }
+  return x + w + math.floor(4 * SCALE), w
 end
 
--- ─── Main draw ────────────────────────────────────────────────────────────────
+function GitTimelineView:draw_badge(label, x, y, h, fg, bg)
+  local sf = self.sf
+  local pad = math.floor(5 * SCALE)
+  local w = math.ceil(sf:get_width(label) + pad * 2)
+  renderer.draw_rect(math.floor(x), math.floor(y), w, math.ceil(h), bg or C.pill_bg)
+  renderer.draw_text(sf, label, math.floor(x + pad), math.floor(y + (h - self.fh) * 0.5), fg or style.text)
+  return x + w + math.floor(4 * SCALE)
+end
 
+function GitTimelineView:filtered_gh_items(gh_idx)
+  local raw = self.gh_items[gh_idx] or {}
+  local q = (self.gh_filters[gh_idx] or ""):lower()
+  if q == "" then return raw end
+  local out = {}
+  for _, item in ipairs(raw) do
+    local num = "#" .. tostring(item.number or "")
+    local ttl = tostring(item.title or ""):lower()
+    local auth = (type(item.author) == "table" and tostring(item.author.login or "") or tostring(item.author or "")):lower()
+    if num:find(q, 1, true) or ttl:find(q, 1, true) or auth:find(q, 1, true) then
+      out[#out + 1] = item
+    end
+  end
+  return out
+end
 
 function GitTimelineView:get_scrollable_size()
+  local fh = self.fh
   if self.active_tab == 1 then
-    return #self.commits * self.row_height + 20 * SCALE
+    local sum = self.summary
+    if not sum then return 200 * SCALE end
+    local rows = 4 + #(sum.conflicts or {}) + #(sum.staged or {}) + #(sum.unstaged or {}) + #(sum.untracked or {})
+    return rows * (fh + 10 * SCALE) + 60 * SCALE
+  elseif self.active_tab == 2 then
+    return #self.commits * self.row_height + 44 * SCALE
+  elseif self.active_tab == 3 then
+    local rem_count = 0
+    if self.summary and self.summary.remotes then
+      for _ in pairs(self.summary.remotes) do rem_count = rem_count + 1 end
+    end
+    return (#self.branches + rem_count + 5) * (fh + 12 * SCALE) + 40 * SCALE
   else
-    local items = self.gh_items[self.active_tab - 1]
-    local fh = math.floor(self.sf:get_height() * SCALE)
-    local row_h = math.floor(fh * 2.4 + 6*SCALE)
-    return #items * row_h + 20 * SCALE
+    local items = self:filtered_gh_items(self.active_tab - 3)
+    local row_h = math.floor(fh * 2.7 + 10 * SCALE)
+    return #items * row_h + 60 * SCALE
   end
 end
 
 function GitTimelineView:draw()
   self:draw_background(style.background2 or style.background)
+  self.hit_rects = {}
+  self.fh = self.sf:get_height()
+
   local sf = self.sf
+  local fh = self.fh
   local x, y, w, h = self.position.x, self.position.y, self.size.x, self.size.y
 
-  local title_h = math.floor((style.font:get_height() + 10) * SCALE)
-  renderer.draw_rect(x, y, w, title_h, style.background3 or style.background)
-  renderer.draw_text(style.font, "GIT", x + config.margin_left * SCALE, y + math.floor(5 * SCALE), style.accent or style.dim)
+  -- 1. Persistent Top Header: Branch + Upstream/Downstream Sync Bar
+  local hdr_h = math.floor(fh + 12 * SCALE)
+  renderer.draw_rect(x, y, w, hdr_h, style.background3 or style.background)
 
-  -- Tab strip
-  local tab_h = math.floor((sf:get_height() + 10) * SCALE)
-  local tab_y = y + title_h
+  local cx = x + 8 * SCALE
+  local cy_btn = y + math.floor(2 * SCALE)
+  local btn_h = hdr_h - math.floor(4 * SCALE)
+  local sum = self.summary
+
+  local branch_lbl = (sum and sum.branch) and ("⌥ " .. sum.branch) or "GIT"
+  cx = self:draw_badge(branch_lbl, cx, cy_btn, btn_h, C.blue, C.blue_bg)
+
+  if sum then
+    if sum.upstream then
+      local tr_lbl = string.format("%s ↑%d ↓%d", sum.upstream, sum.ahead or 0, sum.behind or 0)
+      local tr_col = ((sum.behind or 0) > 0) and C.orange or (((sum.ahead or 0) > 0) and C.cyan or C.muted)
+      cx = self:draw_badge(tr_lbl, cx, cy_btn, btn_h, tr_col, C.pill_bg)
+    else
+      cx = self:draw_badge("no upstream", cx, cy_btn, btn_h, C.orange, C.orange_bg)
+    end
+
+    if sum.fork_upstream_ref then
+      local fk_lbl = string.format("fork %s ↑%d ↓%d", sum.fork_upstream_ref, sum.fork_ahead or 0, sum.fork_behind or 0)
+      local fk_col = ((sum.fork_behind or 0) > 0) and C.yellow or C.green
+      cx = self:draw_badge(fk_lbl, cx, cy_btn, btn_h, fk_col, C.pill_bg)
+    end
+  end
+
+  -- Right-aligned Sync Buttons in Top Header
+  local rx = x + w - 8 * SCALE
+  local function add_right_btn(id, lbl, fg, bg, payload)
+    local bw = math.ceil(sf:get_width(lbl) + 14 * SCALE)
+    rx = rx - bw
+    if rx > cx + 4 * SCALE then
+      self:add_btn(id, lbl, rx, cy_btn, btn_h, fg, bg, payload)
+    end
+    rx = rx - 4 * SCALE
+  end
+
+  if sum and sum.remotes and sum.remotes.upstream then
+    add_right_btn("hdr:sync_fork", "Sync Fork", C.purple, C.purple_bg, { kind = "sync_fork" })
+  end
+  if sum and sum.upstream then
+    add_right_btn("hdr:sync", "⇅ Sync", C.green, C.green_bg, { kind = "sync" })
+    add_right_btn("hdr:push", "↑ Push", C.cyan, nil, { kind = "push" })
+    add_right_btn("hdr:pull", "↓ Pull", C.blue, nil, { kind = "pull" })
+  elseif sum and sum.branch and not sum.detached then
+    add_right_btn("hdr:publish", "☁ Publish", C.green, C.green_bg, { kind = "publish" })
+  end
+  add_right_btn("hdr:fetch", "↻ Fetch", style.text, nil, { kind = "fetch" })
+
+  -- 2. Tab Strip
+  local tab_h = math.floor(fh + 10 * SCALE)
+  local tab_y = y + hdr_h
   local bg = style.background2 or style.background
   renderer.draw_rect(x, tab_y, w, tab_h, bg)
-  
-  self.tab_rects = {}
-  self.commit_rects = {}
-  local tx = x + 4*SCALE
+
+  local c_count = (sum and sum.conflicts) and #sum.conflicts or 0
+  local chg_count = (sum and (#sum.staged + #sum.unstaged + #sum.untracked + #sum.conflicts)) or 0
+
+  local tx = x + 6 * SCALE
   for i, label in ipairs(self.tabs) do
-    local is_active = (i == self.active_tab)
-    local tw = sf:get_width(label) + 16*SCALE
-    local tab_bg = is_active and style.selection or bg
-    local tab_fg = is_active and style.text or style.dim
-    renderer.draw_rect(math.floor(tx), tab_y, math.ceil(tw), tab_h, tab_bg)
-    if is_active then
-      local accent = style.accent or _COLOR_CACHE_12
-      renderer.draw_rect(math.floor(tx), tab_y + tab_h - 2*SCALE, math.ceil(tw), math.ceil(2*SCALE), accent)
+    local disp = label
+    if i == 1 and chg_count > 0 then
+      disp = string.format("Changes (%d)", chg_count)
+    elseif i == 4 and #(self.gh_items[1] or {}) > 0 then
+      disp = string.format("Issues (%d)", #self.gh_items[1])
+    elseif i == 5 and #(self.gh_items[2] or {}) > 0 then
+      disp = string.format("PRs (%d)", #self.gh_items[2])
     end
-    renderer.draw_text(sf, label, math.floor(tx + 8*SCALE), tab_y + math.floor((tab_h - sf:get_height()*SCALE) * 0.5), tab_fg)
-    table.insert(self.tab_rects, {x=tx, y=tab_y, w=tw, h=tab_h, idx=i})
-    tx = tx + tw + 2*SCALE
+
+    local is_active = (i == self.active_tab)
+    local tw = math.ceil(sf:get_width(disp) + 16 * SCALE)
+    renderer.draw_rect(math.floor(tx), tab_y, tw, tab_h, is_active and style.selection or bg)
+    if is_active then
+      renderer.draw_rect(math.floor(tx), tab_y + tab_h - math.ceil(2 * SCALE), tw, math.ceil(2 * SCALE), style.accent or C.blue)
+    end
+    local fg = (i == 1 and c_count > 0) and C.orange or (is_active and style.text or style.dim)
+    renderer.draw_text(sf, disp, math.floor(tx + 8 * SCALE), math.floor(tab_y + (tab_h - fh) * 0.5), fg)
+    self.hit_rects[#self.hit_rects + 1] = { id = "tab:" .. i, x = tx, y = tab_y, w = tw, h = tab_h, payload = { kind = "tab", idx = i } }
+    tx = tx + tw + 2 * SCALE
   end
-  
-  local ref_w = sf:get_width("↺") + 12*SCALE
-  local ref_x = x + w - ref_w - 4*SCALE
-  renderer.draw_text(sf, "↺", math.floor(ref_x + 6*SCALE), tab_y + math.floor((tab_h - sf:get_height()*SCALE)*0.5), style.dim)
-  self.refresh_rect = {x=ref_x, y=tab_y, w=ref_w, h=tab_h}
+
+  -- Refresh icon + optional feedback status on right of tab bar
+  local ref_x = x + w - math.ceil(sf:get_width("↺") + 16 * SCALE)
+  self:add_btn("hdr:refresh", "↺", ref_x, tab_y + 1, tab_h - 2, style.dim, nil, { kind = "refresh" })
+  if self.busy_action then
+    renderer.draw_text(sf, self.busy_action .. "...", tx + 8 * SCALE, math.floor(tab_y + (tab_h - fh) * 0.5), C.yellow)
+  elseif self.action_feedback then
+    local fcol = self.action_feedback.is_err and C.red or C.green
+    local msg = truncate_text(sf, self.action_feedback.msg, math.max(40, ref_x - tx - 12 * SCALE))
+    if msg ~= "" then
+      renderer.draw_text(sf, msg, tx + 8 * SCALE, math.floor(tab_y + (tab_h - fh) * 0.5), fcol)
+    end
+  end
 
   local content_y = tab_y + tab_h
-  local content_h = h - title_h - tab_h
-  self.gh_item_rects = {}
+
+  -- 3. Optional In-Progress Merge / Rebase Banner
+  if sum and sum.op_state then
+    local ban_h = math.floor(fh + 10 * SCALE)
+    renderer.draw_rect(x, content_y, w, ban_h, C.orange_bg)
+    local btxt = string.format("⚠ %s IN PROGRESS (%d conflict%s)", sum.op_state:upper(), c_count, c_count == 1 and "" or "s")
+    renderer.draw_text(sf, btxt, x + 10 * SCALE, math.floor(content_y + (ban_h - fh) * 0.5), C.orange)
+    local bx = x + w - 8 * SCALE
+    local ab_w = math.ceil(sf:get_width("Abort") + 14 * SCALE)
+    bx = bx - ab_w
+    self:add_btn("op:abort", "Abort", bx, content_y + 2, ban_h - 4, C.red, C.red_bg, { kind = "op_abort" })
+    if c_count == 0 then
+      local ct_w = math.ceil(sf:get_width("Continue") + 14 * SCALE)
+      bx = bx - ct_w - 6 * SCALE
+      self:add_btn("op:continue", "Continue", bx, content_y + 2, ban_h - 4, C.green, C.green_bg, { kind = "op_continue" })
+    end
+    content_y = content_y + ban_h
+  end
+
+  local content_h = math.max(0, y + h - content_y)
   self._content_y = content_y
   renderer.set_clip_rect(x, content_y, w, content_h)
 
   if self.active_tab == 1 then
-    if self.loading then
-      renderer.draw_text(sf, "Loading commits...", x + config.margin_left * SCALE, content_y + config.margin_top * SCALE, style.text)
-    elseif self.error_msg then
-      renderer.draw_text(sf, self.error_msg, x + config.margin_left * SCALE, content_y + config.margin_top * SCALE, _COLOR_CACHE_7)
-    elseif #self.commits == 0 then
-      renderer.draw_text(sf, "No commits found.", x + config.margin_left * SCALE, content_y + config.margin_top * SCALE, style.dim)
-    else
-      if not self.cached_layout or self.last_width ~= w then
-        self.cached_layout = self:calculate_layout(w)
-        self.last_width = w
-      end
-      self:draw_commits(content_y, self.cached_layout, x, w, content_h)
-    end
+    self:draw_changes_tab(x, content_y, w, content_h)
+  elseif self.active_tab == 2 then
+    self:draw_commits_tab(x, content_y, w, content_h)
+  elseif self.active_tab == 3 then
+    self:draw_branches_tab(x, content_y, w, content_h)
   else
-    local gh_idx = self.active_tab - 1
-    if self.gh_loading[gh_idx] then
-      renderer.draw_text(sf, "Loading...", x + 12*SCALE, content_y + 12*SCALE, style.dim)
-    elseif self.gh_error[gh_idx] then
-      renderer.draw_text(sf, "Error:", x + 12*SCALE, content_y + 10*SCALE, _COLOR_CACHE_13)
-      renderer.draw_text(sf, self.gh_error[gh_idx], x + 12*SCALE, content_y + 10*SCALE + sf:get_height()*SCALE + 4*SCALE, style.dim)
-    else
-      local items = self.gh_items[gh_idx]
-      if #items == 0 then
-        renderer.draw_text(sf, "No open " .. self.tabs[self.active_tab]:lower() .. " found.", x + 12*SCALE, content_y + 12*SCALE, style.dim)
-      else
-        self:draw_gh_items(items, gh_idx, x, content_y, w, content_h)
-      end
-    end
+    self:draw_gh_tab(self.active_tab - 3, x, content_y, w, content_h)
   end
 
   renderer.set_clip_rect(x, y, w, h)
   self:draw_scrollbar()
 end
 
-function GitTimelineView:draw_gh_items(items, gh_idx, x, content_y, w, content_h)
+--------------------------------------------------------------------------------
+-- Tab 1: Changes & Merge Conflicts
+--------------------------------------------------------------------------------
+
+function GitTimelineView:draw_changes_tab(x, content_y, w, content_h)
   local sf = self.sf
-  local fh = math.floor(sf:get_height() * SCALE)
-  local row_h = math.floor(fh * 2.4 + 6*SCALE)
-  local pad = 10*SCALE
-  self.gh_item_rects = {}
-
-  for i, item in ipairs(items) do
-    local iy = content_y + (i-1)*row_h - self.scroll.y
-    if iy + row_h < content_y or iy > content_y + content_h then goto skip end
-
-    local row_bg = (self.gh_hovered == i) and (style.line_highlight or _COLOR_CACHE_11) or style.background
-    renderer.draw_rect(x, iy, w, row_h, row_bg)
-    if i > 1 then
-      renderer.draw_rect(x + pad, iy, w - pad*2, math.ceil(SCALE), style.divider or _COLOR_CACHE_6)
-    end
-
-    local state = item.state or "open"
-    local sc = status_color(state)
-    local badge_label = state:upper():sub(1,1) .. state:lower():sub(2)
-    local badge_w = sf:get_width(badge_label) + 8*SCALE
-    local badge_h = fh + 4*SCALE
-    local badge_x = x + pad
-    local badge_y = iy + math.floor((row_h - badge_h) * 0.5)
-    renderer.draw_rect(math.floor(badge_x), math.floor(badge_y), math.ceil(badge_w), math.ceil(badge_h), {sc[1],sc[2],sc[3],50})
-    renderer.draw_rect(math.floor(badge_x), math.floor(badge_y), math.ceil(badge_w), math.ceil(SCALE), sc)
-    renderer.draw_rect(math.floor(badge_x), math.floor(badge_y+badge_h-SCALE), math.ceil(badge_w), math.ceil(SCALE), sc)
-    renderer.draw_rect(math.floor(badge_x), math.floor(badge_y), math.ceil(SCALE), math.ceil(badge_h), sc)
-    renderer.draw_rect(math.floor(badge_x+badge_w-SCALE), math.floor(badge_y), math.ceil(SCALE), math.ceil(badge_h), sc)
-    renderer.draw_text(sf, badge_label, math.floor(badge_x+4*SCALE), math.floor(badge_y + (badge_h - fh)*0.5), sc)
-
-    local num_str = "#" .. tostring(item.number or "?")
-    local num_x = badge_x + badge_w + 8*SCALE
-    renderer.draw_text(sf, num_str, math.floor(num_x), math.floor(iy + (row_h * 0.5) - fh * 1.05), style.dim)
-    local num_w = sf:get_width(num_str)
-
-    local date_str = time_ago(item.createdAt or "")
-    local date_w = sf:get_width(date_str)
-    renderer.draw_text(sf, date_str, math.floor(x + w - pad - date_w), math.floor(iy + (row_h*0.5) - fh*1.05), {style.dim[1] or 120, style.dim[2] or 120, style.dim[3] or 120, 140})
-
-    if gh_idx == 2 and item.author then
-      local auth = "@" .. (item.author or "")
-      local auth_w = sf:get_width(auth)
-      renderer.draw_text(sf, auth, math.floor(x + w - pad - math.max(date_w, auth_w) - 4*SCALE - sf:get_width(auth)), math.floor(iy + row_h*0.5 + fh*0.1), {style.dim[1] or 120, style.dim[2] or 120, style.dim[3] or 120, 180})
-    end
-
-    local title = item.title or "(no title)"
-    local title_x = num_x + num_w + 6*SCALE
-    local title_max_w = x + w - pad - date_w - 8*SCALE - title_x
-    if title_max_w > 20*SCALE then
-      local dots_w = sf:get_width("...")
-      if sf:get_width(title) > title_max_w then
-        local budget = title_max_w - dots_w
-        while #title > 0 and sf:get_width(title) > budget do title = title:sub(1,-2) end
-        title = title ~= "" and title .. "..." or ""
-      end
-    else
-      title = ""
-    end
-    if title ~= "" then
-      renderer.draw_text(sf, title, math.floor(title_x), math.floor(iy + (row_h*0.5) - fh*1.05), style.text)
-    end
-
-    if item.labels and item.labels ~= "" then
-      local ly = math.floor(iy + row_h*0.5 + fh*0.1)
-      local lx = num_x
-      for lname in item.labels:gmatch('"name"%s*:%s*"([^"]+)"') do
-        local lcolor_hex = item.labels:match('"color"%s*:%s*"([^"]+)"') or "888888"
-        local lr = tonumber(lcolor_hex:sub(1,2),16) or 128
-        local lg = tonumber(lcolor_hex:sub(3,4),16) or 128
-        local lb = tonumber(lcolor_hex:sub(5,6),16) or 128
-        local lw = sf:get_width(lname) + 6*SCALE
-        if lx + lw < x + w - pad then
-          renderer.draw_rect(math.floor(lx), ly, math.ceil(lw), math.ceil(fh), {lr,lg,lb,60})
-          renderer.draw_text(sf, lname, math.floor(lx+3*SCALE), ly, {lr,lg,lb,220})
-          lx = lx + lw + 4*SCALE
-        end
-      end
-    end
-
-    local iy1 = math.max(content_y, iy)
-    local iy2 = math.min(content_y + content_h, iy + row_h)
-    if iy2 > iy1 then
-      table.insert(self.gh_item_rects, {x=x, y=iy1, w=w, h=iy2 - iy1, item=item})
-    end
-    ::skip::
+  local fh = self.fh
+  local pad = 10 * SCALE
+  local sum = self.summary
+  if not sum then
+    renderer.draw_text(sf, "No Git repository detected.", x + pad, content_y + pad, style.dim)
+    return
   end
-end
 
+  -- Action toolbar (Commit Staged | Stage All | Unstage All)
+  local bar_h = math.floor(fh + 10 * SCALE)
+  local cy = content_y + 6 * SCALE - self.scroll.y
+  local bx = x + pad
+  bx = self:add_btn("chg:commit", "✓ Commit Staged", bx, cy, bar_h, C.green, C.green_bg, { kind = "commit_prompt" })
+  bx = self:add_btn("chg:stage_all", "+ Stage All", bx, cy, bar_h, C.cyan, nil, { kind = "stage_all" })
+  self:add_btn("chg:unstage_all", "- Unstage All", bx, cy, bar_h, C.muted, nil, { kind = "unstage_all" })
+  cy = cy + bar_h + 6 * SCALE
 
-
--- ─── Commit row rendering ─────────────────────────────────────────────────────
-
-function GitTimelineView:draw_commits(start_y, layout, view_x, view_w, content_h)
-  local sf = self.small_font
-
-  local col_w      = layout.col_w
-  local gx         = layout.graph_abs_x
-  local eff_cols   = layout.eff_cols
-  local rh         = self.row_height
-  local font_h     = sf:get_height() * SCALE
-  local mt         = config.margin_top * SCALE
-  local ph         = config.pad_h * SCALE
-  local content_bot = start_y + (content_h or self.size.y)
-  local max_x       = (view_x and view_w) and (view_x + view_w) or (self.position.x + self.size.x)
-
-  -- Dim color derived from style.dim — used for hash + meta
-  local dim_c = style.dim
-  
-  self.commit_rects = {}
-
-  for i, commit in ipairs(self.commits) do
-    -- vertical center of this row
-    local cy = start_y + mt + (i - 1) * rh + rh * 0.5 - self.scroll.y
-
-    -- culling
-    if cy + rh * 0.5 < start_y or cy - rh * 0.5 > content_bot then
-      goto continue
+  local row_h = math.floor(fh + 8 * SCALE)
+  local function draw_group(title, col, items, group_kind)
+    if #items == 0 then return end
+    if cy + row_h >= content_y and cy <= content_y + content_h then
+      renderer.draw_text(sf, string.format("%s (%d)", title, #items), x + pad, math.floor(cy + (row_h - fh) * 0.5), col)
     end
-
-    -- ACTIVE COMMIT HIGHLIGHT / CLEAN ROW BACKGROUND
-    local row_y_top = math.floor(cy - rh * 0.5)
-    local is_active = (core.git_active_commit == commit.hash)
-    local hl_bg = is_active and ((style.mossy and style.mossy.hover_row) or style.line_highlight or _COLOR_CACHE_15) or style.background
-    renderer.draw_rect(self.position.x, row_y_top, self.size.x, math.ceil(rh), hl_bg)
-
-    local dc = math.min(commit.column, eff_cols - 1)
-    local cx = gx + dc * col_w
-
-    -- ── branch lines to parents ──────────────────────────────────────────────
-    for _, ph_hash in ipairs(commit.parents) do
-      local parent = self:find_commit(ph_hash)
-      if parent then
-        local pdc = math.min(parent.column, eff_cols - 1)
-        local px  = gx + pdc * col_w
-        local py  = start_y + mt + (parent.row_index - 1) * rh + rh * 0.5 - self.scroll.y
-        self:draw_branch_line(cx, cy, px, py, commit.color)
-      end
-    end
-
-    -- ── commit node ───────────────────────────────────────────────────────────
-    local ns  = config.node_size * SCALE
-    local ns2 = ns * 0.5
-    -- draw a small filled diamond / circle (rect approximation)
-    if #commit.parents > 1 then
-      -- merge: wider pill
-      renderer.draw_rect(math.floor(cx - ns), math.floor(cy - ns2),
-                         math.ceil(ns * 2), math.ceil(ns), commit.color)
-    else
-      renderer.draw_rect(math.floor(cx - ns2), math.floor(cy - ns2),
-                         math.ceil(ns), math.ceil(ns), commit.color)
-    end
-
-    -- ── text baseline ─────────────────────────────────────────────────────────
-    local ty = math.floor(cy - font_h * 0.5)
-
-    -- ── branch badges (BEFORE message, like VS Code) ──────────────────────────
-    local tx = layout.msg_abs_x
-    local branches = self:parse_branches(commit.refs)
-    for _, branch in ipairs(branches) do
-      local label    = branch.name
-      local lw       = sf:get_width(label)
-      local badge_w  = lw + config.pad_h * SCALE
-      local badge_h  = math.ceil(font_h + config.pad_v * 2 * SCALE)
-      local badge_y  = math.floor(cy - badge_h * 0.5)
-
-      -- clip badges to not eat all message space
-      if tx + badge_w > layout.msg_abs_x + layout.msg_max_w * 0.45 then break end
-
-      local bg = branch.is_head and commit.color
-        or {style.dim[1] or 110, style.dim[2] or 110, style.dim[3] or 110, 170}
-      renderer.draw_rect(math.floor(tx), badge_y,
-                         math.ceil(badge_w), badge_h, bg)
-      renderer.draw_text(sf, label,
-                         math.floor(tx + config.pad_h * 0.5 * SCALE),
-                         ty, _COLOR_CACHE_14)
-      tx = tx + badge_w + math.floor(ph * 0.5)
-    end
-
-    -- ── commit message ────────────────────────────────────────────────────────
-    local msg_x   = tx
-    local msg_budget = layout.msg_abs_x + layout.msg_max_w - msg_x
-    local msg = commit.message
-    if msg_budget > 0 and msg ~= "" then
-      local dots_w = sf:get_width("...")
-      if sf:get_width(msg) > msg_budget then
-        local budget = msg_budget - dots_w
-        if budget > 0 then
-          while #msg > 0 and sf:get_width(msg) > budget do
-            msg = msg:sub(1, -2)
-          end
-          msg = (msg ~= "") and (msg .. "...") or ""
+    cy = cy + row_h
+    for i, item in ipairs(items) do
+      if cy + row_h >= content_y and cy <= content_y + content_h then
+        local rid = group_kind .. ":" .. i .. ":" .. item.path
+        if self.hover_id == rid then
+          renderer.draw_rect(x, cy, w, row_h, C.row_hover)
+        end
+        local ty = math.floor(cy + (row_h - fh) * 0.5)
+        renderer.draw_text(sf, item.code, x + pad + 6 * SCALE, ty, col)
+        local rx = x + w - pad
+        if group_kind == "conflict" then
+          local sw = math.ceil(sf:get_width("Stage") + 14 * SCALE)
+          rx = rx - sw
+          self:add_btn("cf_st:" .. i, "Stage", rx, cy + 2, row_h - 4, C.green, C.green_bg, { kind = "stage_conflict", path = item.path })
+          rx = rx - 4 * SCALE
+          local tw = math.ceil(sf:get_width("Theirs") + 14 * SCALE)
+          rx = rx - tw
+          self:add_btn("cf_th:" .. i, "Theirs", rx, cy + 2, row_h - 4, C.blue, C.blue_bg, { kind = "theirs", path = item.path })
+          rx = rx - 4 * SCALE
+          local ow = math.ceil(sf:get_width("Ours") + 14 * SCALE)
+          rx = rx - ow
+          self:add_btn("cf_ou:" .. i, "Ours", rx, cy + 2, row_h - 4, C.cyan, nil, { kind = "ours", path = item.path })
+        elseif group_kind == "staged" then
+          local uw = math.ceil(sf:get_width("Unstage") + 14 * SCALE)
+          rx = rx - uw
+          self:add_btn("unstage:" .. i, "Unstage", rx, cy + 2, row_h - 4, C.orange, nil, { kind = "unstage", path = item.path })
         else
-          msg = ""
+          local sw = math.ceil(sf:get_width("Stage") + 14 * SCALE)
+          rx = rx - sw
+          self:add_btn("stage:" .. i, "Stage", rx, cy + 2, row_h - 4, C.green, nil, { kind = "stage", path = item.path })
         end
+        local lbl_x = x + pad + 34 * SCALE
+        local disp = truncate_text(sf, item.path, math.max(40, rx - lbl_x - 8 * SCALE))
+        renderer.draw_text(sf, disp, lbl_x, ty, style.text)
+        self.hit_rects[#self.hit_rects + 1] = {
+          id = rid, x = x + pad, y = cy, w = math.max(20, rx - x - pad - 4 * SCALE), h = row_h,
+          payload = { kind = "open_file", path = item.path, is_conflict = (group_kind == "conflict") },
+        }
       end
-      if msg ~= "" then
-        renderer.draw_text(sf, msg, math.floor(msg_x), ty, style.text)
-      end
+      cy = cy + row_h
     end
+    cy = cy + 4 * SCALE
+  end
 
-    -- ── short hash (after graph, before badges) ───────────────────────────────
-    -- Drawn at hash_abs_x in a very dim/muted color — exactly like VS Code
-    renderer.draw_text(sf, commit.short_hash,
-                       math.floor(layout.hash_abs_x), ty,
-                       {dim_c[1] or 120, dim_c[2] or 120, dim_c[3] or 120, 160})
+  draw_group("⚠ MERGE CONFLICTS", C.red, sum.conflicts or {}, "conflict")
+  draw_group("+ STAGED CHANGES", C.green, sum.staged or {}, "staged")
+  draw_group("● MODIFIED", C.orange, sum.unstaged or {}, "unstaged")
+  draw_group("? UNTRACKED", C.muted, sum.untracked or {}, "untracked")
 
-    -- ── author & date (right-aligned columns) ────────────────────────────────
-    if layout.show_meta then
-      -- author: truncate to column width
-      local author = commit.author
-      if sf:get_width(author) > layout.author_w - ph then
-        while #author > 0 and sf:get_width(author .. "…") > layout.author_w - ph do
-          author = author:sub(1, -2)
-        end
-        if author ~= "" then author = author .. "…" end
-      end
-      renderer.draw_text(sf, author,
-                         math.floor(layout.author_abs_x), ty,
-                         {dim_c[1] or 120, dim_c[2] or 120, dim_c[3] or 120, 180})
-
-      -- date
-      local date = commit.date
-      renderer.draw_text(sf, date,
-                         math.floor(layout.date_abs_x), ty,
-                         {dim_c[1] or 120, dim_c[2] or 120, dim_c[3] or 120, 140})
-    end
-
-    local cy1 = math.max(start_y, cy - rh * 0.5)
-    local cy2 = math.min(content_bot, cy + rh * 0.5)
-    local cw = math.max(0, math.min(layout.date_abs_x + 100, max_x) - layout.graph_abs_x)
-    if cy2 > cy1 and cw > 0 then
-      table.insert(self.commit_rects, {
-        x = layout.graph_abs_x,
-        y = cy1,
-        w = cw,
-        h = cy2 - cy1,
-        commit = commit
-      })
-    end
-
-    ::continue::
+  if #(sum.conflicts or {}) + #(sum.staged or {}) + #(sum.unstaged or {}) + #(sum.untracked or {}) == 0 then
+    renderer.draw_text(sf, "Working tree clean — no uncommitted changes.", x + pad, cy + 8 * SCALE, style.dim)
   end
 end
 
--- ─── Helpers ──────────────────────────────────────────────────────────────────
+--------------------------------------------------------------------------------
+-- Tab 2: Commits & Action Bar
+--------------------------------------------------------------------------------
+
+function GitTimelineView:draw_branch_line(x1, y1, x2, y2, color)
+  local t = math.max(1, cfg.line_thickness * SCALE)
+  local c = { color[1], color[2], color[3], 200 }
+  local half = t * 0.5
+  if math.abs(x1 - x2) < 1 then
+    renderer.draw_rect(math.floor(x1 - half), math.floor(y1), math.ceil(t), math.ceil(y2 - y1), c)
+  else
+    local mid_y = math.floor(y1 + (y2 - y1) * 0.5)
+    renderer.draw_rect(math.floor(x1 - half), math.floor(y1), math.ceil(t), mid_y - math.floor(y1), c)
+    local lx = math.floor(math.min(x1, x2) - half)
+    renderer.draw_rect(lx, math.floor(mid_y - half), math.ceil(math.abs(x2 - x1) + t), math.ceil(t), c)
+    renderer.draw_rect(math.floor(x2 - half), mid_y, math.ceil(t), math.ceil(y2 - mid_y), c)
+  end
+end
 
 function GitTimelineView:find_commit(hash)
   for _, c in ipairs(self.commits) do
@@ -937,238 +775,635 @@ function GitTimelineView:find_commit(hash)
   return nil
 end
 
+function GitTimelineView:draw_commits_tab(x, content_y, w, content_h)
+  local sf = self.sf
+  local fh = self.fh
+  if self.loading then
+    renderer.draw_text(sf, "Loading commits...", x + 10 * SCALE, content_y + 8 * SCALE, style.text)
+    return
+  elseif self.error_msg then
+    renderer.draw_text(sf, self.error_msg, x + 10 * SCALE, content_y + 8 * SCALE, C.red)
+    return
+  elseif #self.commits == 0 then
+    renderer.draw_text(sf, "No commits found.", x + 10 * SCALE, content_y + 8 * SCALE, style.dim)
+    return
+  end
 
+  local list_y = content_y
+  local list_h = content_h
+
+  -- Selected Commit Action Strip docked at top of Commits area
+  if self.selected_commit then
+    local act_h = math.floor(fh + 10 * SCALE)
+    renderer.draw_rect(x, content_y, w, act_h, style.background3 or style.background)
+    local sc = self.selected_commit
+    local cx = x + 8 * SCALE
+    cx = self:draw_badge(sc.short_hash, cx, content_y + 2, act_h - 4, C.blue, C.blue_bg)
+    if sc.hash ~= "UNCOMMITTED" then
+      cx = self:add_btn("cm:diff", "Diff Files", cx, content_y + 2, act_h - 4, C.cyan, nil, { kind = "commit_diff", commit = sc })
+      cx = self:add_btn("cm:cp", "Cherry-Pick", cx, content_y + 2, act_h - 4, C.green, nil, { kind = "cherry_pick", commit = sc })
+      cx = self:add_btn("cm:br", "Branch Here", cx, content_y + 2, act_h - 4, C.purple, nil, { kind = "branch_from", commit = sc })
+      cx = self:add_btn("cm:co", "Checkout", cx, content_y + 2, act_h - 4, C.orange, nil, { kind = "checkout_ref", ref = sc.hash })
+      self:add_btn("cm:copy", "Copy SHA", cx, content_y + 2, act_h - 4, style.text, nil, { kind = "copy", text = sc.hash })
+    else
+      self:add_btn("cm:open_chg", "Inspect Changes →", cx, content_y + 2, act_h - 4, C.orange, C.orange_bg, { kind = "tab", idx = 1 })
+    end
+    list_y = content_y + act_h
+    list_h = math.max(0, content_h - act_h)
+  end
+
+  if not self.cached_layout or self.last_width ~= w then
+    self.cached_layout = self:calculate_layout(w)
+    self.last_width = w
+  end
+  local layout = self.cached_layout
+  local col_w, gx, eff_cols = layout.col_w, layout.graph_abs_x, layout.eff_cols
+  local rh, mt, ph = self.row_height, cfg.margin_top * SCALE, cfg.pad_h * SCALE
+  local content_bot = list_y + list_h
+
+  for i, commit in ipairs(self.commits) do
+    local cy = list_y + mt + (i - 1) * rh + rh * 0.5 - self.scroll.y
+    if cy + rh * 0.5 < list_y or cy - rh * 0.5 > content_bot then goto skip_commit end
+
+    local row_top = math.floor(cy - rh * 0.5)
+    local is_sel = (self.selected_commit and self.selected_commit.hash == commit.hash) or (core.git_active_commit == commit.hash)
+    renderer.draw_rect(x, row_top, w, math.ceil(rh), is_sel and (style.line_highlight or C.row_hover) or style.background)
+
+    local cx = gx + math.min(commit.column, eff_cols - 1) * col_w
+    for _, ph_hash in ipairs(commit.parents) do
+      local parent = self:find_commit(ph_hash)
+      if parent then
+        local px = gx + math.min(parent.column, eff_cols - 1) * col_w
+        local py = list_y + mt + (parent.row_index - 1) * rh + rh * 0.5 - self.scroll.y
+        self:draw_branch_line(cx, cy, px, py, commit.color)
+      end
+    end
+
+    local ns = cfg.node_size * SCALE
+    if #commit.parents > 1 then
+      renderer.draw_rect(math.floor(cx - ns), math.floor(cy - ns * 0.5), math.ceil(ns * 2), math.ceil(ns), commit.color)
+    else
+      renderer.draw_rect(math.floor(cx - ns * 0.5), math.floor(cy - ns * 0.5), math.ceil(ns), math.ceil(ns), commit.color)
+    end
+
+    local ty = math.floor(cy - fh * 0.5)
+    renderer.draw_text(sf, commit.short_hash, math.floor(layout.hash_abs_x), ty, style.dim)
+
+    local tx = layout.msg_abs_x
+    for _, br in ipairs(self:parse_branches(commit.refs)) do
+      local bw = sf:get_width(br.name) + ph
+      if tx + bw > layout.msg_abs_x + layout.msg_max_w * 0.45 then break end
+      local b_bg = br.is_head and commit.color or C.pill_bg
+      renderer.draw_rect(math.floor(tx), math.floor(cy - (fh + 4 * SCALE) * 0.5), math.ceil(bw), math.ceil(fh + 4 * SCALE), b_bg)
+      renderer.draw_text(sf, br.name, math.floor(tx + ph * 0.5), ty, C.white)
+      tx = tx + bw + math.floor(ph * 0.5)
+    end
+
+    local msg = truncate_text(sf, commit.message, layout.msg_abs_x + layout.msg_max_w - tx)
+    if msg ~= "" then renderer.draw_text(sf, msg, math.floor(tx), ty, style.text) end
+
+    if layout.show_meta then
+      renderer.draw_text(sf, truncate_text(sf, commit.author, layout.author_w - ph), math.floor(layout.author_abs_x), ty, style.dim)
+      renderer.draw_text(sf, commit.date, math.floor(layout.date_abs_x), ty, style.dim)
+    end
+
+    local cy1, cy2 = math.max(list_y, row_top), math.min(content_bot, row_top + rh)
+    if cy2 > cy1 then
+      self.hit_rects[#self.hit_rects + 1] = {
+        id = "commit:" .. commit.hash, x = x, y = cy1, w = w, h = cy2 - cy1,
+        payload = { kind = "select_commit", commit = commit },
+      }
+    end
+    ::skip_commit::
+  end
+end
+
+--------------------------------------------------------------------------------
+-- Tab 3: Branches & Remotes (Upstream / Downstream Management)
+--------------------------------------------------------------------------------
+
+function GitTimelineView:draw_branches_tab(x, content_y, w, content_h)
+  local sf, fh, pad = self.sf, self.fh, 10 * SCALE
+  local bar_h = math.floor(fh + 10 * SCALE)
+  local row_h = math.floor(fh + 10 * SCALE)
+  local cy = content_y + 6 * SCALE - self.scroll.y
+
+  local bx = x + pad
+  bx = self:add_btn("br:new", "+ Create Branch", bx, cy, bar_h, C.green, C.green_bg, { kind = "create_branch" })
+  self:add_btn("rem:add_up", "+ Add Upstream Remote", bx, cy, bar_h, C.purple, C.purple_bg, { kind = "add_upstream" })
+  cy = cy + bar_h + 8 * SCALE
+
+  renderer.draw_text(sf, "LOCAL BRANCHES & UPSTREAM TRACKING", x + pad, cy, C.blue)
+  cy = cy + row_h
+  for i, br in ipairs(self.branches) do
+    if cy + row_h >= content_y and cy <= content_y + content_h then
+      local ty = math.floor(cy + (row_h - fh) * 0.5)
+      local label = (br.is_current and "* " or "  ") .. br.name
+      if br.upstream then
+        label = label .. string.format("  →  %s (↑%d ↓%d)", br.upstream, br.ahead, br.behind)
+      else
+        label = label .. "  (no upstream)"
+      end
+      local rx = x + w - pad
+      if not br.is_current then
+        local rb_w = math.ceil(sf:get_width("Rebase") + 14 * SCALE)
+        rx = rx - rb_w
+        self:add_btn("br_rb:" .. i, "Rebase", rx, cy + 2, row_h - 4, C.purple, nil, { kind = "rebase_branch", branch = br.name })
+        rx = rx - 4 * SCALE
+        local mg_w = math.ceil(sf:get_width("Merge") + 14 * SCALE)
+        rx = rx - mg_w
+        self:add_btn("br_mg:" .. i, "Merge", rx, cy + 2, row_h - 4, C.cyan, nil, { kind = "merge_branch", branch = br.name })
+        rx = rx - 4 * SCALE
+        local co_w = math.ceil(sf:get_width("Checkout") + 14 * SCALE)
+        rx = rx - co_w
+        self:add_btn("br_co:" .. i, "Checkout", rx, cy + 2, row_h - 4, C.green, nil, { kind = "checkout_ref", ref = br.name })
+      else
+        local up_w = math.ceil(sf:get_width("Set Upstream") + 14 * SCALE)
+        rx = rx - up_w
+        self:add_btn("br_up:" .. i, "Set Upstream", rx, cy + 2, row_h - 4, C.orange, nil, { kind = "set_upstream", branch = br.name })
+      end
+      renderer.draw_text(sf, truncate_text(sf, label, math.max(40, rx - x - pad - 8 * SCALE)), x + pad, ty, br.is_current and C.green or style.text)
+    end
+    cy = cy + row_h
+  end
+
+  cy = cy + 8 * SCALE
+  renderer.draw_text(sf, "CONFIGURED REMOTES", x + pad, cy, C.purple)
+  cy = cy + row_h
+  if self.summary and self.summary.remotes then
+    for name, r in pairs(self.summary.remotes) do
+      if cy + row_h >= content_y and cy <= content_y + content_h then
+        local line = string.format("%s  →  %s", name, r.url)
+        renderer.draw_text(sf, truncate_text(sf, line, w - pad * 2), x + pad + 6 * SCALE, math.floor(cy + (row_h - fh) * 0.5), name == "upstream" and C.purple or style.text)
+      end
+      cy = cy + row_h
+    end
+  end
+end
+
+--------------------------------------------------------------------------------
+-- Tab 4 & 5: GitHub Issues & PRs
+--------------------------------------------------------------------------------
+
+function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
+  local sf, fh, pad = self.sf, self.fh, 10 * SCALE
+  local is_pr = (gh_idx == 2)
+  local bar_h = math.floor(fh + 10 * SCALE)
+
+  -- Top Filter & Create Bar
+  renderer.draw_rect(x, content_y, w, bar_h + 6 * SCALE, style.background3 or style.background)
+  local fx = x + pad
+  local fy = content_y + 3 * SCALE
+  local states = is_pr and { "open", "merged", "closed", "all" } or { "open", "closed", "all" }
+  for _, st in ipairs(states) do
+    local active = (self.gh_states[gh_idx] == st)
+    fx = self:add_btn("gh_st:" .. gh_idx .. ":" .. st, st:sub(1, 1):upper() .. st:sub(2), fx, fy, bar_h,
+      active and C.white or style.dim, active and C.blue_bg or nil, { kind = "gh_state", gh_idx = gh_idx, state = st })
+  end
+
+  local filter_txt = (self.gh_filters[gh_idx] ~= "") and ("Filter: " .. self.gh_filters[gh_idx]) or "🔍 Search"
+  fx = self:add_btn("gh_flt:" .. gh_idx, filter_txt, fx, fy, bar_h, C.cyan, nil, { kind = "gh_filter", gh_idx = gh_idx })
+  self:add_btn("gh_new:" .. gh_idx, is_pr and "+ New PR" or "+ New Issue", x + w - pad - math.ceil(sf:get_width(is_pr and "+ New PR" or "+ New Issue") + 14 * SCALE),
+    fy, bar_h, C.green, C.green_bg, { kind = is_pr and "new_pr" or "new_issue" })
+
+  local list_y = content_y + bar_h + 6 * SCALE
+  local list_h = math.max(0, content_h - (bar_h + 6 * SCALE))
+
+  if self.gh_loading[gh_idx] then
+    renderer.draw_text(sf, "Loading...", x + pad, list_y + pad, style.dim)
+    return
+  elseif self.gh_error[gh_idx] then
+    renderer.draw_text(sf, self.gh_error[gh_idx], x + pad, list_y + pad, C.red)
+    return
+  end
+
+  local items = self:filtered_gh_items(gh_idx)
+  if #items == 0 then
+    renderer.draw_text(sf, "No matching items.", x + pad, list_y + pad, style.dim)
+    return
+  end
+
+  local row_h = math.floor(fh * 2.7 + 10 * SCALE)
+  for i, item in ipairs(items) do
+    local iy = list_y + (i - 1) * row_h - self.scroll.y
+    if iy + row_h < list_y or iy > list_y + list_h then goto skip_gh end
+
+    local is_hov = (self.gh_hovered == i)
+    renderer.draw_rect(x, iy, w, row_h, is_hov and C.row_hover or style.background)
+    if i > 1 then
+      renderer.draw_rect(x + pad, iy, w - pad * 2, 1, C.row_div)
+    end
+
+    local top_y = iy + 4 * SCALE
+    local bot_y = iy + fh + 9 * SCALE
+    local lx = x + pad
+
+    -- State pill
+    local state = item.state or "OPEN"
+    lx = self:draw_badge(state, lx, top_y, fh + 4 * SCALE, status_color(state), { status_color(state)[1], status_color(state)[2], status_color(state)[3], 42 })
+
+    if is_pr and item.isDraft then
+      lx = self:draw_badge("Draft", lx, top_y, fh + 4 * SCALE, C.muted, C.pill_bg)
+    end
+    if is_pr and item.mergeable == "CONFLICTING" then
+      lx = self:draw_badge("⚠ Conflicts", lx, top_y, fh + 4 * SCALE, C.red, C.red_bg)
+    end
+
+    local num_str = "#" .. tostring(item.number or "?")
+    renderer.draw_text(sf, num_str, lx, top_y + 2 * SCALE, style.dim)
+    lx = lx + sf:get_width(num_str) + 6 * SCALE
+
+    -- Right-aligned action pills on hovered/selected row + date
+    local date_str = time_ago(item.createdAt or "")
+    local rx = x + w - pad - sf:get_width(date_str)
+    renderer.draw_text(sf, date_str, rx, top_y + 2 * SCALE, style.dim)
+
+    local ttl = truncate_text(sf, item.title or "(no title)", math.max(20, rx - lx - 8 * SCALE))
+    if ttl ~= "" then renderer.draw_text(sf, ttl, lx, top_y + 2 * SCALE, style.text) end
+
+    -- Second row: Author, branch info (PRs), Labels, + Quick Actions
+    local blx = x + pad
+    local author_login = type(item.author) == "table" and item.author.login or item.author
+    if author_login and author_login ~= "" then
+      local auth = "@" .. tostring(author_login)
+      renderer.draw_text(sf, auth, blx, bot_y, C.cyan)
+      blx = blx + sf:get_width(auth) + 8 * SCALE
+    end
+
+    if is_pr and item.headRefName and item.baseRefName then
+      local owner = (item.isCrossRepository and type(item.headRepositoryOwner) == "table" and item.headRepositoryOwner.login)
+        and (item.headRepositoryOwner.login .. ":") or ""
+      local br_info = owner .. item.headRefName .. " → " .. item.baseRefName
+      blx = self:draw_badge(truncate_text(sf, br_info, 220 * SCALE), blx, bot_y - 1, fh + 3 * SCALE, C.blue, C.blue_bg)
+    end
+
+    if type(item.labels) == "table" then
+      for _, lbl in ipairs(item.labels) do
+        if type(lbl) == "table" and lbl.name then
+          local hex = tostring(lbl.color or "888888")
+          local r = tonumber(hex:sub(1, 2), 16) or 140
+          local g = tonumber(hex:sub(3, 4), 16) or 140
+          local b = tonumber(hex:sub(5, 6), 16) or 140
+          if blx < x + w - 210 * SCALE then
+            blx = self:draw_badge(lbl.name, blx, bot_y - 1, fh + 3 * SCALE, { r, g, b, 240 }, { r, g, b, 45 })
+          end
+        end
+      end
+    end
+
+    -- Right-side row action pills
+    local ax = x + w - pad
+    local function put_row_act(aid, lbl, fg, bg, payload)
+      local bw = math.ceil(sf:get_width(lbl) + 12 * SCALE)
+      ax = ax - bw
+      if ax > blx + 4 * SCALE then
+        self:add_btn(aid, lbl, ax, bot_y - 2, fh + 5 * SCALE, fg, bg, payload)
+      end
+      ax = ax - 4 * SCALE
+    end
+    put_row_act("gh_web:" .. i, "Browser", style.dim, nil, { kind = "open_url", url = item.url })
+    if is_pr and item.number then
+      put_row_act("gh_df:" .. i, "Diff", C.cyan, nil, { kind = "pr_diff", number = item.number })
+      put_row_act("gh_co:" .. i, "Checkout", C.green, C.green_bg, { kind = "pr_checkout", number = item.number })
+    elseif (not is_pr) and item.number then
+      put_row_act("gh_ib:" .. i, "Branch", C.purple, C.purple_bg, { kind = "issue_branch", number = item.number, title = item.title })
+    end
+
+    local iy1, iy2 = math.max(list_y, iy), math.min(list_y + list_h, iy + row_h)
+    if iy2 > iy1 then
+      self.hit_rects[#self.hit_rects + 1] = {
+        id = "gh_row:" .. i, x = x, y = iy1, w = math.max(20, ax - x), h = iy2 - iy1,
+        payload = { kind = "gh_open", item = item, is_pr = is_pr, idx = i },
+      }
+    end
+    ::skip_gh::
+  end
+end
+
+--------------------------------------------------------------------------------
+-- Readers & Actions
+--------------------------------------------------------------------------------
 
 function GitTimelineView:open_in_editor(item, is_pr)
   local Doc = require "core.doc"
   local doc = Doc()
   local title = (is_pr and "PR #" or "Issue #") .. tostring(item.number) .. ".md"
-  doc.filename = title
-  doc.abs_filename = title
+  doc.filename, doc.abs_filename = title, title
   doc:insert(1, 1, "Loading " .. title .. "...\n")
   doc:clean()
-  
   pcall(function()
-    local syntax = require "plugins.syntax"
+    local syntax = require "core.syntax"
     local syn = syntax.get("dummy.md")
     if syn then doc.syntax = syn end
   end)
-  
   table.insert(core.docs, doc)
   local MarkdownView = require "plugins.markdown_view"
-  local view = MarkdownView(doc)
-  local node = core.root_view:get_primary_node()
-  node:add_view(view)
-  
-  local p_dir = core.project_dir or ""
-  local cmd_type = is_pr and "pr" or "issue"
-  
-  core.add_thread(function()
-    local tpl = "# {{.title}} (#{{.number}})\n**Status:** {{.state}} | **Author:** @{{.author.login}} | **Created:** {{timeago .createdAt}}\n**URL:** {{.url}}\n\n---\n\n{{if .body}}{{.body}}{{else}}*No description provided.*{{end}}\n\n---\n## Comments\n{{range .comments}}\n**@{{.author.login}}** ({{timeago .createdAt}})\n{{.body}}\n\n{{end}}"
-    local cmd = {"gh", cmd_type, "view", tostring(item.number), 
-                 "--json", "title,number,state,author,createdAt,url,body,comments",
-                 "--template", tpl}
-    if core.active_codespace then
-      local safe = "'" .. table.concat(cmd, " "):gsub("'", "'\\''") .. "'"
-      cmd = {"gh", "cs", "ssh", "-c", core.active_codespace.name, "--", "sh", "-c", safe}
-    end
-    
-    local p = process.start(cmd, { stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE, cwd = p_dir ~= "" and p_dir or nil })
-    if not p then return end
-    
-    local out_tbl = {}
-    while p:returncode() == nil do
-      local c = p:read_stdout(8192) or ""
-      if c ~= "" then table.insert(out_tbl, c) end
-      coroutine.yield(0.05)
-    end
-    while true do 
-      local c = p:read_stdout(8192) or ""
-      if c == "" then break end
-      table.insert(out_tbl, c)
-    end
-    local out = table.concat(out_tbl)
-    
-    out = out:gsub("\x1b%[[%d;]*[a-zA-Z]", "")
-    if out == "" then out = "Failed to load content." end
-    
+  core.root_view:get_primary_node():add_view(MarkdownView(doc))
+
+  local tpl = "# {{.title}} (#{{.number}})\n**Status:** {{.state}} | **Author:** @{{.author.login}} | **Created:** {{timeago .createdAt}}\n**URL:** {{.url}}\n\n---\n\n{{if .body}}{{.body}}{{else}}*No description provided.*{{end}}\n\n---\n## Comments\n{{range .comments}}\n**@{{.author.login}}** ({{timeago .createdAt}})\n{{.body}}\n\n{{end}}"
+  git_core.run_gh({
+    is_pr and "pr" or "issue", "view", tostring(item.number),
+    "--json", "title,number,state,author,createdAt,url,body,comments",
+    "--template", tpl,
+  }, core.project_dir or "", function(out)
+    local txt = (out or ""):gsub("\x1b%[[%d;]*[a-zA-Z]", "")
+    if txt == "" then txt = "Failed to load content." end
     doc:remove(1, 1, math.huge, math.huge)
-    doc:insert(1, 1, out)
+    doc:insert(1, 1, txt)
     doc:clean()
     core.redraw = true
   end)
 end
 
-function GitTimelineView:on_mouse_pressed(button, mx, my, clicks)
-  if button ~= "left" then return false end
+function GitTimelineView:open_diff_for(args, title)
+  git_core.run_git(args, core.project_dir or "", function(out, err)
+    if err or not out or out == "" then
+      self:set_feedback(err or "No diff output", err ~= nil)
+      return
+    end
+    local GitDiffView = require "plugins.git_diff_view"
+    core.root_view:get_primary_node():add_view(GitDiffView(out, title))
+    core.redraw = true
+  end)
+end
 
-  for _, tr in ipairs(self.tab_rects or {}) do
-    if mx >= tr.x and mx < tr.x+tr.w and my >= tr.y and my < tr.y+tr.h then
-      if self.active_tab ~= tr.idx then
-        self.scroll_pos[self.active_tab] = self.scroll.y
-        self.active_tab = tr.idx
-        self.scroll.y = self.scroll_pos[self.active_tab] or 0
-        self.commit_rects = {}
-        self.gh_item_rects = {}
-        self.gh_hovered = nil
+function GitTimelineView:inspect_commit(commit)
+  self.selected_commit = commit
+  local p_dir = core.project_dir or ""
+  local hash = commit.hash
+  if core.git_active_commit == hash then
+    if core.set_git_ghost_files then core.set_git_ghost_files({}, nil, nil) end
+    core.redraw = true
+    return
+  end
+
+  local cmd = (hash == "UNCOMMITTED") and { "status", "--porcelain" }
+    or { "diff-tree", "--no-commit-id", "--name-status", "-r", hash }
+
+  git_core.run_git(cmd, p_dir, function(out, err)
+    if err or not out then return end
+    local status_map = {}
+    if hash == "UNCOMMITTED" then
+      for sc, fp in out:gmatch("([%s%u%?][%u%?])%s+([^\r\n]+)") do
+        fp = fp:gsub('^"(.*)"$', "%1"):gsub("[/\\]+", PATHSEP)
+        local full = ((p_dir ~= "" and p_dir or "") .. PATHSEP .. fp):gsub("[/\\]+", PATHSEP)
+        if sc == "UU" or sc == "AA" or sc == "DD" or sc == "DU" or sc == "UD" or sc == "AU" or sc == "UA" then
+          status_map[full] = "conflict"
+        elseif sc:match("A") or sc == "??" then status_map[full] = "added"
+        elseif sc:match("D") then status_map[full] = "deleted"
+        elseif sc:match("M") then status_map[full] = "modified" end
+      end
+    else
+      for sc, fp in out:gmatch("([ADM])%s+([^\r\n]+)") do
+        fp = fp:gsub('^"(.*)"$', "%1"):gsub("[/\\]+", PATHSEP)
+        local full = ((p_dir ~= "" and p_dir or "") .. PATHSEP .. fp):gsub("[/\\]+", PATHSEP)
+        if sc == "A" then status_map[full] = "added"
+        elseif sc == "D" then status_map[full] = "deleted"
+        elseif sc == "M" then status_map[full] = "modified" end
+      end
+    end
+    if core.set_git_ghost_files then core.set_git_ghost_files(status_map, hash, p_dir) end
+    core.redraw = true
+  end)
+end
+
+function GitTimelineView:exec_action(p)
+  local p_dir = core.project_dir or ""
+  local function wrap_op(label, runner, skip_commits)
+    self.busy_action = label
+    core.redraw = true
+    return function(_, err)
+      self.busy_action = nil
+      if err then
+        self:set_feedback(label .. " failed: " .. tostring(err), true)
+      else
+        self:set_feedback(label .. " completed", false)
+      end
+      self:refresh_summary()
+      if not skip_commits then self:update_commits() end
+    end
+  end
+
+  if p.kind == "tab" then
+    if self.active_tab ~= p.idx then
+      self.scroll_pos[self.active_tab] = self.scroll.y
+      self.active_tab = p.idx
+      self.scroll.y = self.scroll_pos[self.active_tab] or 0
+      self.scroll.to.y = self.scroll.y
+      core.redraw = true
+    end
+  elseif p.kind == "refresh" then
+    self:refresh_all()
+  elseif p.kind == "fetch" then
+    self.busy_action = "Fetching"
+    git_core.fetch_all(p_dir, wrap_op("Fetch"))
+  elseif p.kind == "pull" then
+    self.busy_action = "Pulling"
+    git_core.pull_branch(p_dir, false, wrap_op("Pull"))
+  elseif p.kind == "push" then
+    self.busy_action = "Pushing"
+    git_core.push_branch(p_dir, {}, wrap_op("Push"))
+  elseif p.kind == "publish" and self.summary and self.summary.branch then
+    self.busy_action = "Publishing"
+    git_core.push_branch(p_dir, { set_upstream = true, branch = self.summary.branch }, wrap_op("Publish"))
+  elseif p.kind == "sync" then
+    self.busy_action = "Syncing"
+    git_core.sync_branch(p_dir, wrap_op("Sync"))
+  elseif p.kind == "sync_fork" and self.summary then
+    local br = self.summary.branch or "main"
+    local ref = self.summary.fork_upstream_ref or ("upstream/" .. br)
+    self.busy_action = "Syncing fork"
+    git_core.sync_upstream_fork(p_dir, br, ref, false, self.summary.upstream ~= nil, wrap_op("Sync Fork"))
+  elseif p.kind == "op_abort" and self.summary and self.summary.op_state then
+    git_core.abort_in_progress(p_dir, self.summary.op_state, wrap_op("Abort"))
+  elseif p.kind == "op_continue" and self.summary and self.summary.op_state then
+    git_core.continue_in_progress(p_dir, self.summary.op_state, wrap_op("Continue"))
+  elseif p.kind == "stage_conflict" then
+    if git_core.file_has_conflict_markers(p_dir, p.path) then
+      self:set_feedback("Resolve markers in " .. p.path .. " first", true)
+    else
+      git_core.stage_file(p_dir, p.path, wrap_op("Stage " .. p.path, nil, true))
+    end
+  elseif p.kind == "ours" then
+    git_core.resolve_ours(p_dir, p.path, wrap_op("Keep Ours", nil, true))
+  elseif p.kind == "theirs" then
+    git_core.resolve_theirs(p_dir, p.path, wrap_op("Keep Theirs", nil, true))
+  elseif p.kind == "stage" then
+    git_core.stage_file(p_dir, p.path, wrap_op("Stage", nil, true))
+  elseif p.kind == "unstage" then
+    git_core.unstage_file(p_dir, p.path, wrap_op("Unstage", nil, true))
+  elseif p.kind == "stage_all" then
+    git_core.run_git({ "add", "-A" }, p_dir, wrap_op("Stage All", nil, true))
+  elseif p.kind == "unstage_all" then
+    git_core.run_git({ "restore", "--staged", "." }, p_dir, wrap_op("Unstage All", nil, true))
+  elseif p.kind == "commit_prompt" then
+    core.command_view:enter("Commit Message", {
+      submit = function(msg)
+        git_core.commit_staged(p_dir, msg, wrap_op("Commit"))
+      end,
+    })
+  elseif p.kind == "open_file" then
+    local abs = p_dir .. PATHSEP .. p.path:gsub("[/\\]+", PATHSEP)
+    local doc = core.open_doc(abs)
+    if doc then
+      local dv = core.root_view:open_doc(doc)
+      if p.is_conflict and dv then
+        local cs = git_core.parse_conflicts(doc.lines)
+        if #cs > 0 then
+          doc:set_selection(cs[1].head_line, 1, cs[1].head_line, 1)
+          dv:scroll_to_line(cs[1].head_line, false, false)
+        end
+      end
+    end
+  elseif p.kind == "select_commit" then
+    self:inspect_commit(p.commit)
+  elseif p.kind == "commit_diff" then
+    self:open_diff_for({ "show", p.commit.hash }, p.commit.short_hash .. " (Diff)")
+  elseif p.kind == "cherry_pick" then
+    git_core.run_git({ "cherry-pick", p.commit.hash }, p_dir, wrap_op("Cherry-Pick " .. p.commit.short_hash))
+  elseif p.kind == "branch_from" then
+    core.command_view:enter("New Branch Name from " .. p.commit.short_hash, {
+      submit = function(name)
+        if name ~= "" then
+          git_core.run_git({ "checkout", "-b", name, p.commit.hash }, p_dir, wrap_op("Create Branch " .. name))
+        end
+      end,
+    })
+  elseif p.kind == "checkout_ref" then
+    git_core.run_git({ "checkout", p.ref }, p_dir, wrap_op("Checkout " .. p.ref))
+  elseif p.kind == "merge_branch" then
+    git_core.run_git({ "merge", p.branch }, p_dir, wrap_op("Merge " .. p.branch))
+  elseif p.kind == "rebase_branch" then
+    git_core.run_git({ "rebase", p.branch }, p_dir, wrap_op("Rebase " .. p.branch))
+  elseif p.kind == "create_branch" then
+    core.command_view:enter("Create & Checkout Branch", {
+      submit = function(name)
+        if name ~= "" then git_core.run_git({ "checkout", "-b", name }, p_dir, wrap_op("Create Branch " .. name)) end
+      end,
+    })
+  elseif p.kind == "set_upstream" then
+    core.command_view:enter("Set Upstream (e.g. origin/" .. p.branch .. ")", {
+      text = "origin/" .. p.branch,
+      submit = function(up)
+        if up ~= "" then git_core.run_git({ "branch", "--set-upstream-to=" .. up, p.branch }, p_dir, wrap_op("Set Upstream", nil, true)) end
+      end,
+    })
+  elseif p.kind == "add_upstream" then
+    core.command_view:enter("Upstream Repository URL", {
+      submit = function(url)
+        if url ~= "" then
+          git_core.run_git({ "remote", "add", "upstream", url }, p_dir, function(_, err)
+            if err then
+              self:set_feedback("Add upstream failed: " .. err, true)
+            else
+              git_core.fetch_all(p_dir, wrap_op("Add Upstream & Fetch", nil, true))
+            end
+          end)
+        end
+      end,
+    })
+  elseif p.kind == "copy" then
+    system.set_clipboard(p.text)
+    self:set_feedback("Copied: " .. p.text, false)
+  elseif p.kind == "gh_state" then
+    self.gh_states[p.gh_idx] = p.state
+    self.scroll.y, self.scroll.to.y = 0, 0
+    self:fetch_gh(p.gh_idx)
+  elseif p.kind == "gh_filter" then
+    core.command_view:enter("Filter " .. (p.gh_idx == 1 and "Issues" or "PRs"), {
+      text = self.gh_filters[p.gh_idx] or "",
+      submit = function(txt)
+        self.gh_filters[p.gh_idx] = txt or ""
+        core.redraw = true
+      end,
+    })
+  elseif p.kind == "new_issue" then
+    core.command_view:enter("New GitHub Issue Title", {
+      submit = function(title)
+        if title and title:match("%S") then
+          git_core.run_gh({ "issue", "create", "--title", title, "--body", "" }, p_dir, function(out, err)
+            if err then self:set_feedback("Issue create failed: " .. err, true)
+            else self:set_feedback("Created issue: " .. (out or ""), false); self:fetch_gh(1) end
+          end)
+        end
+      end,
+    })
+  elseif p.kind == "new_pr" then
+    core.command_view:enter("New Pull Request Title", {
+      submit = function(title)
+        if title and title:match("%S") then
+          git_core.run_gh({ "pr", "create", "--title", title, "--body", "" }, p_dir, function(out, err)
+            if err then self:set_feedback("PR create failed: " .. err, true)
+            else self:set_feedback("Created PR: " .. (out or ""), false); self:fetch_gh(2) end
+          end)
+        end
+      end,
+    })
+  elseif p.kind == "gh_open" then
+    if p.item.number then self:open_in_editor(p.item, p.is_pr) end
+  elseif p.kind == "open_url" then
+    open_url(p.url)
+  elseif p.kind == "pr_checkout" then
+    self.busy_action = "Checking out PR #" .. tostring(p.number)
+    git_core.run_gh({ "pr", "checkout", tostring(p.number) }, p_dir, wrap_op("Checkout PR #" .. tostring(p.number)))
+  elseif p.kind == "pr_diff" then
+    git_core.run_gh({ "pr", "diff", tostring(p.number) }, p_dir, function(out, err)
+      if err or not out or out == "" then
+        self:set_feedback(err or "No PR diff", err ~= nil)
+      else
+        local GitDiffView = require "plugins.git_diff_view"
+        core.root_view:get_primary_node():add_view(GitDiffView(out, "PR #" .. tostring(p.number) .. " (Diff)"))
         core.redraw = true
       end
-      return true
-    end
+    end)
+  elseif p.kind == "issue_branch" then
+    local slug = tostring(p.title or "issue"):lower():gsub("[^%w]+", "-"):gsub("^%-+", ""):gsub("%-+$", ""):sub(1, 24)
+    local bname = string.format("issue-%d-%s", p.number, slug ~= "" and slug or "work")
+    git_core.run_git({ "checkout", "-b", bname }, p_dir, wrap_op("Branch " .. bname))
   end
+end
 
-  local rr = self.refresh_rect
-  if rr and mx >= rr.x and mx < rr.x+rr.w and my >= rr.y and my < rr.y+rr.h then
-    if self.active_tab == 1 then
-      self:update_commits()
-    else
-      self:fetch_gh(self.active_tab - 1)
-    end
-    return true
-  end
-
-  if self._content_y and my < self._content_y then
-    return true
-  end
-
+function GitTimelineView:on_mouse_pressed(button, mx, my, clicks)
+  if button ~= "left" then return false end
   if GitTimelineView.super.on_mouse_pressed(self, button, mx, my, clicks) then
     return true
   end
-
-  if self.active_tab > 1 and clicks >= 1 then
-    for _, ir in ipairs(self.gh_item_rects or {}) do
-      if mx >= ir.x and mx < ir.x+ir.w and my >= ir.y and my < ir.y+ir.h then
-        if ir.item.number then
-          self:open_in_editor(ir.item, self.active_tab == 3)
-        end
-        return true
-      end
+  -- Check rects in reverse order so top-most buttons take priority over background row hitboxes
+  for i = #(self.hit_rects or {}), 1, -1 do
+    local r = self.hit_rects[i]
+    if mx >= r.x and mx < (r.x + r.w) and my >= r.y and my < (r.y + r.h) then
+      if r.payload then self:exec_action(r.payload) end
+      return true
     end
   end
-
-  if self.active_tab == 1 and clicks >= 1 then
-    for _, cr in ipairs(self.commit_rects or {}) do
-      if mx >= cr.x and mx < cr.x+cr.w and my >= cr.y and my < cr.y+cr.h then
-        local hash = cr.commit.hash
-        
-        -- Close any currently open diff views from previous commits
-        local GitDiffView = require "plugins.git_diff_view"
-        for _, v in ipairs(core.root_view.root_node:get_children()) do
-          if v:is(GitDiffView) then
-            local v_node = core.root_view.root_node:get_node_for_view(v)
-            if v_node then
-              v_node:close_view(core.root_view.root_node, v)
-            end
-          end
-        end
-        
-        if core.git_active_commit == hash then
-          if core.set_git_ghost_files then
-            core.set_git_ghost_files({}, nil, nil)
-          end
-          
-          core.redraw = true
-          return true
-        end
-
-        core.add_thread(function()
-          local p_dir = core.project_dir or ""
-          -- Treeview Ghost Files
-          local cmd_status
-          if hash == "UNCOMMITTED" then
-            cmd_status = {"git", "status", "--porcelain"}
-          else
-            cmd_status = {"git", "diff-tree", "--no-commit-id", "--name-status", "-r", hash}
-          end
-          
-          local p_status = process.start(cmd_status, { cwd = p_dir ~= "" and p_dir or nil, stdout = process.REDIRECT_PIPE })
-          if p_status then
-            local out_tbl = {}
-            while p_status:returncode() == nil do
-              local c = p_status:read_stdout(8192) or ""
-              if c ~= "" then table.insert(out_tbl, c) end
-              coroutine.yield(0.05)
-            end
-            while true do 
-              local c = p_status:read_stdout(8192) or ""
-              if c == "" then break end
-              table.insert(out_tbl, c)
-            end
-            local out = table.concat(out_tbl)
-            
-            local status_map = {}
-            local diff_files = {}
-            if hash == "UNCOMMITTED" then
-              for status_char, file_path in out:gmatch("([%s%u%?][%u%?])%s+([^\r\n]+)") do
-                file_path = file_path:gsub('^"(.*)"$', '%1')
-                local norm_path = file_path:gsub("[/\\]+", PATHSEP)
-                local full_path = (p_dir ~= "" and p_dir or "") .. PATHSEP .. norm_path
-                full_path = full_path:gsub("[/\\]+", PATHSEP)
-                table.insert(diff_files, file_path)
-                if status_char:match("A") or status_char:match("%?%?") then status_map[full_path] = "added"
-                elseif status_char:match("D") then status_map[full_path] = "deleted"
-                elseif status_char:match("M") then status_map[full_path] = "modified"
-                end
-              end
-            else
-              for status_char, file_path in out:gmatch("([ADM])%s+([^\r\n]+)") do
-                file_path = file_path:gsub('^"(.*)"$', '%1')
-                local norm_path = file_path:gsub("[/\\]+", PATHSEP)
-                local full_path = (p_dir ~= "" and p_dir or "") .. PATHSEP .. norm_path
-                full_path = full_path:gsub("[/\\]+", PATHSEP)
-                table.insert(diff_files, file_path)
-                if status_char == "A" then status_map[full_path] = "added"
-                elseif status_char == "D" then status_map[full_path] = "deleted"
-                elseif status_char == "M" then status_map[full_path] = "modified"
-                end
-              end
-            end
-            
-            if core.set_git_ghost_files then
-              core.set_git_ghost_files(status_map, hash, p_dir)
-            end
-            
-            core.redraw = true
-          end
-        end)
-        return true
-      end
-    end
-  end
-  
   return true
 end
 
 function GitTimelineView:on_mouse_moved(mx, my, dx, dy)
-  if self.active_tab > 1 then
-    local prev = self.gh_hovered
-    self.gh_hovered = nil
-    if not self._content_y or my >= self._content_y then
-      for i, ir in ipairs(self.gh_item_rects or {}) do
-        if mx >= ir.x and mx < ir.x+ir.w and my >= ir.y and my < ir.y+ir.h then
-          self.gh_hovered = i
-          break
-        end
+  local prev = self.hover_id
+  self.hover_id = nil
+  self.gh_hovered = nil
+  for i = #(self.hit_rects or {}), 1, -1 do
+    local r = self.hit_rects[i]
+    if mx >= r.x and mx < (r.x + r.w) and my >= r.y and my < (r.y + r.h) then
+      self.hover_id = r.id
+      if r.payload and r.payload.kind == "gh_open" then
+        self.gh_hovered = r.payload.idx
       end
+      break
     end
-    if self.gh_hovered ~= prev then core.redraw = true end
-  else
-    self.gh_hovered = nil
   end
+  if self.hover_id ~= prev then core.redraw = true end
   return GitTimelineView.super.on_mouse_moved(self, mx, my, dx, dy)
 end
 
 function GitTimelineView:on_mouse_left()
-  if GitTimelineView.super.on_mouse_left then
-    GitTimelineView.super.on_mouse_left(self)
-  end
-  if self.gh_hovered then
-    self.gh_hovered = nil
+  if GitTimelineView.super.on_mouse_left then GitTimelineView.super.on_mouse_left(self) end
+  if self.hover_id or self.gh_hovered then
+    self.hover_id, self.gh_hovered = nil, nil
     core.redraw = true
   end
 end
-
--- ─── Commands ─────────────────────────────────────────────────────────────────
 
 local timeline_view = nil
 
@@ -1182,8 +1417,6 @@ command.add(nil, {
       timeline_view = GitTimelineView()
       local node = core.root_view.root_node:get_node_for_view(treeview)
       if node then
-        -- locked={y=true} marks this as a locked sidebar section so
-        -- get_active_node_default() never routes other panels into it.
         node:split("down", timeline_view, { y = true }, true)
       else
         core.root_view:get_primary_node():split("down", timeline_view, { y = true }, true)
@@ -1191,14 +1424,18 @@ command.add(nil, {
     end
   end,
   ["git-timeline:refresh"] = function()
-    if timeline_view then timeline_view:update_commits() end
+    if timeline_view then timeline_view:refresh_all() end
+  end,
+  ["git-timeline:sync"] = function()
+    if timeline_view then timeline_view:exec_action({ kind = "sync" }) end
+  end,
+  ["git-timeline:sync-fork"] = function()
+    if timeline_view then timeline_view:exec_action({ kind = "sync_fork" }) end
   end,
 })
 
--- ─── Status bar item ──────────────────────────────────────────────────────────
-
 return {
-  name        = "Git Timeline",
-  description = "A VS Code-style git graph and commit history viewer.",
-  version     = "2.0",
+  name = "Git Timeline",
+  description = "Git Source Control, Upstream/Downstream Sync, Commit Graph, and GitHub Issues & PRs.",
+  version = "3.0",
 }

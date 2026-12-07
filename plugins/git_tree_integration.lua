@@ -38,7 +38,12 @@ end
 
 function treeview:get_item_text(item, active, hovered)
   local text, font, color = old_get_item_text(self, item, active, hovered)
-  if item.git_status == "added" then
+  local abs_norm = item.abs_filename and item.abs_filename:lower():gsub("[/\\]+", PATHSEP)
+  local is_conflict = (item.git_status == "conflict")
+    or (abs_norm and core.git_conflict_files and core.git_conflict_files[abs_norm] ~= nil)
+  if is_conflict then
+    color = _COLOR_CACHE_2
+  elseif item.git_status == "added" then
     color = _COLOR_CACHE_0 -- Green
   elseif item.git_status == "deleted" then
     color = _COLOR_CACHE_2 -- Red
@@ -50,17 +55,26 @@ end
 
 function treeview:draw_item_text(item, active, hovered, x, y, w, h)
   old_draw_item_text(self, item, active, hovered, x, y, w, h)
-  
-  if item.git_status then
+
+  local abs_norm = item.abs_filename and item.abs_filename:lower():gsub("[/\\]+", PATHSEP)
+  local st = item.git_status
+  if abs_norm and core.git_conflict_files and core.git_conflict_files[abs_norm] then
+    st = "conflict"
+  end
+
+  if st then
     local badge = ""
     local badge_color = style.text
-    if item.git_status == "added" then
+    if st == "conflict" then
+      badge = "!"
+      badge_color = _COLOR_CACHE_2
+    elseif st == "added" then
       badge = "A"
       badge_color = _COLOR_CACHE_0
-    elseif item.git_status == "deleted" then
+    elseif st == "deleted" then
       badge = "D"
       badge_color = _COLOR_CACHE_2
-    elseif item.git_status == "modified" then
+    elseif st == "modified" then
       badge = "M"
       badge_color = _COLOR_CACHE_1
     end
@@ -156,8 +170,8 @@ function treeview:check_cache()
             while true do
               current = current:match("^(.*)[/\\][^/\\]+$")
               if not current or current == "" then break end
-              if not folder_tally[current] then folder_tally[current] = { added = 0, deleted = 0, modified = 0 } end
-              folder_tally[current][f.git_status] = folder_tally[current][f.git_status] + 1
+              if not folder_tally[current] then folder_tally[current] = { added = 0, deleted = 0, modified = 0, conflict = 0 } end
+              folder_tally[current][f.git_status] = (folder_tally[current][f.git_status] or 0) + 1
             end
           end
         end

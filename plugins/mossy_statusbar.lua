@@ -218,61 +218,70 @@ function StatusView:get_item_visible_area(item)
 end
 core.status_view.get_item_visible_area = StatusView.get_item_visible_area
 
--- ── 2. Git Branch Indicator ───────────────────────────────────────────────────
-local current_branch = nil
-local last_check     = 0
-local check_interval = 10 -- seconds: git branch check (low-priority background task)
-local git_checking   = false
+-- ── 2. Git Branch, Upstream/Downstream & Conflict Indicator ───────────────────
+local ok_git_core, git_core = pcall(require, "libraries.git_core")
+if not ok_git_core then git_core = nil end
+
+local current_branch     = nil
+local current_summary    = nil
+local last_check         = 0
+local check_interval     = 10 -- seconds: low-priority background check
+local git_checking       = false
+local _GIT_WARN_COLOR    = { 245, 165, 65, 255 }
 
 local function check_git_branch()
   if not core.project_dir then
-    current_branch = nil
+    current_branch, current_summary = nil, nil
     return
   end
 
-  -- Fast-path check: Only spawn git if .git directory/file exists in the project
   local git_info = system.get_file_info(core.project_dir .. PATHSEP .. ".git")
   if not git_info then
-    current_branch = nil
+    current_branch, current_summary = nil, nil
+    return
+  end
+
+  if git_core and git_core.get_repo_summary then
+    git_checking = true
+    git_core.get_repo_summary(core.project_dir, function(summary)
+      git_checking = false
+      if summary and summary.branch then
+        current_branch  = summary.branch
+        current_summary = summary
+        local cmap = {}
+        for _, c in ipairs(summary.conflicts or {}) do
+          local abs = (core.project_dir:gsub("[/\\]+$", "") .. PATHSEP .. c.path:gsub("[/\\]+", PATHSEP)):lower()
+          cmap[abs] = c.code
+        end
+        core.git_conflict_files = cmap
+      else
+        current_branch, current_summary = nil, nil
+      end
+      core.redraw = true
+    end)
     return
   end
 
   git_checking = true
   local p = process.start(
-    { "git", "branch", "--show-current" }, 
-    {
-      stdout = process.REDIRECT_PIPE,
-      stderr = process.REDIRECT_DISCARD,
-      cwd    = core.project_dir
-    }
+    { "git", "branch", "--show-current" },
+    { stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_DISCARD, cwd = core.project_dir }
   )
-  
-  if not p then 
-    current_branch = nil
+  if not p then
+    current_branch, current_summary = nil, nil
     git_checking = false
-    return 
+    return
   end
-
   local output = ""
   local start_time = system.get_time()
   while p:running() do
-    if system.get_time() - start_time > 3 then
-      p:kill()
-      break
-    end
+    if system.get_time() - start_time > 3 then p:kill(); break end
     local chunk = p:read_stdout()
-    if chunk and #chunk > 0 then
-      output = output .. chunk
-    end
+    if chunk and #chunk > 0 then output = output .. chunk end
     coroutine.yield(0.2)
   end
-  
-  -- Drain remaining output
   local chunk = p:read_stdout()
-  if chunk and #chunk > 0 then 
-    output = output .. chunk 
-  end
-
+  if chunk and #chunk > 0 then output = output .. chunk end
   if p:returncode() == 0 and #output > 0 then
     current_branch = output:match("^%s*(.-)%s*$")
     if current_branch == "" then current_branch = nil end
@@ -283,12 +292,19 @@ local function check_git_branch()
   core.redraw = true
 end
 
--- Register the Git branch item on the far left of the status bar
+function core.refresh_git_status_indicator()
+  last_check = system.get_time()
+  if not git_checking then
+    core.add_thread(check_git_branch)
+  end
+end
+
+-- Register the Git branch + upstream/downstream + conflict indicator on the left
 core.status_view:add_item({
   name = "mossy:git_branch",
   alignment = core.status_view.Item.LEFT,
   position = 1,
-  tooltip = "Current Git Branch",
+  tooltip = "Git Branch, Upstream Sync & Conflicts (Click to open Git panel)",
   get_item = function()
     local now = system.get_time()
     if now - last_check > check_interval and not git_checking then
@@ -296,23 +312,41 @@ core.status_view:add_item({
       core.add_thread(check_git_branch)
     end
 
-    if not current_branch then 
-      return {} 
+    if not current_branch then
+      return {}
     end
 
-    -- Read style.text at draw time — the draw hook will have already swapped
-    -- it to status_text, so this correctly goes dark on a light status bar.
     local fg = style.text
-    
-    -- Octicon git-branch glyph (\u{f418}) rendered in FiraCodeNerdFont (style.icon_font)
-    return {
+    local s = current_summary
+    local suffix = ""
+    if s then
+      if s.upstream then
+        if (s.ahead or 0) > 0 or (s.behind or 0) > 0 then
+          suffix = suffix .. string.format(" ↑%d↓%d", s.ahead or 0, s.behind or 0)
+        end
+      else
+        suffix = suffix .. " *"
+      end
+      if s.fork_upstream_ref and ((s.fork_ahead or 0) > 0 or (s.fork_behind or 0) > 0) then
+        suffix = suffix .. string.format(" ⇄%d/%d", s.fork_ahead or 0, s.fork_behind or 0)
+      end
+    end
+
+    local items = {
       fg,
       style.icon_font or style.font,
       "\u{f418}",
       style.font,
-      " " .. current_branch,
-      core.status_view.separator2
+      " " .. current_branch .. suffix,
     }
+
+    local conf_n = (s and s.conflicts) and #s.conflicts or 0
+    if conf_n > 0 then
+      items[#items + 1] = _GIT_WARN_COLOR
+      items[#items + 1] = string.format(" ⚠ %d", conf_n)
+    end
+    items[#items + 1] = core.status_view.separator2
+    return items
   end,
   command = "git-timeline:toggle",
 })
