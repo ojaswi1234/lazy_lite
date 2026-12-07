@@ -193,7 +193,8 @@ end
 function GitTimelineView:set_feedback(msg, is_err)
   self.action_feedback = { msg = msg, is_err = is_err, at = system.get_time() }
   if is_err then
-    core.error("[Git] %s", tostring(msg))
+    -- Use core.warn (not core.error) so expected Git rejections don't trigger Lua crash/healer dialogs
+    core.warn("[Git] %s", tostring(msg))
   else
     core.log("[Git] %s", tostring(msg))
   end
@@ -1297,13 +1298,41 @@ function GitTimelineView:exec_action(p)
     git_core.pull_branch(p_dir, false, wrap_op("Pull"))
   elseif p.kind == "push" then
     self.busy_action = "Pushing"
-    git_core.push_branch(p_dir, {}, wrap_op("Push"))
+    local cb = wrap_op("Push")
+    git_core.push_branch(p_dir, {}, function(out, err)
+      if err and (err:find("non%-fast%-forward", 1, false) or err:find("fetch first", 1, true)) then
+        self.busy_action = nil
+        git_core.fetch_all(p_dir, function()
+          self:set_feedback("Push rejected (behind/diverged) — Pull or use ↑f Lease.", true)
+          self:refresh_summary()
+          self:update_commits()
+        end)
+        return
+      end
+      cb(out, err)
+    end)
   elseif p.kind == "push_lease" then
     self.busy_action = "Force-pushing (lease)"
     git_core.push_branch(p_dir, { force_with_lease = true }, wrap_op("Push --force-with-lease"))
   elseif p.kind == "publish" and self.summary and self.summary.branch then
+    local br = self.summary.branch
     self.busy_action = "Publishing"
-    git_core.push_branch(p_dir, { set_upstream = true, branch = self.summary.branch }, wrap_op("Publish"))
+    local cb = wrap_op("Publish")
+    git_core.push_branch(p_dir, { set_upstream = true, branch = br }, function(out, err)
+      if err and (err:find("non%-fast%-forward", 1, false) or err:find("fetch first", 1, true)) then
+        -- Remote branch already exists; fetch and link upstream tracking so Pull / ↑f Lease become available
+        git_core.run_git({ "fetch", "origin", br }, p_dir, function()
+          git_core.run_git({ "branch", "--set-upstream-to=origin/" .. br, br }, p_dir, function()
+            self.busy_action = nil
+            self:set_feedback("Remote origin/" .. br .. " diverged — linked upstream. Use ↓ Pull or ↑f Lease.", true)
+            self:refresh_summary()
+            self:update_commits()
+          end)
+        end)
+        return
+      end
+      cb(out, err)
+    end)
   elseif p.kind == "sync" then
     self.busy_action = "Syncing"
     git_core.sync_branch(p_dir, wrap_op("Sync"))

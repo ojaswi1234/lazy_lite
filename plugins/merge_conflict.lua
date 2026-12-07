@@ -247,7 +247,7 @@ local function stage_doc_resolved(doc)
   local file_name = doc.abs_filename:match("[^/\\]+$") or doc.abs_filename
   git_core.stage_file(file_dir, file_name, function(_, err)
     if err then
-      core.error("Failed to stage %s: %s", file_name, tostring(err))
+      core.warn("Failed to stage %s: %s", file_name, tostring(err))
     else
       core.log("Staged resolved file: %s", file_name)
       doc._had_merge_conflicts = false
@@ -269,7 +269,7 @@ local function resolve_unmerged_whole_file(doc, side)
   local fn = (side == "ours") and git_core.resolve_ours or git_core.resolve_theirs
   fn(file_dir, file_name, function(_, err)
     if err then
-      core.error("Failed to apply --%s on %s: %s", side, file_name, tostring(err))
+      core.warn("Failed to apply --%s on %s: %s", side, file_name, tostring(err))
     else
       pcall(function() doc:reload() end)
       doc._had_merge_conflicts = false

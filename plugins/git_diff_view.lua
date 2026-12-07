@@ -273,7 +273,7 @@ function GitDiffView:on_mouse_pressed(button, x, y, clicks)
           core.command_view:enter("Approval Comment (optional) for PR #" .. pr_num, {
             submit = function(body)
               git_core.submit_pr_review(cwd, pr_num, "approve", body, function(_, err)
-                if err then core.error("[PR Review] %s", err) else core.log("[PR Review] Approved PR #%s", pr_num) end
+                if err then core.warn("[PR Review] %s", err) else core.log("[PR Review] Approved PR #%s", pr_num) end
               end)
             end,
           })
@@ -282,7 +282,7 @@ function GitDiffView:on_mouse_pressed(button, x, y, clicks)
           core.command_view:enter(title .. " for PR #" .. pr_num, {
             submit = function(body)
               git_core.submit_pr_review(cwd, pr_num, r.act, body, function(_, err)
-                if err then core.error("[PR Review] %s", err) else core.log("[PR Review] Submitted %s on PR #%s", r.act, pr_num) end
+                if err then core.warn("[PR Review] %s", err) else core.log("[PR Review] Submitted %s on PR #%s", r.act, pr_num) end
               end)
             end,
           })
@@ -291,7 +291,7 @@ function GitDiffView:on_mouse_pressed(button, x, y, clicks)
             text = "squash",
             submit = function(method)
               git_core.merge_pr(cwd, pr_num, method, false, function(_, err)
-                if err then core.error("[PR Merge] %s", err)
+                if err then core.warn("[PR Merge] %s", err)
                 else
                   core.log("[PR Merge] Merged PR #%s (%s)", pr_num, method)
                   local command = require "core.command"
@@ -317,7 +317,7 @@ function GitDiffView:on_mouse_pressed(button, x, y, clicks)
           submit = function(body)
             git_core.submit_pr_line_comment(cwd, pr_num, st.file, st.line_num, st.side, body, function(_, err)
               if err then
-                core.error("[PR Line Comment] %s", err)
+                core.warn("[PR Line Comment] %s", err)
               else
                 self.commented_lines[line] = true
                 core.log("[PR Line Comment] Posted on %s:%d", st.file, st.line_num)
