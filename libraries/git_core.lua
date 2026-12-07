@@ -554,48 +554,83 @@ local function detect_git_op_state(cwd)
 end
 
 function M.get_repo_summary(cwd, callback)
-  M.run_git({"status", "--porcelain=v1", "-b"}, cwd, function(stat_out, stat_err)
-    if stat_err then
-      if callback then callback(nil, stat_err) end
+  M.run_git({"rev-parse", "--show-toplevel"}, cwd, function(top_out, top_err)
+    local repo_root = (not top_err and top_out) and top_out:match("^%s*(.-)%s*$") or nil
+    if repo_root == "" then repo_root = nil end
+    if repo_root then
+      repo_root = repo_root:gsub("[/\\]+$", ""):gsub("/", PATHSEP)
+    end
+    local git_cwd = repo_root or cwd
+
+    M.run_git({"status", "--porcelain=v1", "-b"}, git_cwd, function(stat_out, stat_err)
+      if stat_err then
+        if callback then callback(nil, stat_err) end
+        return
+      end
+      local summary = M.parse_porcelain_v1_b(stat_out)
+      summary.repo_root = repo_root or cwd
+      summary.op_state = detect_git_op_state(git_cwd)
+
+      M.run_git({"remote", "-v"}, git_cwd, function(rem_out)
+        summary.remotes = parse_remotes(rem_out)
+        if summary.remotes.upstream and summary.branch and not summary.detached then
+          local up_ref = "upstream/" .. summary.branch
+          M.run_git({"rev-list", "--left-right", "--count", up_ref .. "...HEAD"}, git_cwd, function(rev_out, rev_err)
+            if not rev_err and rev_out then
+              local behind, ahead = rev_out:match("(%d+)%s+(%d+)")
+              if behind and ahead then
+                summary.fork_upstream_ref = up_ref
+                summary.fork_behind = tonumber(behind) or 0
+                summary.fork_ahead  = tonumber(ahead) or 0
+              end
+            else
+              M.run_git({"rev-list", "--left-right", "--count", "upstream/HEAD...HEAD"}, git_cwd, function(r2, e2)
+                if not e2 and r2 then
+                  local b2, a2 = r2:match("(%d+)%s+(%d+)")
+                  if b2 and a2 then
+                    summary.fork_upstream_ref = "upstream/HEAD"
+                    summary.fork_behind = tonumber(b2) or 0
+                    summary.fork_ahead  = tonumber(a2) or 0
+                  end
+                end
+                if callback then callback(summary, nil) end
+              end)
+              return
+            end
+            if callback then callback(summary, nil) end
+          end)
+        else
+          if callback then callback(summary, nil) end
+        end
+      end)
+    end)
+  end)
+end
+
+-- Queries exact porcelain status code (e.g. "UU", " M", "M ") for a single file path
+-- inside its own parent directory so nested repos / multi-folder workspaces always resolve cleanly.
+function M.get_file_git_status(abs_path, callback)
+  if not abs_path or abs_path == "" then
+    if callback then callback(nil) end
+    return
+  end
+  local dir = abs_path:match("^(.*)[/\\][^/\\]+$")
+  local name = abs_path:match("[^/\\]+$")
+  if not dir or not name then
+    if callback then callback(nil) end
+    return
+  end
+  M.run_git({"status", "--porcelain=v1", "--", name}, dir, function(out, err)
+    if err or not out or not out:match("%S") then
+      if callback then callback(nil) end
       return
     end
-    local summary = M.parse_porcelain_v1_b(stat_out)
-    summary.op_state = detect_git_op_state(cwd)
-
-    M.run_git({"remote", "-v"}, cwd, function(rem_out)
-      summary.remotes = parse_remotes(rem_out)
-      -- If a dedicated `upstream` fork remote exists, measure ahead/behind against it too
-      if summary.remotes.upstream and summary.branch and not summary.detached then
-        local up_ref = "upstream/" .. summary.branch
-        M.run_git({"rev-list", "--left-right", "--count", up_ref .. "...HEAD"}, cwd, function(rev_out, rev_err)
-          if not rev_err and rev_out then
-            local behind, ahead = rev_out:match("(%d+)%s+(%d+)")
-            if behind and ahead then
-              summary.fork_upstream_ref = up_ref
-              summary.fork_behind = tonumber(behind) or 0
-              summary.fork_ahead  = tonumber(ahead) or 0
-            end
-          else
-            -- Fall back to upstream/main or upstream/master when branch is a local feature branch
-            M.run_git({"rev-list", "--left-right", "--count", "upstream/HEAD...HEAD"}, cwd, function(r2, e2)
-              if not e2 and r2 then
-                local b2, a2 = r2:match("(%d+)%s+(%d+)")
-                if b2 and a2 then
-                  summary.fork_upstream_ref = "upstream/HEAD"
-                  summary.fork_behind = tonumber(b2) or 0
-                  summary.fork_ahead  = tonumber(a2) or 0
-                end
-              end
-              if callback then callback(summary, nil) end
-            end)
-            return
-          end
-          if callback then callback(summary, nil) end
-        end)
-      else
-        if callback then callback(summary, nil) end
-      end
-    end)
+    local line = out:match("([^\r\n]+)")
+    if line and #line >= 2 then
+      if callback then callback(line:sub(1, 2)) end
+    elseif callback then
+      callback(nil)
+    end
   end)
 end
 

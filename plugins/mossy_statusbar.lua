@@ -229,14 +229,27 @@ local check_interval     = 10 -- seconds: low-priority background check
 local git_checking       = false
 local _GIT_WARN_COLOR    = { 245, 165, 65, 255 }
 
+local function has_git_ancestor(dir)
+  local cur = dir
+  for _ = 1, 6 do
+    if not cur or cur == "" then break end
+    if system.get_file_info(cur:gsub("[/\\]+$", "") .. PATHSEP .. ".git") then
+      return true
+    end
+    local parent = cur:match("^(.*)[/\\][^/\\]+$")
+    if not parent or parent == cur then break end
+    cur = parent
+  end
+  return false
+end
+
 local function check_git_branch()
   if not core.project_dir then
     current_branch, current_summary = nil, nil
     return
   end
 
-  local git_info = system.get_file_info(core.project_dir .. PATHSEP .. ".git")
-  if not git_info then
+  if not has_git_ancestor(core.project_dir) then
     current_branch, current_summary = nil, nil
     return
   end
@@ -248,9 +261,10 @@ local function check_git_branch()
       if summary and summary.branch then
         current_branch  = summary.branch
         current_summary = summary
+        local base = summary.repo_root or core.project_dir
         local cmap = {}
         for _, c in ipairs(summary.conflicts or {}) do
-          local abs = (core.project_dir:gsub("[/\\]+$", "") .. PATHSEP .. c.path:gsub("[/\\]+", PATHSEP)):lower()
+          local abs = (base:gsub("[/\\]+$", "") .. PATHSEP .. c.path:gsub("[/\\]+", PATHSEP)):lower()
           cmap[abs] = c.code
         end
         core.git_conflict_files = cmap

@@ -206,9 +206,10 @@ function GitTimelineView:refresh_summary()
   git_core.get_repo_summary(p_dir, function(summary, err)
     if summary then
       self.summary = summary
+      local base = summary.repo_root or p_dir
       local cmap = {}
       for _, c in ipairs(summary.conflicts or {}) do
-        local abs = (p_dir:gsub("[/\\]+$", "") .. PATHSEP .. c.path:gsub("[/\\]+", PATHSEP)):lower()
+        local abs = (base:gsub("[/\\]+$", "") .. PATHSEP .. c.path:gsub("[/\\]+", PATHSEP)):lower()
         cmap[abs] = c.code
       end
       core.git_conflict_files = cmap
@@ -1262,6 +1263,7 @@ end
 
 function GitTimelineView:exec_action(p)
   local p_dir = core.project_dir or ""
+  local repo_dir = (self.summary and self.summary.repo_root) or p_dir
   local function wrap_op(label, runner, skip_commits)
     self.busy_action = label
     core.redraw = true
@@ -1315,32 +1317,45 @@ function GitTimelineView:exec_action(p)
   elseif p.kind == "op_continue" and self.summary and self.summary.op_state then
     git_core.continue_in_progress(p_dir, self.summary.op_state, wrap_op("Continue"))
   elseif p.kind == "stage_conflict" then
-    if git_core.file_has_conflict_markers(p_dir, p.path) then
+    local abs = (repo_dir:gsub("[/\\]+$", "")) .. PATHSEP .. p.path:gsub("[/\\]+", PATHSEP)
+    local abs_low = abs:lower()
+    for _, d in ipairs(core.docs or {}) do
+      if d.abs_filename and d.abs_filename:lower() == abs_low then
+        if #git_core.parse_conflicts(d.lines) > 0 then
+          self:set_feedback("Resolve markers in " .. p.path .. " first", true)
+          return
+        end
+        if d:is_dirty() then pcall(function() d:save() end) end
+        d._had_merge_conflicts = false
+        break
+      end
+    end
+    if git_core.file_has_conflict_markers(repo_dir, p.path) then
       self:set_feedback("Resolve markers in " .. p.path .. " first", true)
     else
-      git_core.stage_file(p_dir, p.path, wrap_op("Stage " .. p.path, nil, true))
+      git_core.stage_file(repo_dir, p.path, wrap_op("Stage " .. p.path, nil, true))
     end
   elseif p.kind == "ours" then
-    git_core.resolve_ours(p_dir, p.path, wrap_op("Keep Ours", nil, true))
+    git_core.resolve_ours(repo_dir, p.path, wrap_op("Keep Ours", nil, true))
   elseif p.kind == "theirs" then
-    git_core.resolve_theirs(p_dir, p.path, wrap_op("Keep Theirs", nil, true))
+    git_core.resolve_theirs(repo_dir, p.path, wrap_op("Keep Theirs", nil, true))
   elseif p.kind == "stage" then
-    git_core.stage_file(p_dir, p.path, wrap_op("Stage", nil, true))
+    git_core.stage_file(repo_dir, p.path, wrap_op("Stage", nil, true))
   elseif p.kind == "unstage" then
-    git_core.unstage_file(p_dir, p.path, wrap_op("Unstage", nil, true))
+    git_core.unstage_file(repo_dir, p.path, wrap_op("Unstage", nil, true))
   elseif p.kind == "stage_all" then
-    git_core.run_git({ "add", "-A" }, p_dir, wrap_op("Stage All", nil, true))
+    git_core.run_git({ "add", "-A" }, repo_dir, wrap_op("Stage All", nil, true))
   elseif p.kind == "unstage_all" then
-    git_core.run_git({ "restore", "--staged", "." }, p_dir, wrap_op("Unstage All", nil, true))
+    git_core.run_git({ "restore", "--staged", "." }, repo_dir, wrap_op("Unstage All", nil, true))
   elseif p.kind == "commit_prompt" then
     local sign_lbl = p.signoff and "Commit Message (Signed-Off-By)" or "Commit Message"
     core.command_view:enter(sign_lbl, {
       submit = function(msg)
-        git_core.commit_staged(p_dir, msg, { signoff = p.signoff }, wrap_op(p.signoff and "Commit -s" or "Commit"))
+        git_core.commit_staged(repo_dir, msg, { signoff = p.signoff }, wrap_op(p.signoff and "Commit -s" or "Commit"))
       end,
     })
   elseif p.kind == "open_file" then
-    local abs = (p_dir:gsub("[/\\]+$", "")) .. PATHSEP .. p.path:gsub("[/\\]+", PATHSEP)
+    local abs = (repo_dir:gsub("[/\\]+$", "")) .. PATHSEP .. p.path:gsub("[/\\]+", PATHSEP)
     local doc = core.open_doc(abs)
     if doc then
       local dv = core.root_view:open_doc(doc)

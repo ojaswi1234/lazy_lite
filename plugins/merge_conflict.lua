@@ -9,6 +9,8 @@ local common   = require "core.common"
 local command  = require "core.command"
 local keymap   = require "core.keymap"
 local style    = require "core.style"
+local system   = require "system"
+local Doc      = require "core.doc"
 local DocView  = require "core.docview"
 local git_core = require "libraries.git_core"
 
@@ -59,6 +61,20 @@ local COLORS = {
 
 -- Weak-keyed conflict cache per Doc keyed by change_id + line count
 local _doc_conflict_cache = setmetatable({}, { __mode = "k" })
+local _doc_status_probe   = setmetatable({}, { __mode = "k" })
+
+local UNMERGED_CODES = {
+  UU = true, AA = true, DD = true, DU = true, UD = true, AU = true, UA = true,
+}
+
+local function is_unmerged_code(code)
+  return code ~= nil and UNMERGED_CODES[code] == true
+end
+
+local function norm_abs(p)
+  if not p then return "" end
+  return p:lower():gsub("[/\\]+", PATHSEP)
+end
 
 local function get_doc_conflicts(doc)
   if not doc or not doc.lines then return {} end
@@ -69,13 +85,40 @@ local function get_doc_conflicts(doc)
     return cached.conflicts
   end
   local conflicts = git_core.parse_conflicts(doc.lines)
+  if #conflicts > 0 then
+    doc._had_merge_conflicts = true
+  end
   _doc_conflict_cache[doc] = { cid = cid, nlines = nlines, conflicts = conflicts }
   return conflicts
 end
 
-local function norm_abs(p)
-  if not p then return "" end
-  return p:lower():gsub("[/\\]+", PATHSEP)
+local function ensure_doc_git_status(doc, force)
+  if not doc or not doc.abs_filename or doc.abs_filename == "" then return end
+  local now = system.get_time()
+  local cid = doc.get_change_id and doc:get_change_id() or 0
+  local st = _doc_status_probe[doc]
+  if st and st.pending then return end
+  if not force and st and st.cid == cid and (now - st.at) < 4.0 then return end
+
+  _doc_status_probe[doc] = { pending = true, cid = cid, at = now }
+  local abs = doc.abs_filename
+  git_core.get_file_git_status(abs, function(code)
+    _doc_status_probe[doc] = { pending = false, cid = doc.get_change_id and doc:get_change_id() or cid, at = system.get_time() }
+    doc._git_file_code = code
+    local key = norm_abs(abs)
+    core.git_conflict_files = core.git_conflict_files or {}
+    if is_unmerged_code(code) then
+      core.git_conflict_files[key] = code
+      doc._had_merge_conflicts = true
+    else
+      core.git_conflict_files[key] = nil
+      -- Clear sticky resolved state once staged or clean in git and saved
+      if not doc:is_dirty() and (not code or code:sub(2, 2) == " ") then
+        doc._had_merge_conflicts = false
+      end
+    end
+    core.redraw = true
+  end)
 end
 
 -- Returns role + conflict object for a specific line number inside `conflicts`
@@ -118,9 +161,10 @@ local function refresh_git_ecosystem(cwd)
   if cwd and cwd ~= "" then
     git_core.get_repo_summary(cwd, function(summary)
       if not summary then return end
+      local base = summary.repo_root or cwd
       local c_map = {}
       for _, entry in ipairs(summary.conflicts or {}) do
-        local full = norm_abs(cwd .. PATHSEP .. entry.path:gsub("[/\\]+", PATHSEP))
+        local full = norm_abs(base .. PATHSEP .. entry.path:gsub("[/\\]+", PATHSEP))
         c_map[full] = entry.code
       end
       core.git_conflict_files = c_map
@@ -186,8 +230,6 @@ end
 
 local function stage_doc_resolved(doc)
   if not doc or not doc.abs_filename then return end
-  local p_dir = core.project_dir or ""
-  if p_dir == "" then return end
 
   if doc:is_dirty() then
     pcall(function() doc:save() end)
@@ -199,35 +241,41 @@ local function stage_doc_resolved(doc)
     return
   end
 
-  local norm_dir = p_dir:gsub("[/\\]+$", "")
-  local rel = doc.abs_filename:sub(#norm_dir + 2):gsub("\\", "/")
-  git_core.stage_file(p_dir, rel, function(_, err)
+  -- Run `git add` in the file's own parent directory using its basename so
+  -- nested repos, UNC/WSL paths, or multi-folder workspaces always stage reliably.
+  local file_dir  = doc.abs_filename:match("^(.*)[/\\][^/\\]+$") or core.project_dir or ""
+  local file_name = doc.abs_filename:match("[^/\\]+$") or doc.abs_filename
+  git_core.stage_file(file_dir, file_name, function(_, err)
     if err then
-      core.error("Failed to stage %s: %s", rel, tostring(err))
+      core.error("Failed to stage %s: %s", file_name, tostring(err))
     else
-      core.log("Staged resolved file: %s", rel)
+      core.log("Staged resolved file: %s", file_name)
+      doc._had_merge_conflicts = false
+      doc._git_file_code = "M "
+      _doc_status_probe[doc] = { pending = false, cid = doc.get_change_id and doc:get_change_id() or 0, at = system.get_time() }
       if core.git_conflict_files then
         core.git_conflict_files[norm_abs(doc.abs_filename)] = nil
       end
-      refresh_git_ecosystem(p_dir)
+      refresh_git_ecosystem(core.project_dir or file_dir)
+      core.redraw = true
     end
   end)
 end
 
 local function resolve_unmerged_whole_file(doc, side)
   if not doc or not doc.abs_filename then return end
-  local p_dir = core.project_dir or ""
-  if p_dir == "" then return end
-  local norm_dir = p_dir:gsub("[/\\]+$", "")
-  local rel = doc.abs_filename:sub(#norm_dir + 2):gsub("\\", "/")
+  local file_dir  = doc.abs_filename:match("^(.*)[/\\][^/\\]+$") or core.project_dir or ""
+  local file_name = doc.abs_filename:match("[^/\\]+$") or doc.abs_filename
   local fn = (side == "ours") and git_core.resolve_ours or git_core.resolve_theirs
-  fn(p_dir, rel, function(_, err)
+  fn(file_dir, file_name, function(_, err)
     if err then
-      core.error("Failed to apply --%s on %s: %s", side, rel, tostring(err))
+      core.error("Failed to apply --%s on %s: %s", side, file_name, tostring(err))
     else
       pcall(function() doc:reload() end)
-      core.log("Resolved %s using --%s and staged.", rel, side)
-      refresh_git_ecosystem(p_dir)
+      doc._had_merge_conflicts = false
+      doc._git_file_code = "M "
+      core.log("Resolved %s using --%s and staged.", file_name, side)
+      refresh_git_ecosystem(core.project_dir or file_dir)
     end
   end)
 end
@@ -330,10 +378,14 @@ function DocView:draw_overlay(...)
   if not self.doc then return end
 
   local conflicts = get_doc_conflicts(self.doc)
-  local unmerged_code = core.git_conflict_files and self.doc.abs_filename
-    and core.git_conflict_files[norm_abs(self.doc.abs_filename)] or nil
+  ensure_doc_git_status(self.doc, false)
 
-  if #conflicts == 0 and not unmerged_code then return end
+  local abs_k = self.doc.abs_filename and norm_abs(self.doc.abs_filename) or nil
+  local unmerged_code = (abs_k and core.git_conflict_files and core.git_conflict_files[abs_k])
+    or (is_unmerged_code(self.doc._git_file_code) and self.doc._git_file_code or nil)
+  local show_resolved_bar = (#conflicts == 0) and (unmerged_code ~= nil or self.doc._had_merge_conflicts == true)
+
+  if #conflicts == 0 and not show_resolved_bar then return end
 
   local is_light = lum(style.background) > 128
   local lens_bg = is_light and COLORS.lens_bg_light or COLORS.lens_bg_dark
@@ -420,7 +472,7 @@ function DocView:draw_overlay(...)
     cx = draw_pill_btn(rects, hov, "bar:inc", font, "Incoming", cx, btn_y, btn_h, COLORS.btn_inc, COLORS.btn_inc_bg, is_light, { action = "accept", mode = "incoming", conflict = active_c })
     cx = cx + 2 * SCALE
     draw_pill_btn(rects, hov, "bar:both", font, "Both", cx, btn_y, btn_h, COLORS.btn_both, COLORS.btn_both_bg, is_light, { action = "accept", mode = "both", conflict = active_c })
-  elseif unmerged_code then
+  elseif show_resolved_bar then
     if unmerged_code == "DU" or unmerged_code == "UD" then
       local lbl = "⚠ Unmerged (" .. unmerged_code .. ")"
       local w_lbl  = math.ceil(font:get_width(lbl) + 12 * SCALE)
@@ -491,7 +543,9 @@ function DocView:on_mouse_pressed(button, x, y, clicks, ...)
     if hit and hit.payload then
       local p = hit.payload
       if p.action == "accept" then
+        self.doc._had_merge_conflicts = true
         git_core.resolve_conflict(self.doc, p.conflict, p.mode)
+        ensure_doc_git_status(self.doc, true)
         core.redraw = true
       elseif p.action == "compare" then
         open_compare_diff(self.doc, p.conflict)
@@ -534,7 +588,9 @@ local function resolve_at_cursor(mode)
   end
   local c = active_conflict_at_cursor(dv.doc, conflicts)
   if c then
+    dv.doc._had_merge_conflicts = true
     git_core.resolve_conflict(dv.doc, c, mode)
+    ensure_doc_git_status(dv.doc, true)
     core.redraw = true
   end
 end
@@ -547,9 +603,19 @@ local function resolve_all(mode)
     core.log("No merge conflicts found in active file")
     return
   end
+  dv.doc._had_merge_conflicts = true
   local n = git_core.resolve_all_conflicts(dv.doc, conflicts, mode)
+  ensure_doc_git_status(dv.doc, true)
   core.log("Resolved %d merge conflict(s) (%s)", n, mode)
   core.redraw = true
+end
+
+-- Re-probe git status immediately after manual Ctrl+S save so Stage button reacts accurately
+local orig_doc_save = Doc.save
+function Doc:save(...)
+  local res = { orig_doc_save(self, ...) }
+  ensure_doc_git_status(self, true)
+  return table.unpack(res)
 end
 
 command.add(function()
