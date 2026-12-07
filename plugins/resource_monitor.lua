@@ -212,6 +212,5 @@ function core.quit(force)
 end
 
 return {
-  restart = start_monitor,
-  get_stats = function() return current_cpu, current_ram end,
+  restart = start_monitor
 }
