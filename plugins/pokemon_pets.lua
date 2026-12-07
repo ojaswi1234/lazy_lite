@@ -240,7 +240,7 @@ local function classify_view(view)
   local kind, title
   if lname:find("slideshow") or view._slideshow or view.in_slideshow then
     kind, title = "slideshow", name
-  elseif lname == "treeview" or (view.hovered_item ~= nil and view.item_icon_width ~= nil) then
+  elseif lname == "treeview" or lname:find("explorer") or (view.item_icon_width ~= nil and type(view.each_item) == "function") then
     kind, title = "explorer", "File Explorer"
   elseif lname:find("antigravity") or lname:find("aether") then
     kind, title = "ai_sidebar", "AI Sidebar"
@@ -250,7 +250,7 @@ local function classify_view(view)
     kind, title = "leetcode", "LeetCode"
   elseif lname:find("youtube") then
     kind, title = "youtube", "YouTube"
-  elseif lname == "settings" then
+  elseif lname:find("settings") or view.plugin_sections ~= nil then
     kind, title = "settings", "Settings"
   elseif lname:find("terminal") then
     kind, title = "terminal", "Terminal"
@@ -258,7 +258,7 @@ local function classify_view(view)
     kind, title = "visualizer", name ~= "" and name or "Panel"
   elseif view.doc or lname:find("empty") or lname:find("diff") or lname:find("markdown") then
     kind, title = "editor", "Code Editor"
-  elseif lname == "activitybar" or lname:find("toolbar") then
+  elseif lname == "activitybar" or lname:find("toolbar") or lname:find("titleview") or lname:find("statusview") then
     kind, title = "chrome", name
   else
     kind, title = "editor", name ~= "" and name or "Workspace"
@@ -320,7 +320,24 @@ local function discover_sections(force)
   _zones_hidden      = false
 
   local zones = {}
+  local kind_seq = {}
   local sb_y = sb_vis and core.status_view.position.y or rh
+
+  local function add_ledge(kind, tier, title, v, x1, x2, floor_y)
+    if x2 <= x1 + 32 * SCALE then return end
+    local clamp_y = common.clamp(floor_y, v.position.y + 26 * SCALE, math.min(sb_y, v.position.y + v.size.y - 4 * SCALE))
+    kind_seq[kind] = (kind_seq[kind] or 0) + 1
+    zones[#zones + 1] = {
+      id      = kind .. ":" .. tier .. ":" .. tostring(kind_seq[kind]),
+      kind    = kind,
+      tier    = tier,
+      title   = title,
+      x1      = x1,
+      x2      = x2,
+      floor_y = clamp_y,
+      view    = v,
+    }
+  end
 
   local function walk(node)
     if not node then return end
@@ -329,23 +346,40 @@ local function discover_sections(force)
       if v and v.visible ~= false and v.size and v.size.x > 64 * SCALE and v.size.y > 44 * SCALE then
         local kind, title = classify_view(v)
         if kind ~= "chrome" and kind ~= "slideshow" then
-          local pad = 12 * SCALE
-          local bot_offset = 3 * SCALE
-          if v.h_scrollbar and v.h_scrollbar.size and v.h_scrollbar.size.y then
-            bot_offset = math.max(bot_offset, 6 * SCALE)
-          end
-          local x1 = v.position.x + pad
-          local x2 = v.position.x + v.size.x - pad
-          if x2 > x1 + 30 * SCALE then
-            zones[#zones + 1] = {
-              id      = kind .. ":" .. tostring(#zones + 1),
-              kind    = kind,
-              title   = title,
-              x1      = x1,
-              x2      = x2,
-              floor_y = math.min(sb_y, v.position.y + v.size.y - bot_offset),
-              view    = v,
-            }
+          local vx, vy, vw, vh = v.position.x, v.position.y, v.size.x, v.size.y
+          local x1_full = vx + 12 * SCALE
+          local x2_full = vx + vw - 12 * SCALE
+          local bot_offset = (v.h_scrollbar and v.h_scrollbar.size and v.h_scrollbar.size.y) and (6 * SCALE) or (4 * SCALE)
+
+          if kind == "editor" then
+            -- Upper right code whitespace + mid right whitespace so pets live INSIDE editor, not stuck on scrollbar
+            local rx1 = (vw > 260 * SCALE) and (vx + math.floor(vw * 0.48)) or x1_full
+            add_ledge(kind, "top", title, v, rx1, x2_full, vy + 38 * SCALE)
+            if vh > 180 * SCALE then
+              local mx1 = (vw > 260 * SCALE) and (vx + math.floor(vw * 0.56)) or x1_full
+              add_ledge(kind, "mid", title, v, mx1, x2_full, vy + math.floor(vh * 0.44))
+            end
+          elseif kind == "explorer" then
+            -- Tree rows inside File Explorer rather than empty bottom gutter
+            add_ledge(kind, "upper", title, v, x1_full, x2_full, vy + math.max(76 * SCALE, math.floor(vh * 0.28)))
+            if vh > 220 * SCALE then
+              add_ledge(kind, "mid", title, v, x1_full, x2_full, vy + math.max(145 * SCALE, math.floor(vh * 0.58)))
+            end
+          elseif kind == "ai_sidebar" then
+            -- AI Sidebar top toolbar ledge + ledge right above prompt input composer
+            add_ledge(kind, "top", title, v, x1_full, x2_full, vy + 44 * SCALE)
+            if vh > 200 * SCALE then
+              add_ledge(kind, "composer", title, v, x1_full, x2_full, vy + vh - 122 * SCALE)
+            end
+          else
+            -- LeetCode, YouTube, Git, Settings, Terminal, Visualizers: top header shelf + mid card shelf
+            add_ledge(kind, "hdr", title, v, x1_full, x2_full, vy + math.min(48 * SCALE, math.floor(vh * 0.24)))
+            if vh > 200 * SCALE then
+              add_ledge(kind, "mid", title, v, x1_full, x2_full, vy + math.floor(vh * 0.54))
+            end
+            if kind == "terminal" or (vy + vh < sb_y - 24 * SCALE) then
+              add_ledge(kind, "bot", title, v, x1_full, x2_full, vy + vh - bot_offset)
+            end
           end
         end
       end
@@ -361,6 +395,7 @@ local function discover_sections(force)
     zones[#zones + 1] = {
       id      = "statusbar",
       kind    = "statusbar",
+      tier    = "bot",
       title   = "Status Bar",
       x1      = 14 * SCALE,
       x2      = rw - 14 * SCALE,
@@ -435,7 +470,7 @@ local function spawn_pet(query, opts)
     dir         = (math.random() < 0.5) and -1 or 1,
     mode        = "walk", -- "walk" | "idle" | "sit" | "pillow" | "hop" | "portal"
     mode_timer  = 2.0 + math.random() * 4.0,
-    roam_timer  = 10.0 + math.random() * 14.0,
+    roam_timer  = 3.0 + math.random() * 5.0,
     anim_time   = math.random() * 3.0,
     frame_idx   = 1,
     hop_t       = 0,
@@ -491,10 +526,10 @@ local function load_initial_roster()
       return
     end
   end
-  -- Default lively team distributed across Editor, Explorer, and StatusBar
-  spawn_pet("pikachu",    { zone_kind = "editor",    x_rel = 0.72, skip_save = true })
-  spawn_pet("mudkip",     { zone_kind = "explorer",  x_rel = 0.45, skip_save = true })
-  spawn_pet("charmander", { zone_kind = "statusbar", x_rel = 0.35, skip_save = true })
+  -- Default lively team distributed across different screen heights & panels
+  spawn_pet("pikachu",    { zone_kind = "editor",     x_rel = 0.72, skip_save = true })
+  spawn_pet("mudkip",     { zone_kind = "explorer",   x_rel = 0.45, skip_save = true })
+  spawn_pet("charmander", { zone_kind = "ai_sidebar", x_rel = 0.38, skip_save = true })
   save_roster()
 end
 
@@ -511,21 +546,19 @@ local function find_zone_for_pet(pet, zones)
     if z.kind == pet.zone_kind then candidates[#candidates + 1] = z end
   end
   if #candidates > 0 then
-    local chosen = candidates[1]
+    local chosen = candidates[math.random(1, #candidates)]
     pet.zone_id = chosen.id
     return chosen
   end
-  -- Fallback: active editor or statusbar
+  -- Fallback: distribute across non-statusbar panes first so pets stay across sections
+  local non_sb = {}
   for _, z in ipairs(zones) do
-    if z.kind == "editor" or z.kind == "statusbar" then
-      pet.zone_id = z.id
-      pet.zone_kind = z.kind
-      return z
-    end
+    if z.kind ~= "statusbar" then non_sb[#non_sb + 1] = z end
   end
-  pet.zone_id = zones[1].id
-  pet.zone_kind = zones[1].kind
-  return zones[1]
+  local chosen = (#non_sb > 0) and non_sb[math.random(1, #non_sb)] or zones[1]
+  pet.zone_id = chosen.id
+  pet.zone_kind = chosen.kind
+  return chosen
 end
 
 local function compute_sprite_screen_dims(spr)
@@ -1011,13 +1044,18 @@ local function step_pets(zones)
     if can_roam and not pet.pinned and not pet.line_anchor and pet.mode ~= "pillow" and #zones > 1 then
       pet.roam_timer = pet.roam_timer - dt
       if pet.roam_timer <= 0 then
-        pet.roam_timer = 14.0 + math.random() * 18.0
+        pet.roam_timer = 7.0 + math.random() * 10.0
         local other_zones = {}
+        local non_sb = {}
         for _, z in ipairs(zones) do
-          if z.id ~= zone.id then other_zones[#other_zones + 1] = z end
+          if z.id ~= zone.id then
+            other_zones[#other_zones + 1] = z
+            if z.kind ~= "statusbar" then non_sb[#non_sb + 1] = z end
+          end
         end
-        if #other_zones > 0 then
-          local dst = other_zones[math.random(1, #other_zones)]
+        local pool = (#non_sb > 0 and math.random() < 0.85) and non_sb or other_zones
+        if #pool > 0 then
+          local dst = pool[math.random(1, #pool)]
           local is_ghost = pet.type_set and pet.type_set["ghost"] == true
           send_pet_to_zone(pet, zone, dst, sw, sh, is_ghost)
           needs_redraw = true
