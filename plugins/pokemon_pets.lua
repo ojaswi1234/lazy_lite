@@ -19,8 +19,39 @@ local builtins = require "libraries.pokemon_sprites_builtin"
 -- 1. Configuration & Unified Lite XL Settings Registration
 --------------------------------------------------------------------------------
 
+local STATE_FILE    = USERDIR .. PATHSEP .. "pokemon_pets_state.lua"
+local USER_SETTINGS = USERDIR .. PATHSEP .. "user_settings.lua"
+local CACHE_DIR     = USERDIR .. PATHSEP .. "pokemon_cache"
+local FETCHER_PY    = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "pokemon_fetcher.py"
+
+local function read_persisted_state()
+  local ok_u, ut = pcall(dofile, USER_SETTINGS)
+  if ok_u and type(ut) == "table" and type(ut.config) == "table" then
+    local uc = ut.config
+    if type(uc.disabled_plugins) == "table" and uc.disabled_plugins.pokemon_pets == true then
+      return false, true
+    end
+    if type(uc.plugins) == "table" and type(uc.plugins.pokemon_pets) == "table" and uc.plugins.pokemon_pets.enabled ~= nil then
+      return (uc.plugins.pokemon_pets.enabled ~= false), false
+    end
+  end
+  if system.get_file_info(STATE_FILE) then
+    local ok_s, st = pcall(dofile, STATE_FILE)
+    if ok_s and type(st) == "table" and st.enabled ~= nil then
+      return (st.enabled ~= false), false
+    end
+  end
+  return nil, false
+end
+
+local _persisted_enabled, _disabled_globally = read_persisted_state()
+if _disabled_globally then
+  config.plugins.pokemon_pets = false
+  return false
+end
+
 config.plugins.pokemon_pets = common.merge({
-  enabled              = true,
+  enabled              = (_persisted_enabled ~= false),
   roam_all_sections    = true,
   smart_behaviors      = true,
   explorer_pillows     = true,
@@ -34,10 +65,9 @@ config.plugins.pokemon_pets = common.merge({
   show_speech_bubbles  = true,
   dodge_typing         = true,
 }, config.plugins.pokemon_pets)
-
-local STATE_FILE  = USERDIR .. PATHSEP .. "pokemon_pets_state.lua"
-local CACHE_DIR   = USERDIR .. PATHSEP .. "pokemon_cache"
-local FETCHER_PY  = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "pokemon_fetcher.py"
+if _persisted_enabled ~= nil then
+  config.plugins.pokemon_pets.enabled = _persisted_enabled
+end
 
 local _cached_py_bin = nil
 local function resolve_python_bin()
@@ -422,10 +452,16 @@ local pet_state = {
 }
 
 local function save_roster()
-  local out = { "return {\n" }
+  local is_enabled = (config.plugins.pokemon_pets.enabled ~= false)
+  local out = {
+    string.format("return {\n  enabled = %s,\n  explicit_empty = %s,\n  roster = {\n",
+      tostring(is_enabled),
+      tostring(#pet_state.pets == 0)
+    )
+  }
   for _, pet in ipairs(pet_state.pets) do
     out[#out + 1] = string.format(
-      "  { query = %q, name = %q, shiny = %s, zone_kind = %q, x_rel = %.4f, pinned = %s },\n",
+      "    { query = %q, name = %q, shiny = %s, zone_kind = %q, x_rel = %.4f, pinned = %s },\n",
       tostring(pet.query or "pikachu"),
       tostring(pet.name or "Pikachu"),
       tostring(pet.shiny == true),
@@ -434,12 +470,67 @@ local function save_roster()
       tostring(pet.pinned == true)
     )
   end
-  out[#out + 1] = "}\n"
+  out[#out + 1] = "  },\n}\n"
   local fp = io.open(STATE_FILE, "w")
   if fp then
     fp:write(table.concat(out))
     fp:close()
   end
+end
+
+local function persist_enabled_setting(val, sync_ui_toggle)
+  config.plugins.pokemon_pets.enabled = val
+  if not val then
+    pet_state.drag_pet = nil
+    for _, p in ipairs(pet_state.pets) do
+      p.bubble = nil
+      p.alert_text = nil
+      p.line_anchor = nil
+    end
+  end
+
+  local settings_mod = package.loaded["plugins.settings"]
+  if settings_mod and type(settings_mod.config) == "table" then
+    settings_mod.config.plugins = type(settings_mod.config.plugins) == "table" and settings_mod.config.plugins or {}
+    settings_mod.config.plugins.pokemon_pets = type(settings_mod.config.plugins.pokemon_pets) == "table" and settings_mod.config.plugins.pokemon_pets or {}
+    settings_mod.config.plugins.pokemon_pets.enabled = val
+    if sync_ui_toggle and settings_mod.ui and settings_mod.ui.plugin_sections then
+      pcall(function()
+        local pane = settings_mod.ui.plugin_sections:get_pane("Pokemon Pets")
+        local container = pane and pane.container
+        if container and container.childs then
+          for _, ch in ipairs(container.childs) do
+            if ch.type_name == "widget.toggle" and ch.label == "Enable Pokemon Pets (Unified Toggle)" then
+              ch.enabled = val
+              ch.animate_switch = true
+              break
+            end
+          end
+        end
+      end)
+    end
+  end
+
+  -- Write to USERDIR/user_settings.lua if out of sync so restarts respect toggles
+  local ok_u, ut = pcall(dofile, USER_SETTINGS)
+  if not ok_u or type(ut) ~= "table" then ut = { config = {} } end
+  ut.config = type(ut.config) == "table" and ut.config or {}
+  ut.config.plugins = type(ut.config.plugins) == "table" and ut.config.plugins or {}
+  ut.config.plugins.pokemon_pets = type(ut.config.plugins.pokemon_pets) == "table" and ut.config.plugins.pokemon_pets or {}
+  if ut.config.plugins.pokemon_pets.enabled ~= val then
+    ut.config.plugins.pokemon_pets.enabled = val
+    local fp = io.open(USER_SETTINGS, "w")
+    if fp then
+      local output = "{\n  [\"config\"] = "
+        .. common.serialize(ut.config, { pretty = true, escape = true, sort = true, initial_indent = 1 }):gsub("^%s+", "")
+        .. "\n}\n"
+      fp:write("return ", output)
+      fp:close()
+    end
+  end
+
+  save_roster()
+  core.redraw = true
 end
 
 local function assign_pet_traits(pet)
@@ -510,20 +601,23 @@ local function load_initial_roster()
   pet_state.loaded = true
   local chunk = system.get_file_info(STATE_FILE) and loadfile(STATE_FILE)
   if chunk then
-    local ok, list = pcall(chunk)
-    if ok and type(list) == "table" and #list > 0 then
-      for _, spec in ipairs(list) do
-        spawn_pet(spec.query, {
-          name        = spec.name,
-          custom_name = true,
-          shiny       = spec.shiny,
-          zone_kind   = spec.zone_kind,
-          x_rel       = spec.x_rel,
-          pinned      = spec.pinned,
-          skip_save   = true,
-        })
+    local ok, data = pcall(chunk)
+    if ok and type(data) == "table" then
+      local roster = data.roster or (data[1] and data or nil)
+      if type(roster) == "table" and (#roster > 0 or data.explicit_empty == true) then
+        for _, spec in ipairs(roster) do
+          spawn_pet(spec.query, {
+            name        = spec.name,
+            custom_name = true,
+            shiny       = spec.shiny,
+            zone_kind   = spec.zone_kind,
+            x_rel       = spec.x_rel,
+            pinned      = spec.pinned,
+            skip_save   = true,
+          })
+        end
+        return
       end
-      return
     end
   end
   -- Default lively team distributed across different screen heights & panels
@@ -1529,9 +1623,9 @@ end
 
 command.add(nil, {
   ["pokemon-pets:toggle"] = function()
-    config.plugins.pokemon_pets.enabled = not (config.plugins.pokemon_pets.enabled ~= false)
-    core.log("Pokemon Pets: %s", config.plugins.pokemon_pets.enabled and "Enabled" or "Disabled")
-    core.redraw = true
+    local next_val = not (config.plugins.pokemon_pets.enabled ~= false)
+    persist_enabled_setting(next_val, true)
+    core.log("Pokemon Pets: %s", next_val and "Enabled" or "Disabled")
   end,
   ["pokemon-pets:spawn-random"] = function()
     local roster = builtins.DEFAULT_ROSTER
@@ -1592,9 +1686,7 @@ config.plugins.pokemon_pets.config_spec = {
     type = "toggle",
     default = true,
     on_apply = function(value)
-      config.plugins.pokemon_pets.enabled = value
-      if not value then pet_state.drag_pet = nil end
-      core.redraw = true
+      persist_enabled_setting(value, false)
     end,
   },
   {
