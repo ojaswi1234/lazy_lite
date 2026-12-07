@@ -114,7 +114,61 @@ def resolve_pokemon(query: str, shiny: bool):
     return dex_id, display_name, urls
 
 
-def extract_frames(img_bytes: bytes, max_size: int, max_frames: int):
+def _maximal_rects_2d(grid, w: int, h: int):
+    rects = []
+    for y in range(h):
+        row_y = grid[y]
+        for x in range(w):
+            col = row_y[x]
+            if col is None:
+                continue
+            rw = 1
+            while x + rw < w and row_y[x + rw] == col:
+                rw += 1
+            rh = 1
+            while y + rh < h:
+                row_chk = grid[y + rh]
+                ok = True
+                for xx in range(x, x + rw):
+                    if row_chk[xx] != col:
+                        ok = False
+                        break
+                if not ok:
+                    break
+                rh += 1
+            for yy in range(y, y + rh):
+                row_clr = grid[yy]
+                for xx in range(x, x + rw):
+                    row_clr[xx] = None
+            rects.append((x, y, rw, rh, col[0], col[1], col[2]))
+    return rects
+
+
+def _quantize_opaque(cropped: Image.Image, n_colors: int):
+    w, h = cropped.size
+    px = cropped.load()
+    opaque = [px[x, y][:3] for y in range(h) for x in range(w) if px[x, y][3] >= 128]
+    if not opaque:
+        return [[None] * w for _ in range(h)]
+    if len(set(opaque)) > n_colors:
+        strip = Image.new("RGB", (len(opaque), 1))
+        strip.putdata(opaque)
+        qstrip = strip.quantize(colors=n_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).convert("RGB")
+        qp = list(qstrip.get_flattened_data() if hasattr(qstrip, "get_flattened_data") else qstrip.getdata())
+    else:
+        qp = opaque
+    grid = [[None] * w for _ in range(h)]
+    qi = 0
+    for y in range(h):
+        row = grid[y]
+        for x in range(w):
+            if px[x, y][3] >= 128:
+                row[x] = qp[qi]
+                qi += 1
+    return grid
+
+
+def extract_frames(img_bytes: bytes, max_size: int, max_frames: int, max_colors: int = 12):
     im = Image.open(io.BytesIO(img_bytes))
     raw_frames = []
     for frame in ImageSequence.Iterator(im):
@@ -126,12 +180,10 @@ def extract_frames(img_bytes: bytes, max_size: int, max_frames: int):
     if not raw_frames:
         raise ValueError("No frames decoded from sprite")
 
-    # Downsample frames evenly if animation has many frames
     if len(raw_frames) > max_frames:
         step = len(raw_frames) / max_frames
         raw_frames = [raw_frames[int(i * step)] for i in range(max_frames)]
 
-    # Compute tight union alpha bounding box so feet never drift between frames
     min_x, min_y = raw_frames[0].size[0], raw_frames[0].size[1]
     max_x, max_y = 0, 0
     for fr in raw_frames:
@@ -154,25 +206,8 @@ def extract_frames(img_bytes: bytes, max_size: int, max_frames: int):
         cropped = fr.crop((min_x, min_y, max_x, max_y))
         if out_w != cw or out_h != ch:
             cropped = cropped.resize((out_w, out_h), Image.Resampling.NEAREST)
-        px = cropped.load()
-        rects = []
-        for y in range(out_h):
-            x = 0
-            while x < out_w:
-                r, g, b, a = px[x, y]
-                if a < 128:
-                    x += 1
-                    continue
-                run = 1
-                while x + run < out_w:
-                    nr, ng, nb, na = px[x + run, y]
-                    if na >= 128 and abs(r - nr) + abs(g - ng) + abs(b - nb) <= 12:
-                        run += 1
-                    else:
-                        break
-                rects.append((x, y, run, r, g, b))
-                x += run
-        rle_frames.append(rects)
+        grid = _quantize_opaque(cropped, max_colors)
+        rle_frames.append(_maximal_rects_2d(grid, out_w, out_h))
     im.close()
     return out_w, out_h, rle_frames
 
@@ -183,6 +218,7 @@ def write_lua_sprite(out_path: str, dex_id: int, name: str, shiny: bool, w: int,
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(
             f"return {{\n"
+            f"  format = 2,\n"
             f"  id = {dex_id},\n"
             f"  name = {json.dumps(name)},\n"
             f"  shiny = {'true' if shiny else 'false'},\n"
@@ -192,8 +228,8 @@ def write_lua_sprite(out_path: str, dex_id: int, name: str, shiny: bool, w: int,
         )
         for frame in frames:
             f.write("    {\n")
-            for (rx, ry, rw, r, g, b) in frame:
-                f.write(f"      {{{rx},{ry},{rw},{{{r},{g},{b},255}}}},\n")
+            for (rx, ry, rw, rh, r, g, b) in frame:
+                f.write(f"      {{{rx},{ry},{rw},{rh},{{{r},{g},{b},255}}}},\n")
             f.write("    },\n")
         f.write("  }\n}\n")
     os.replace(tmp_path, out_path)
@@ -204,8 +240,9 @@ def main():
     parser.add_argument("query", help="Pokemon name or National Dex ID")
     parser.add_argument("out_lua", help="Output cached Lua file path")
     parser.add_argument("--shiny", action="store_true")
-    parser.add_argument("--max-size", type=int, default=32)
-    parser.add_argument("--max-frames", type=int, default=6)
+    parser.add_argument("--max-size", type=int, default=22)
+    parser.add_argument("--max-frames", type=int, default=4)
+    parser.add_argument("--max-colors", type=int, default=12)
     args = parser.parse_args()
 
     try:
@@ -222,7 +259,7 @@ def main():
         if not raw_bytes:
             raise RuntimeError(last_err or "All sprite URLs failed")
 
-        w, h, frames = extract_frames(raw_bytes, args.max_size, args.max_frames)
+        w, h, frames = extract_frames(raw_bytes, args.max_size, args.max_frames, args.max_colors)
         write_lua_sprite(args.out_lua, dex_id, name, args.shiny, w, h, frames)
         print(json.dumps({"ok": True, "id": dex_id, "name": name, "w": w, "h": h, "frames": len(frames)}))
     except Exception as exc:

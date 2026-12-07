@@ -31,22 +31,44 @@ local PAL = {
 local function compile_grid(grid)
   local h = #grid
   local w = #grid[1]
+  local cells = {}
+  for y = 1, h do
+    local row_str = grid[y]
+    local row = {}
+    for x = 1, w do
+      row[x] = row_str:sub(x, x)
+    end
+    cells[y] = row
+  end
+
   local rects = {}
   for y = 1, h do
-    local row = grid[y]
-    local x = 1
-    while x <= w do
-      local ch = row:sub(x, x)
-      local col = PAL[ch]
-      if not col then
-        x = x + 1
-      else
-        local run = 1
-        while x + run <= w and row:sub(x + run, x + run) == ch do
-          run = run + 1
+    local row_y = cells[y]
+    for x = 1, w do
+      local ch = row_y[x]
+      local col = ch and PAL[ch]
+      if col then
+        local rw = 1
+        while x + rw <= w and row_y[x + rw] == ch do
+          rw = rw + 1
         end
-        rects[#rects + 1] = { x - 1, y - 1, run, col }
-        x = x + run
+        local rh = 1
+        while y + rh <= h do
+          local row_chk = cells[y + rh]
+          local ok = true
+          for xx = x, x + rw - 1 do
+            if row_chk[xx] ~= ch then ok = false; break end
+          end
+          if not ok then break end
+          rh = rh + 1
+        end
+        for yy = y, y + rh - 1 do
+          local row_clr = cells[yy]
+          for xx = x, x + rw - 1 do
+            row_clr[xx] = false
+          end
+        end
+        rects[#rects + 1] = { x - 1, y - 1, rw, rh, col }
       end
     end
   end
@@ -59,6 +81,7 @@ local function def_sprite(id, name, frames_ascii)
     compiled[i] = compile_grid(f)
   end
   return {
+    format = 2,
     id = id,
     name = name,
     shiny = false,

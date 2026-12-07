@@ -24,6 +24,7 @@ config.plugins.pokemon_pets = common.merge({
   roam_all_sections    = true,
   pet_size             = 32,
   walk_speed           = 42,
+  anim_cadence         = "balanced", -- "eco" | "balanced" | "smooth"
   fetch_online_sprites = true,
   show_speech_bubbles  = true,
   dodge_typing         = true,
@@ -72,6 +73,8 @@ end
 
 local sprite_cache   = {}
 local fetch_inflight = {}
+local fetch_queue    = {}
+local fetch_worker_active = false
 local _bubble_font   = nil
 
 local function get_bubble_font()
@@ -92,46 +95,31 @@ local function sprite_cache_key(query, shiny)
 end
 
 local function load_cached_sprite_file(cache_path)
-  if not system.get_file_info(cache_path) then return nil end
+  if not system.get_file_info(cache_path) then return nil, false end
   local chunk = loadfile(cache_path)
-  if not chunk then return nil end
+  if not chunk then return nil, false end
   local ok, data = pcall(chunk)
   if ok and type(data) == "table" and not data.error and data.frames and #data.frames > 0 then
-    return data
+    return data, (data.format == 2)
   end
-  return nil
+  return nil, false
 end
 
-local function request_sprite(query, shiny, on_loaded)
-  local key = sprite_cache_key(query, shiny)
-  if sprite_cache[key] then
-    if on_loaded then on_loaded(sprite_cache[key]) end
-    return sprite_cache[key]
-  end
+local function pump_fetch_queue()
+  if fetch_worker_active or #fetch_queue == 0 then return end
+  fetch_worker_active = true
+  core.add_thread(function()
+    while #fetch_queue > 0 do
+      local job = table.remove(fetch_queue, 1)
+      local cmd = {
+        resolve_python_bin(), FETCHER_PY,
+        job.q_clean, job.cache_path,
+        "--max-size", "22",
+        "--max-frames", "4",
+        "--max-colors", "12",
+      }
+      if job.shiny then cmd[#cmd + 1] = "--shiny" end
 
-  local q_clean = tostring(query or "pikachu"):lower():gsub("[^%w%-]+", "")
-  local cache_path = CACHE_DIR .. PATHSEP .. key .. ".lua"
-  local cached = load_cached_sprite_file(cache_path)
-  if cached then
-    sprite_cache[key] = cached
-    if on_loaded then on_loaded(cached) end
-    return cached
-  end
-
-  local fallback = builtins.get(q_clean)
-  if config.plugins.pokemon_pets.fetch_online_sprites ~= false
-     and not fetch_inflight[key]
-     and system.get_file_info(FETCHER_PY) then
-    fetch_inflight[key] = true
-    local cmd = {
-      resolve_python_bin(), FETCHER_PY,
-      q_clean, cache_path,
-      "--max-size", "30",
-      "--max-frames", "6",
-    }
-    if shiny then cmd[#cmd + 1] = "--shiny" end
-
-    core.add_thread(function()
       local p = process.start(cmd, {
         stdout = process.REDIRECT_PIPE,
         stderr = process.REDIRECT_PIPE,
@@ -140,19 +128,73 @@ local function request_sprite(query, shiny, on_loaded)
         while p:returncode() == nil do
           p:read_stdout(4096)
           p:read_stderr(4096)
-          coroutine.yield(0.08)
+          coroutine.yield(0.10)
         end
         p:read_stdout(4096)
         p:read_stderr(4096)
       end
-      fetch_inflight[key] = nil
-      local loaded = load_cached_sprite_file(cache_path)
-      if loaded then
-        sprite_cache[key] = loaded
-        if on_loaded then on_loaded(loaded) end
+
+      fetch_inflight[job.key] = nil
+      local loaded, is_v2 = load_cached_sprite_file(job.cache_path)
+      if loaded and is_v2 then
+        sprite_cache[job.key] = loaded
+        for _, cb in ipairs(job.callbacks) do
+          cb(loaded)
+        end
         core.redraw = true
       end
-    end)
+      coroutine.yield(0.05)
+    end
+    fetch_worker_active = false
+  end)
+end
+
+local function enqueue_sprite_fetch(key, q_clean, cache_path, shiny, on_loaded)
+  if fetch_inflight[key] then
+    if on_loaded then
+      local existing = fetch_inflight[key]
+      existing.callbacks[#existing.callbacks + 1] = on_loaded
+    end
+    return
+  end
+  local job = {
+    key        = key,
+    q_clean    = q_clean,
+    cache_path = cache_path,
+    shiny      = shiny,
+    callbacks  = on_loaded and { on_loaded } or {},
+  }
+  fetch_inflight[key] = job
+  fetch_queue[#fetch_queue + 1] = job
+  pump_fetch_queue()
+end
+
+local function request_sprite(query, shiny, on_loaded)
+  local key = sprite_cache_key(query, shiny)
+  local mem = sprite_cache[key]
+  if mem then
+    if on_loaded then on_loaded(mem) end
+    return mem
+  end
+
+  local q_clean = tostring(query or "pikachu"):lower():gsub("[^%w%-]+", "")
+  local cache_path = CACHE_DIR .. PATHSEP .. key .. ".lua"
+  local cached, is_v2 = load_cached_sprite_file(cache_path)
+  if cached then
+    sprite_cache[key] = cached
+    if on_loaded then on_loaded(cached) end
+    -- Auto-upgrade old unquantized format-1 cache in serialized background queue
+    if not is_v2 and config.plugins.pokemon_pets.fetch_online_sprites ~= false
+       and system.get_file_info(FETCHER_PY) then
+      enqueue_sprite_fetch(key, q_clean, cache_path, shiny, on_loaded)
+    end
+    return cached
+  end
+
+  local fallback = builtins.get(q_clean)
+  if config.plugins.pokemon_pets.fetch_online_sprites ~= false
+     and system.get_file_info(FETCHER_PY) then
+    enqueue_sprite_fetch(key, q_clean, cache_path, shiny, on_loaded)
   end
 
   return fallback
@@ -175,37 +217,46 @@ local SECTION_LINES = {
   statusbar  = { "Patrolling the bar!", "All systems healthy!" },
 }
 
+local view_class_cache = setmetatable({}, { __mode = "k" })
+
 local function classify_view(view)
-  local name = (view.get_name and view:get_name()) or view.name or ""
+  local raw_name = (view.get_name and view:get_name()) or view.name or ""
+  local cached = view_class_cache[view]
+  if cached and cached.raw_name == raw_name then
+    return cached.kind, cached.title
+  end
+
+  local name = raw_name
   local lname = tostring(name):lower()
+  local kind, title
   if lname:find("slideshow") or view._slideshow or view.in_slideshow then
-    return "slideshow", name
-  end
-  if lname == "treeview" or (view.hovered_item ~= nil and view.item_icon_width ~= nil) then
-    return "explorer", "File Explorer"
+    kind, title = "slideshow", name
+  elseif lname == "treeview" or (view.hovered_item ~= nil and view.item_icon_width ~= nil) then
+    kind, title = "explorer", "File Explorer"
   elseif lname:find("antigravity") or lname:find("aether") then
-    return "ai_sidebar", "AI Sidebar"
+    kind, title = "ai_sidebar", "AI Sidebar"
   elseif lname:find("git graph") or lname:find("git timeline") then
-    return "git", "Git & GitHub"
+    kind, title = "git", "Git & GitHub"
   elseif lname:find("leetcode") then
-    return "leetcode", "LeetCode"
+    kind, title = "leetcode", "LeetCode"
   elseif lname:find("youtube") then
-    return "youtube", "YouTube"
+    kind, title = "youtube", "YouTube"
   elseif lname == "settings" then
-    return "settings", "Settings"
+    kind, title = "settings", "Settings"
   elseif lname:find("terminal") then
-    return "terminal", "Terminal"
+    kind, title = "terminal", "Terminal"
   elseif lname:find("visualizer") or lname:find("mongodb") or lname:find("podman") or lname:find("ai plugins") then
-    return "visualizer", name ~= "" and name or "Panel"
+    kind, title = "visualizer", name ~= "" and name or "Panel"
+  elseif view.doc or lname:find("empty") or lname:find("diff") or lname:find("markdown") then
+    kind, title = "editor", "Code Editor"
+  elseif lname == "activitybar" or lname:find("toolbar") then
+    kind, title = "chrome", name
+  else
+    kind, title = "editor", name ~= "" and name or "Workspace"
   end
-  -- Treat code editors, markdown, diff views, pdf/pptx viewers cleanly as editor zones
-  if view.doc or lname:find("empty") or lname:find("diff") or lname:find("markdown") then
-    return "editor", "Code Editor"
-  end
-  if lname == "activitybar" or lname:find("toolbar") then
-    return "chrome", name
-  end
-  return "editor", name ~= "" and name or "Workspace"
+
+  view_class_cache[view] = { raw_name = raw_name, kind = kind, title = title }
+  return kind, title
 end
 
 local function is_presentation_active()
@@ -217,18 +268,50 @@ local function is_presentation_active()
   return false
 end
 
-local function discover_sections()
-  local zones = {}
-  local has_slideshow = is_presentation_active()
-  if has_slideshow then return zones, true end
+local _zones_cache        = {}
+local _zones_hidden       = false
+local _zones_expire_t     = 0
+local _zones_root_w       = 0
+local _zones_root_h       = 0
+local _zones_active_view  = nil
+local _zones_sb_visible   = nil
+
+local function discover_sections(force)
+  if is_presentation_active() then
+    _zones_hidden = true
+    return _zones_cache, true
+  end
 
   local root_view = core.root_view
-  local root_node = root_view and root_view.root_node
-  if not root_node then return zones, false end
+  if not root_view or not root_view.root_node then
+    _zones_hidden = false
+    return _zones_cache, false
+  end
 
-  local sb_y = (core.status_view and core.status_view.visible ~= false)
-    and core.status_view.position.y
-    or (root_view.size.y)
+  local now = system.get_time()
+  local rw, rh = root_view.size.x, root_view.size.y
+  local sb_vis = (core.status_view and core.status_view.visible ~= false) and true or false
+  local av = core.active_view
+
+  if not force
+     and not _zones_hidden
+     and now < _zones_expire_t
+     and rw == _zones_root_w
+     and rh == _zones_root_h
+     and sb_vis == _zones_sb_visible
+     and av == _zones_active_view then
+    return _zones_cache, false
+  end
+
+  _zones_root_w      = rw
+  _zones_root_h      = rh
+  _zones_sb_visible  = sb_vis
+  _zones_active_view = av
+  _zones_expire_t    = now + 0.45
+  _zones_hidden      = false
+
+  local zones = {}
+  local sb_y = sb_vis and core.status_view.position.y or rh
 
   local function walk(node)
     if not node then return end
@@ -239,7 +322,6 @@ local function discover_sections()
         if kind ~= "chrome" and kind ~= "slideshow" then
           local pad = 12 * SCALE
           local bot_offset = 3 * SCALE
-          -- Avoid overlapping horizontal scrollbars when hovered or active
           if v.h_scrollbar and v.h_scrollbar.size and v.h_scrollbar.size.y then
             bot_offset = math.max(bot_offset, 6 * SCALE)
           end
@@ -264,21 +346,21 @@ local function discover_sections()
     end
   end
 
-  walk(root_node)
+  walk(root_view.root_node)
 
-  -- Status bar ledge spanning the full editor bottom
-  if core.status_view and core.status_view.visible ~= false and root_view.size.x > 120 * SCALE then
+  if sb_vis and rw > 120 * SCALE then
     zones[#zones + 1] = {
       id      = "statusbar",
       kind    = "statusbar",
       title   = "Status Bar",
       x1      = 14 * SCALE,
-      x2      = root_view.size.x - 14 * SCALE,
+      x2      = rw - 14 * SCALE,
       floor_y = core.status_view.position.y,
       view    = core.status_view,
     }
   end
 
+  _zones_cache = zones
   return zones, false
 end
 
@@ -345,7 +427,7 @@ local function spawn_pet(query, opts)
     bubble_until= 0,
     heart_until = 0,
     pinned      = opts.pinned == true,
-    screen_rect = nil,
+    screen_rect = { visible = false, x = 0, y = 0, w = 0, h = 0 },
   }
 
   pet.sprite = request_sprite(q, shiny, function(spr)
@@ -441,17 +523,25 @@ local function say_section_bubble(pet, zone, custom_text)
   pet.bubble_until = system.get_time() + 3.2
 end
 
+local CADENCE_TABLE = {
+  eco      = { fast = 0.085, walk = 0.165, idle = 0.50 },
+  balanced = { fast = 0.055, walk = 0.105, idle = 0.38 },
+  smooth   = { fast = 0.032, walk = 0.058, idle = 0.22 },
+}
+
 local function step_pets(zones)
   local cfg = config.plugins.pokemon_pets
-  if cfg.enabled == false then return end
+  local cad = CADENCE_TABLE[cfg.anim_cadence or "balanced"] or CADENCE_TABLE.balanced
+  if cfg.enabled == false then return 0.8 end
   if not pet_state.loaded then load_initial_roster() end
-  if #zones == 0 then return end
+  if #zones == 0 or #pet_state.pets == 0 then return 0.6 end
 
   local now = system.get_time()
-  local dt = math.min(0.05, math.max(0.001, now - (pet_state.last_t or now)))
+  local dt = math.min(0.5, math.max(0.001, now - (pet_state.last_t or now)))
   pet_state.last_t = now
 
   local needs_redraw = false
+  local next_wait = cad.idle
   local speed_px = (tonumber(cfg.walk_speed) or 42) * SCALE
   local can_roam = (cfg.roam_all_sections ~= false)
 
@@ -460,8 +550,8 @@ local function step_pets(zones)
     if not spr or not spr.frames or #spr.frames == 0 then goto next_pet end
     local sw, sh = compute_sprite_screen_dims(spr)
 
-    -- Advance sprite frame animation
-    local fps = (pet.mode == "walk" or pet.mode == "portal") and 9 or (pet.mode == "sit" and 3 or 5)
+    -- Advance sprite frame animation cleanly without spinning full repaints when identical
+    local fps = (pet.mode == "walk" or pet.mode == "portal") and 7 or (pet.mode == "sit" and 2.2 or 3.5)
     pet.anim_time = pet.anim_time + dt * fps
     local new_frame = (math.floor(pet.anim_time) % #spr.frames) + 1
     if new_frame ~= pet.frame_idx then
@@ -469,7 +559,10 @@ local function step_pets(zones)
       needs_redraw = true
     end
 
-    if pet_state.drag_pet == pet then goto next_pet end
+    if pet_state.drag_pet == pet then
+      next_wait = math.min(next_wait, cad.fast)
+      goto next_pet
+    end
 
     -- Smooth cross-section jump arc
     if pet.mode == "portal" and pet.portal then
@@ -477,16 +570,17 @@ local function step_pets(zones)
       p.t = p.t + dt / p.dur
       if p.t >= 1 then
         pet.mode = "idle"
-        pet.mode_timer = 1.2 + math.random() * 2.0
+        pet.mode_timer = 1.4 + math.random() * 2.2
         pet.zone_id = p.to_zone.id
         pet.zone_kind = p.to_zone.kind
         pet.x_rel = p.to_x_rel
         pet.portal = nil
-        if config.plugins.pokemon_pets.show_speech_bubbles ~= false and math.random() < 0.45 then
+        if cfg.show_speech_bubbles ~= false and math.random() < 0.45 then
           say_section_bubble(pet, p.to_zone)
         end
       end
       needs_redraw = true
+      next_wait = math.min(next_wait, cad.fast)
       goto next_pet
     end
 
@@ -494,17 +588,20 @@ local function step_pets(zones)
     if not zone then goto next_pet end
     local span = math.max(20 * SCALE, (zone.x2 - zone.x1) - sw)
 
-    -- Dodge active editor cursor if typing near pet
+    -- Dodge active editor cursor cleanly (runs only at pet tick cadence, not 60Hz!)
     if cfg.dodge_typing ~= false and zone.kind == "editor" and zone.view == core.active_view and zone.view.doc then
       local line, col = zone.view.doc:get_selection()
-      local ok_pos, cx, cy = pcall(zone.view.get_line_screen_position, zone.view, line, col)
-      if ok_pos and cx and cy then
-        local px = zone.x1 + pet.x_rel * span + sw * 0.5
-        local py = zone.floor_y - sh * 0.5
-        if math.abs(px - cx) < 52 * SCALE and math.abs(py - cy) < 42 * SCALE then
-          pet.dir = (px < cx) and -1 or 1
-          pet.mode = "walk"
-          pet.mode_timer = 2.0
+      if pet._last_caret_l ~= line or pet._last_caret_c ~= col then
+        pet._last_caret_l, pet._last_caret_c = line, col
+        local ok_pos, cx, cy = pcall(zone.view.get_line_screen_position, zone.view, line, col)
+        if ok_pos and cx and cy then
+          local px = zone.x1 + pet.x_rel * span + sw * 0.5
+          local py = zone.floor_y - sh * 0.5
+          if math.abs(px - cx) < 52 * SCALE and math.abs(py - cy) < 42 * SCALE then
+            pet.dir = (px < cx) and -1 or 1
+            pet.mode = "walk"
+            pet.mode_timer = 2.0
+          end
         end
       end
     end
@@ -514,7 +611,7 @@ local function step_pets(zones)
     if can_roam and not pet.pinned and #zones > 1 then
       pet.roam_timer = pet.roam_timer - dt
       if pet.roam_timer <= 0 then
-        pet.roam_timer = 12.0 + math.random() * 16.0
+        pet.roam_timer = 14.0 + math.random() * 18.0
         local other_zones = {}
         for _, z in ipairs(zones) do
           if z.id ~= zone.id then other_zones[#other_zones + 1] = z end
@@ -528,12 +625,13 @@ local function step_pets(zones)
           pet.dir = (tx >= sx) and 1 or -1
           pet.mode = "portal"
           pet.portal = {
-            t = 0, dur = 0.68,
+            t = 0, dur = 0.65,
             from_x = sx, from_y = zone.floor_y - sh,
             to_x = tx, to_y = dst.floor_y - sh,
             to_zone = dst, to_x_rel = tx_rel,
           }
           needs_redraw = true
+          next_wait = math.min(next_wait, cad.fast)
           goto next_pet
         end
       end
@@ -544,9 +642,10 @@ local function step_pets(zones)
       if pet.hop_t >= 1 then
         pet.mode = "idle"
         pet.hop_t = 0
-        pet.mode_timer = 1.5 + math.random() * 2.5
+        pet.mode_timer = 1.6 + math.random() * 2.8
       end
       needs_redraw = true
+      next_wait = math.min(next_wait, cad.fast)
     elseif pet.mode == "walk" then
       local mult = (zone.kind == "youtube") and 1.25 or 1.0
       local dx_rel = (pet.dir * speed_px * mult * dt) / span
@@ -562,31 +661,47 @@ local function step_pets(zones)
       if math.floor(zone.x1 + pet.x_rel * span) ~= prev_px then
         needs_redraw = true
       end
+      next_wait = math.min(next_wait, cad.walk)
     elseif zone.kind == "youtube" and pet.mode == "idle" and pet.mode_timer < 0.8 then
-      -- Energetic micro-hop when hanging out in YouTube player
       pet.mode = "hop"
       pet.hop_t = 0
       needs_redraw = true
+      next_wait = math.min(next_wait, cad.fast)
     end
 
     if pet.mode_timer <= 0 and pet.mode ~= "hop" then
       local r = math.random()
-      if r < 0.56 then
+      if r < 0.54 then
         pet.mode = "walk"
         if math.random() < 0.4 then pet.dir = -pet.dir end
         pet.mode_timer = 3.0 + math.random() * 5.0
+        next_wait = math.min(next_wait, cad.walk)
       elseif r < 0.82 then
         pet.mode = "idle"
-        pet.mode_timer = 1.5 + math.random() * 3.0
+        pet.mode_timer = 2.0 + math.random() * 3.5
       else
         pet.mode = "sit"
-        pet.mode_timer = 3.0 + math.random() * 4.5
+        pet.mode_timer = 3.5 + math.random() * 5.0
       end
       needs_redraw = true
     end
 
-    if (pet.bubble and now <= pet.bubble_until) or (now <= pet.heart_until) then
-      needs_redraw = true
+    if pet.bubble then
+      if now <= pet.bubble_until then
+        next_wait = math.min(next_wait, cad.walk)
+      else
+        pet.bubble = nil
+        needs_redraw = true
+      end
+    end
+    if pet.heart_until > 0 then
+      if now <= pet.heart_until then
+        needs_redraw = true
+        next_wait = math.min(next_wait, cad.fast)
+      else
+        pet.heart_until = 0
+        needs_redraw = true
+      end
     end
     ::next_pet::
   end
@@ -594,32 +709,71 @@ local function step_pets(zones)
   if needs_redraw then
     core.redraw = true
   end
+  return next_wait
 end
 
 --------------------------------------------------------------------------------
--- 5. Zero-Allocation Pixel-Art Rendering & Overlay UI
+-- 5. Zero-Allocation Pre-Baked Pixel-Art Rendering & Overlay UI
 --------------------------------------------------------------------------------
+
+local function ensure_baked_frames(spr, px)
+  if spr._baked_px == px and spr._baked_neg and spr._baked_pos then
+    return spr._baked_neg, spr._baked_pos
+  end
+  local neg_frames, pos_frames = {}, {}
+  local sw_raw = spr.w
+  for fi, frame in ipairs(spr.frames) do
+    local b_neg, b_pos = {}, {}
+    for ri = 1, #frame do
+      local rect = frame[ri]
+      local rx = rect[1]
+      local ry = rect[2]
+      local rw = rect[3]
+      local rh, col
+      if type(rect[4]) == "table" then
+        rh, col = 1, rect[4]
+      else
+        rh, col = rect[4], rect[5]
+      end
+
+      local oy = math.floor(ry * px)
+      local hh = math.max(1, math.floor((ry + rh) * px) - oy)
+
+      local ox_n = math.floor(rx * px)
+      local ww_n = math.max(1, math.floor((rx + rw) * px) - ox_n)
+      b_neg[ri] = { ox_n, oy, ww_n, hh, col }
+
+      local fx = sw_raw - (rx + rw)
+      local ox_p = math.floor(fx * px)
+      local ww_p = math.max(1, math.floor((fx + rw) * px) - ox_p)
+      b_pos[ri] = { ox_p, oy, ww_p, hh, col }
+    end
+    neg_frames[fi] = b_neg
+    pos_frames[fi] = b_pos
+  end
+  spr._baked_px = px
+  spr._baked_neg = neg_frames
+  spr._baked_pos = pos_frames
+  return neg_frames, pos_frames
+end
 
 local function draw_pet_sprite(pet, x, y, px, sw, sh)
   local spr = pet.sprite
   if not spr or not spr.frames or #spr.frames == 0 then return end
-  local frame = spr.frames[pet.frame_idx] or spr.frames[1]
-  if not frame then return end
+  local neg_frames, pos_frames = ensure_baked_frames(spr, px)
+  local bank = (pet.dir > 0) and pos_frames or neg_frames
+  local baked = bank[pet.frame_idx] or bank[1]
+  if not baked then return end
+
+  local bx = math.floor(x)
+  local by = math.floor(y)
 
   -- Subtle ground shadow ellipse
-  renderer.draw_rect(x + sw * 0.16, y + sh - math.max(2, math.floor(2 * SCALE)), sw * 0.68, math.max(2, math.floor(3 * SCALE)), SHADOW_COL)
+  renderer.draw_rect(bx + sw * 0.16, by + sh - math.max(2, math.floor(2 * SCALE)), sw * 0.68, math.max(2, math.floor(3 * SCALE)), SHADOW_COL)
 
-  -- Builtin/Gen-5 front sprites naturally face left (`dir < 0`); flip when walking right (`dir > 0`)
-  local flip_x = (pet.dir > 0)
-  for _, rect in ipairs(frame) do
-    local rx = flip_x and (spr.w - (rect[1] + rect[3])) or rect[1]
-    renderer.draw_rect(
-      math.floor(x + rx * px),
-      math.floor(y + rect[2] * px),
-      math.ceil(rect[3] * px),
-      math.ceil(px),
-      rect[4]
-    )
+  for i = 1, #baked do
+    local r = baked[i]
+    renderer.draw_rect(bx + r[1], by + r[2], r[3], r[4], r[5])
   end
 end
 
@@ -635,6 +789,8 @@ local function draw_pets(zones)
   local bf = get_bubble_font()
 
   for _, pet in ipairs(pet_state.pets) do
+    local sr = pet.screen_rect
+    sr.visible = false
     local spr = pet.sprite
     if not spr then goto skip_draw end
     local sw, sh, px = compute_sprite_screen_dims(spr)
@@ -660,7 +816,7 @@ local function draw_pets(zones)
     end
 
     draw_pet_sprite(pet, draw_x, draw_y, px, sw, sh)
-    pet.screen_rect = { x = draw_x, y = draw_y, w = sw, h = sh }
+    sr.visible, sr.x, sr.y, sr.w, sr.h = true, draw_x, draw_y, sw, sh
 
     -- Sleeping micro indicator
     if pet.mode == "sit" then
@@ -681,11 +837,15 @@ local function draw_pets(zones)
       renderer.draw_rect(hx + u * 3, hy + u * 5, u,     u,     HEART_COL)
     end
 
-    -- Section-aware speech bubble
+    -- Section-aware speech bubble (width cached per bubble string)
     if pet.bubble and now <= pet.bubble_until and config.plugins.pokemon_pets.show_speech_bubbles ~= false then
+      if pet._bw_text ~= pet.bubble then
+        pet._bw_text = pet.bubble
+        pet._bw_val  = bf:get_width(pet.bubble)
+      end
       local pad_x = 6 * SCALE
       local pad_y = 3 * SCALE
-      local bw = bf:get_width(pet.bubble) + pad_x * 2
+      local bw = pet._bw_val + pad_x * 2
       local bh = bf:get_height() + pad_y * 2
       local bx = common.clamp(math.floor(draw_x + sw * 0.5 - bw * 0.5), 6 * SCALE, math.max(6 * SCALE, core.root_view.size.x - bw - 6 * SCALE))
       local by = math.max(6 * SCALE, math.floor(draw_y - bh - 5 * SCALE))
@@ -698,19 +858,39 @@ local function draw_pets(zones)
 end
 
 --------------------------------------------------------------------------------
--- 6. RootView Hooks (Overlay Draw, Click-to-Pet, Drag Across Sections)
+-- 6. Adaptive Background Ticker & RootView Hooks
 --------------------------------------------------------------------------------
 
-local _latest_zones = {}
+core.add_thread(function()
+  while true do
+    local sleep_s = 0.6
+    if config.plugins.pokemon_pets.enabled ~= false then
+      local zones, hidden = discover_sections(false)
+      pet_state.hidden = hidden
+      if not hidden then
+        sleep_s = step_pets(zones)
+      end
+    end
+    coroutine.yield(sleep_s)
+  end
+end)
 
 local orig_root_update = RootView.update
 function RootView:update(...)
   orig_root_update(self, ...)
-  local zones, hidden = discover_sections()
-  _latest_zones = zones
-  pet_state.hidden = hidden
-  if not hidden then
-    step_pets(zones)
+  if config.plugins.pokemon_pets.enabled ~= false then
+    local zones, hidden = discover_sections(false)
+    pet_state.hidden = hidden
+    if not hidden and pet_state.force_fast_until then
+      local now = system.get_time()
+      if now <= pet_state.force_fast_until then
+        if now - (pet_state.last_t or 0) >= 0.045 then
+          step_pets(zones)
+        end
+      else
+        pet_state.force_fast_until = nil
+      end
+    end
   end
 end
 
@@ -720,7 +900,7 @@ function RootView:draw(...)
   if config.plugins.pokemon_pets.enabled == false or pet_state.hidden then return end
   if core.active_view == core.nag_view then return end
   core.push_clip_rect(0, 0, self.size.x, self.size.y)
-  draw_pets(_latest_zones)
+  draw_pets(_zones_cache)
   core.pop_clip_rect()
 end
 
@@ -729,7 +909,7 @@ local function hit_pet(mx, my)
   for i = #pet_state.pets, 1, -1 do
     local pet = pet_state.pets[i]
     local r = pet.screen_rect
-    if r and mx >= r.x and mx <= (r.x + r.w) and my >= r.y and my <= (r.y + r.h) then
+    if r and r.visible and mx >= r.x and mx <= (r.x + r.w) and my >= r.y and my <= (r.y + r.h) then
       return pet, i
     end
   end
@@ -761,7 +941,7 @@ function RootView:on_mouse_pressed(button, x, y, clicks, ...)
             pet.pinned = not pet.pinned
             say_section_bubble(pet, nil, pet.pinned and "Pinned here!" or "Roaming free!")
             save_roster()
-          elseif act == "jump" and #_latest_zones > 1 then
+          elseif act == "jump" and #_zones_cache > 1 then
             pet.roam_timer = 0
             pet.pinned = false
           end
@@ -797,10 +977,11 @@ function RootView:on_mouse_released(button, x, y, ...)
   local dp = pet_state.drag_pet
   if dp and button == "left" then
     pet_state.drag_pet = nil
-    if dp.drag_moved and #_latest_zones > 0 then
+    local zones = discover_sections(true)
+    if dp.drag_moved and #zones > 0 then
       -- Snap onto the dropped section's floor ledge!
       local best_z, best_dist = nil, math.huge
-      for _, z in ipairs(_latest_zones) do
+      for _, z in ipairs(zones) do
         local v = z.view
         if v and x >= v.position.x and x <= (v.position.x + v.size.x)
            and y >= v.position.y and y <= (v.position.y + v.size.y) then
@@ -824,7 +1005,8 @@ function RootView:on_mouse_released(button, x, y, ...)
       dp.mode = "hop"
       dp.hop_t = 0
       dp.heart_until = system.get_time() + 1.4
-      local z = find_zone_for_pet(dp, _latest_zones)
+      pet_state.force_fast_until = system.get_time() + 0.65
+      local z = find_zone_for_pet(dp, zones)
       say_section_bubble(dp, z)
     end
     dp.drag_x, dp.drag_y = nil, nil
@@ -847,7 +1029,8 @@ command.add(nil, {
   ["pokemon-pets:spawn-random"] = function()
     local roster = builtins.DEFAULT_ROSTER
     local q = roster[math.random(1, #roster)]
-    local z = (#_latest_zones > 0) and _latest_zones[math.random(1, #_latest_zones)] or nil
+    local zones = discover_sections(false)
+    local z = (#zones > 0) and zones[math.random(1, #zones)] or nil
     local p = spawn_pet(q, { zone_kind = z and z.kind or "editor" })
     say_section_bubble(p, z, p.name .. " joined!")
     core.log("Spawned %s!", p.name)
@@ -873,9 +1056,10 @@ command.add(nil, {
     })
   end,
   ["pokemon-pets:scatter-across-sections"] = function()
-    if #_latest_zones == 0 then return end
+    local zones = discover_sections(true)
+    if #zones == 0 then return end
     for i, pet in ipairs(pet_state.pets) do
-      local z = _latest_zones[((i - 1) % #_latest_zones) + 1]
+      local z = zones[((i - 1) % #zones) + 1]
       pet.zone_id = z.id
       pet.zone_kind = z.kind
       pet.x_rel = 0.2 + math.random() * 0.6
@@ -932,6 +1116,18 @@ config.plugins.pokemon_pets.config_spec = {
     min = 15,
     max = 120,
     step = 5,
+  },
+  {
+    label = "Animation Cadence (CPU Usage)",
+    description = "Balanced (~9 FPS) or Eco (~5 FPS) avoids 60 FPS full-editor repaints for zero typing lag.",
+    path = "anim_cadence",
+    type = "selection",
+    default = "balanced",
+    values = {
+      { "Balanced (~9 FPS)", "balanced" },
+      { "Eco (~5 FPS)", "eco" },
+      { "Smooth (~16 FPS)", "smooth" },
+    },
   },
   {
     label = "Fetch Online PokeAPI Sprites",
