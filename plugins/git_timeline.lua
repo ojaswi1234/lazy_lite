@@ -249,8 +249,9 @@ end
 
 function GitTimelineView:update()
   GitTimelineView.super.update(self)
-  if self.size.x ~= self.last_width and #self.commits > 0 then
+  if (self.size.x ~= self.last_width or self.position.x ~= self.last_pos_x) and #self.commits > 0 then
     self.last_width    = self.size.x
+    self.last_pos_x    = self.position.x
     self.cached_layout = self:calculate_layout(self.size.x)
     core.redraw = true
   end
@@ -454,8 +455,10 @@ function GitTimelineView:calculate_layout(view_width)
   local mr = cfg.margin_right * SCALE
   local ph = cfg.pad_h        * SCALE
 
-  local eff_cols    = math.min(self.total_columns, cfg.max_columns)
-  local col_w       = cfg.col_w * SCALE
+  local compact     = view_width < 320 * SCALE
+  local max_cols    = compact and 4 or cfg.max_columns
+  local eff_cols    = math.min(self.total_columns, max_cols)
+  local col_w       = (compact and 12 or cfg.col_w) * SCALE
   local graph_w     = col_w * math.max(1, eff_cols)
   local hash_w      = sf:get_width("a1b2c3d") + ph
   local date_w      = sf:get_width("12 months ago") + ph
@@ -463,7 +466,8 @@ function GitTimelineView:calculate_layout(view_width)
 
   local graph_abs_x  = self.position.x + ml
   local hash_abs_x   = graph_abs_x + graph_w + ph
-  local msg_abs_x    = hash_abs_x + hash_w
+  local show_hash    = view_width >= 260 * SCALE
+  local msg_abs_x    = show_hash and (hash_abs_x + hash_w) or (graph_abs_x + graph_w + ph)
   local right_edge   = self.position.x + view_width - mr
   local date_abs_x   = right_edge - date_w
   local author_abs_x = date_abs_x - author_w
@@ -479,7 +483,7 @@ function GitTimelineView:calculate_layout(view_width)
 
   return {
     col_w = col_w, eff_cols = eff_cols, graph_abs_x = graph_abs_x,
-    hash_abs_x = hash_abs_x, hash_w = hash_w, msg_abs_x = msg_abs_x,
+    show_hash = show_hash, hash_abs_x = hash_abs_x, hash_w = hash_w, msg_abs_x = msg_abs_x,
     msg_max_w = math.max(msg_max_w, 30 * SCALE), show_meta = show_meta,
     author_abs_x = author_abs_x, author_w = author_w,
     date_abs_x = date_abs_x, date_w = date_w, right_edge = right_edge,
@@ -487,7 +491,7 @@ function GitTimelineView:calculate_layout(view_width)
 end
 
 --------------------------------------------------------------------------------
--- Drawing Helpers
+-- Drawing Helpers (Responsive Flex-Wrapping)
 --------------------------------------------------------------------------------
 
 function GitTimelineView:add_btn(id, label, x, y, h, fg, bg, payload)
@@ -511,6 +515,37 @@ function GitTimelineView:draw_badge(label, x, y, h, fg, bg)
   return x + w + math.floor(4 * SCALE)
 end
 
+-- Flows badges & buttons left-to-right within [start_x, max_x], wrapping cleanly onto new rows
+function GitTimelineView:draw_flow_chips(items, start_x, start_y, max_x, chip_h, gap_x, gap_y, draw_visible)
+  local sf = self.sf
+  gap_x = gap_x or math.floor(4 * SCALE)
+  gap_y = gap_y or math.floor(4 * SCALE)
+  local cx, cy = start_x, start_y
+  local max_avail = math.max(40 * SCALE, max_x - start_x)
+
+  for _, it in ipairs(items) do
+    local pad = (it.kind == "badge") and math.floor(5 * SCALE) or math.floor(7 * SCALE)
+    local lbl = it.label or ""
+    if sf:get_width(lbl) + pad * 2 > max_avail then
+      lbl = truncate_text(sf, lbl, max_avail - pad * 2)
+    end
+    local cw = math.ceil(sf:get_width(lbl) + pad * 2)
+    if cx > start_x and (cx + cw) > max_x then
+      cx = start_x
+      cy = cy + chip_h + gap_y
+    end
+    if draw_visible ~= false then
+      if it.kind == "badge" then
+        self:draw_badge(lbl, cx, cy, chip_h, it.fg, it.bg)
+      else
+        self:add_btn(it.id, lbl, cx, cy, chip_h, it.fg, it.bg, it.payload)
+      end
+    end
+    cx = cx + cw + gap_x
+  end
+  return cy + chip_h
+end
+
 function GitTimelineView:filtered_gh_items(gh_idx)
   local raw = self.gh_items[gh_idx] or {}
   local q = (self.gh_filters[gh_idx] or ""):lower()
@@ -528,25 +563,14 @@ function GitTimelineView:filtered_gh_items(gh_idx)
 end
 
 function GitTimelineView:get_scrollable_size()
-  local fh = self.fh
-  if self.active_tab == 1 then
-    local sum = self.summary
-    if not sum then return 200 * SCALE end
-    local rows = 4 + #(self.preflight or {}) + #(sum.conflicts or {}) + #(sum.staged or {}) + #(sum.unstaged or {}) + #(sum.untracked or {})
-    return rows * (fh + 10 * SCALE) + 70 * SCALE
-  elseif self.active_tab == 2 then
-    return #self.commits * self.row_height + 44 * SCALE
-  elseif self.active_tab == 3 then
-    local rem_count = 0
-    if self.summary and self.summary.remotes then
-      for _ in pairs(self.summary.remotes) do rem_count = rem_count + 1 end
-    end
-    return (#self.branches + rem_count + #(self.worktrees or {}) + 7) * (fh + 12 * SCALE) + 50 * SCALE
-  else
-    local items = self:filtered_gh_items(self.active_tab - 3)
-    local row_h = math.floor(fh * 2.7 + 10 * SCALE)
-    return #items * row_h + 60 * SCALE
+  if self._last_scroll_h and self._last_scroll_h > 0 then
+    return self._last_scroll_h
   end
+  local fh = self.fh
+  if self.active_tab == 2 then
+    return #self.commits * self.row_height + 50 * SCALE
+  end
+  return 400 * SCALE
 end
 
 function GitTimelineView:draw()
@@ -557,71 +581,66 @@ function GitTimelineView:draw()
   local sf = self.sf
   local fh = self.fh
   local x, y, w, h = self.position.x, self.position.y, self.size.x, self.size.y
-
-  -- 1. Persistent Top Header: Branch + Upstream/Downstream Sync Bar
-  local hdr_h = math.floor(fh + 12 * SCALE)
-  renderer.draw_rect(x, y, w, hdr_h, style.background3 or style.background)
-
-  local cx = x + 8 * SCALE
-  local cy_btn = y + math.floor(2 * SCALE)
-  local btn_h = hdr_h - math.floor(4 * SCALE)
+  local pad = math.floor(8 * SCALE)
   local sum = self.summary
+  local chip_h = math.floor(fh + 8 * SCALE)
 
+  -- 1. Responsive Top Header: Branch/Tracking Pills + Wrapped Sync Controls
+  local hdr_items = {}
   local branch_lbl = (sum and sum.branch) and ("⌥ " .. sum.branch) or "GIT"
-  cx = self:draw_badge(branch_lbl, cx, cy_btn, btn_h, C.blue, C.blue_bg)
-
+  hdr_items[#hdr_items + 1] = { kind = "badge", label = branch_lbl, fg = C.blue, bg = C.blue_bg }
   if sum then
     if sum.upstream then
       local tr_lbl = string.format("%s ↑%d ↓%d", sum.upstream, sum.ahead or 0, sum.behind or 0)
       local tr_col = ((sum.behind or 0) > 0) and C.orange or (((sum.ahead or 0) > 0) and C.cyan or C.muted)
-      cx = self:draw_badge(tr_lbl, cx, cy_btn, btn_h, tr_col, C.pill_bg)
+      hdr_items[#hdr_items + 1] = { kind = "badge", label = tr_lbl, fg = tr_col, bg = C.pill_bg }
     else
-      cx = self:draw_badge("no upstream", cx, cy_btn, btn_h, C.orange, C.orange_bg)
+      hdr_items[#hdr_items + 1] = { kind = "badge", label = "no upstream", fg = C.orange, bg = C.orange_bg }
     end
-
     if sum.fork_upstream_ref then
       local fk_lbl = string.format("fork %s ↑%d ↓%d", sum.fork_upstream_ref, sum.fork_ahead or 0, sum.fork_behind or 0)
       local fk_col = ((sum.fork_behind or 0) > 0) and C.yellow or C.green
-      cx = self:draw_badge(fk_lbl, cx, cy_btn, btn_h, fk_col, C.pill_bg)
+      hdr_items[#hdr_items + 1] = { kind = "badge", label = fk_lbl, fg = fk_col, bg = C.pill_bg }
     end
   end
 
-  -- Right-aligned Sync Buttons in Top Header
-  local rx = x + w - 8 * SCALE
-  local function add_right_btn(id, lbl, fg, bg, payload)
-    local bw = math.ceil(sf:get_width(lbl) + 14 * SCALE)
-    rx = rx - bw
-    if rx > cx + 4 * SCALE then
-      self:add_btn(id, lbl, rx, cy_btn, btn_h, fg, bg, payload)
-    end
-    rx = rx - 4 * SCALE
-  end
-
-  if sum and sum.remotes and sum.remotes.upstream then
-    add_right_btn("hdr:sync_fork", "Sync Fork", C.purple, C.purple_bg, { kind = "sync_fork" })
-  end
+  local sync_btns = {
+    { kind = "btn", id = "hdr:fetch", label = "↻ Fetch", fg = style.text, payload = { kind = "fetch" } },
+  }
   if sum and sum.upstream then
-    add_right_btn("hdr:sync", "⇅ Sync", C.green, C.green_bg, { kind = "sync" })
+    sync_btns[#sync_btns + 1] = { kind = "btn", id = "hdr:pull", label = "↓ Pull", fg = C.blue, payload = { kind = "pull" } }
+    sync_btns[#sync_btns + 1] = { kind = "btn", id = "hdr:push", label = "↑ Push", fg = C.cyan, payload = { kind = "push" } }
     if (sum.ahead or 0) > 0 and (sum.behind or 0) > 0 and sum.branch ~= "main" and sum.branch ~= "master" then
-      add_right_btn("hdr:push_lease", "↑f Lease", C.orange, C.orange_bg, { kind = "push_lease" })
+      sync_btns[#sync_btns + 1] = { kind = "btn", id = "hdr:push_lease", label = "↑f Lease", fg = C.orange, bg = C.orange_bg, payload = { kind = "push_lease" } }
     end
-    add_right_btn("hdr:push", "↑ Push", C.cyan, nil, { kind = "push" })
-    add_right_btn("hdr:pull", "↓ Pull", C.blue, nil, { kind = "pull" })
+    sync_btns[#sync_btns + 1] = { kind = "btn", id = "hdr:sync", label = "⇅ Sync", fg = C.green, bg = C.green_bg, payload = { kind = "sync" } }
   elseif sum and sum.branch and not sum.detached then
-    add_right_btn("hdr:publish", "☁ Publish", C.green, C.green_bg, { kind = "publish" })
+    sync_btns[#sync_btns + 1] = { kind = "btn", id = "hdr:publish", label = "☁ Publish", fg = C.green, bg = C.green_bg, payload = { kind = "publish" } }
   end
-  add_right_btn("hdr:fetch", "↻ Fetch", style.text, nil, { kind = "fetch" })
+  if sum and sum.remotes and sum.remotes.upstream then
+    sync_btns[#sync_btns + 1] = { kind = "btn", id = "hdr:sync_fork", label = "Sync Fork", fg = C.purple, bg = C.purple_bg, payload = { kind = "sync_fork" } }
+  end
 
-  -- 2. Tab Strip
-  local tab_h = math.floor(fh + 10 * SCALE)
+  local all_hdr = {}
+  for _, it in ipairs(hdr_items) do all_hdr[#all_hdr + 1] = it end
+  for _, it in ipairs(sync_btns) do all_hdr[#all_hdr + 1] = it end
+
+  local hdr_end_y = self:draw_flow_chips(all_hdr, x + pad, y + math.floor(4 * SCALE), x + w - pad, chip_h, 4 * SCALE, 3 * SCALE, false)
+  local hdr_h = (hdr_end_y - y) + math.floor(4 * SCALE)
+  renderer.draw_rect(x, y, w, hdr_h, style.background3 or style.background)
+  self:draw_flow_chips(all_hdr, x + pad, y + math.floor(4 * SCALE), x + w - pad, chip_h, 4 * SCALE, 3 * SCALE, true)
+
+  -- 2. Responsive Wrapping Tab Strip (always fits at narrow & wide widths + pinned Refresh)
   local tab_y = y + hdr_h
-  local bg = style.background2 or style.background
-  renderer.draw_rect(x, tab_y, w, tab_h, bg)
-
+  local tab_h_row = math.floor(fh + 10 * SCALE)
   local c_count = (sum and sum.conflicts) and #sum.conflicts or 0
   local chg_count = (sum and (#sum.staged + #sum.unstaged + #sum.untracked + #sum.conflicts)) or 0
+  local ref_w = math.ceil(sf:get_width("↺") + 16 * SCALE)
+  local tab_max_x = x + w - ref_w - 6 * SCALE
 
-  local tx = x + 6 * SCALE
+  -- Pre-measure tab wrapping so background rect covers all wrapped tab rows cleanly
+  local tab_layouts = {}
+  local tx, ty_cur = x + 4 * SCALE, tab_y
   for i, label in ipairs(self.tabs) do
     local disp = label
     if i == 1 and chg_count > 0 then
@@ -631,49 +650,58 @@ function GitTimelineView:draw()
     elseif i == 5 and #(self.gh_items[2] or {}) > 0 then
       disp = string.format("PRs (%d)", #self.gh_items[2])
     end
-
-    local is_active = (i == self.active_tab)
-    local tw = math.ceil(sf:get_width(disp) + 16 * SCALE)
-    renderer.draw_rect(math.floor(tx), tab_y, tw, tab_h, is_active and style.selection or bg)
-    if is_active then
-      renderer.draw_rect(math.floor(tx), tab_y + tab_h - math.ceil(2 * SCALE), tw, math.ceil(2 * SCALE), style.accent or C.blue)
+    local tw = math.ceil(sf:get_width(disp) + 14 * SCALE)
+    if tx > (x + 4 * SCALE) and (tx + tw) > tab_max_x then
+      tx = x + 4 * SCALE
+      ty_cur = ty_cur + tab_h_row
     end
-    local fg = (i == 1 and c_count > 0) and C.orange or (is_active and style.text or style.dim)
-    renderer.draw_text(sf, disp, math.floor(tx + 8 * SCALE), math.floor(tab_y + (tab_h - fh) * 0.5), fg)
-    self.hit_rects[#self.hit_rects + 1] = { id = "tab:" .. i, x = tx, y = tab_y, w = tw, h = tab_h, payload = { kind = "tab", idx = i } }
+    tab_layouts[#tab_layouts + 1] = { idx = i, disp = disp, tx = tx, ty = ty_cur, tw = tw }
     tx = tx + tw + 2 * SCALE
   end
 
-  -- Refresh icon + optional feedback status on right of tab bar
-  local ref_x = x + w - math.ceil(sf:get_width("↺") + 16 * SCALE)
-  self:add_btn("hdr:refresh", "↺", ref_x, tab_y + 1, tab_h - 2, style.dim, nil, { kind = "refresh" })
-  if self.busy_action then
-    renderer.draw_text(sf, self.busy_action .. "...", tx + 8 * SCALE, math.floor(tab_y + (tab_h - fh) * 0.5), C.yellow)
-  elseif self.action_feedback then
-    local fcol = self.action_feedback.is_err and C.red or C.green
-    local msg = truncate_text(sf, self.action_feedback.msg, math.max(40, ref_x - tx - 12 * SCALE))
-    if msg ~= "" then
-      renderer.draw_text(sf, msg, tx + 8 * SCALE, math.floor(tab_y + (tab_h - fh) * 0.5), fcol)
+  local total_tab_h = (ty_cur - tab_y) + tab_h_row
+  local bg = style.background2 or style.background
+  renderer.draw_rect(x, tab_y, w, total_tab_h, bg)
+  renderer.draw_rect(x, tab_y + total_tab_h - 1, w, 1, C.row_div)
+
+  for _, tl in ipairs(tab_layouts) do
+    local is_active = (tl.idx == self.active_tab)
+    renderer.draw_rect(math.floor(tl.tx), tl.ty, tl.tw, tab_h_row - 1, is_active and style.selection or bg)
+    if is_active then
+      renderer.draw_rect(math.floor(tl.tx), tl.ty + tab_h_row - math.ceil(2 * SCALE), tl.tw, math.ceil(2 * SCALE), style.accent or C.blue)
     end
+    local fg = (tl.idx == 1 and c_count > 0) and C.orange or (is_active and style.text or style.dim)
+    renderer.draw_text(sf, tl.disp, math.floor(tl.tx + 7 * SCALE), math.floor(tl.ty + (tab_h_row - fh) * 0.5), fg)
+    self.hit_rects[#self.hit_rects + 1] = { id = "tab:" .. tl.idx, x = tl.tx, y = tl.ty, w = tl.tw, h = tab_h_row, payload = { kind = "tab", idx = tl.idx } }
   end
 
-  local content_y = tab_y + tab_h
+  self:add_btn("hdr:refresh", "↺", x + w - ref_w - 2 * SCALE, tab_y + 2, tab_h_row - 4, style.dim, nil, { kind = "refresh" })
+  local content_y = tab_y + total_tab_h
 
-  -- 3. Optional In-Progress Merge / Rebase Banner
+  -- Dedicated slim feedback strip (zero collision with tabs at narrow widths)
+  if self.busy_action or self.action_feedback then
+    local fb_h = math.floor(fh + 6 * SCALE)
+    local is_err = self.action_feedback and self.action_feedback.is_err
+    renderer.draw_rect(x, content_y, w, fb_h, is_err and C.red_bg or (style.background3 or bg))
+    local fcol = self.busy_action and C.yellow or (is_err and C.red or C.green)
+    local msg = self.busy_action and (self.busy_action .. "...") or self.action_feedback.msg
+    renderer.draw_text(sf, truncate_text(sf, msg, w - pad * 2), x + pad, math.floor(content_y + (fb_h - fh) * 0.5), fcol)
+    content_y = content_y + fb_h
+  end
+
+  -- 3. Optional In-Progress Merge / Rebase Banner (wraps cleanly when narrow)
   if sum and sum.op_state then
-    local ban_h = math.floor(fh + 10 * SCALE)
-    renderer.draw_rect(x, content_y, w, ban_h, C.orange_bg)
-    local btxt = string.format("⚠ %s IN PROGRESS (%d conflict%s)", sum.op_state:upper(), c_count, c_count == 1 and "" or "s")
-    renderer.draw_text(sf, btxt, x + 10 * SCALE, math.floor(content_y + (ban_h - fh) * 0.5), C.orange)
-    local bx = x + w - 8 * SCALE
-    local ab_w = math.ceil(sf:get_width("Abort") + 14 * SCALE)
-    bx = bx - ab_w
-    self:add_btn("op:abort", "Abort", bx, content_y + 2, ban_h - 4, C.red, C.red_bg, { kind = "op_abort" })
+    local ban_items = {
+      { kind = "badge", label = string.format("⚠ %s (%d conflict%s)", sum.op_state:upper(), c_count, c_count == 1 and "" or "s"), fg = C.orange, bg = C.orange_bg },
+    }
     if c_count == 0 then
-      local ct_w = math.ceil(sf:get_width("Continue") + 14 * SCALE)
-      bx = bx - ct_w - 6 * SCALE
-      self:add_btn("op:continue", "Continue", bx, content_y + 2, ban_h - 4, C.green, C.green_bg, { kind = "op_continue" })
+      ban_items[#ban_items + 1] = { kind = "btn", id = "op:continue", label = "Continue", fg = C.green, bg = C.green_bg, payload = { kind = "op_continue" } }
     end
+    ban_items[#ban_items + 1] = { kind = "btn", id = "op:abort", label = "Abort", fg = C.red, bg = C.red_bg, payload = { kind = "op_abort" } }
+    local ban_end = self:draw_flow_chips(ban_items, x + pad, content_y + 3 * SCALE, x + w - pad, chip_h, 4 * SCALE, 3 * SCALE, false)
+    local ban_h = (ban_end - content_y) + 3 * SCALE
+    renderer.draw_rect(x, content_y, w, ban_h, C.orange_bg)
+    self:draw_flow_chips(ban_items, x + pad, content_y + 3 * SCALE, x + w - pad, chip_h, 4 * SCALE, 3 * SCALE, true)
     content_y = content_y + ban_h
   end
 
@@ -702,22 +730,22 @@ end
 function GitTimelineView:draw_changes_tab(x, content_y, w, content_h)
   local sf = self.sf
   local fh = self.fh
-  local pad = 10 * SCALE
+  local pad = 8 * SCALE
   local sum = self.summary
   if not sum then
     renderer.draw_text(sf, "No Git repository detected.", x + pad, content_y + pad, style.dim)
+    self._last_scroll_h = 100 * SCALE
     return
   end
 
-  -- Action toolbar (Commit Staged | Commit+Sign -s | Stage All | Unstage All)
-  local bar_h = math.floor(fh + 10 * SCALE)
-  local cy = content_y + 6 * SCALE - self.scroll.y
-  local bx = x + pad
-  bx = self:add_btn("chg:commit", "✓ Commit Staged", bx, cy, bar_h, C.green, C.green_bg, { kind = "commit_prompt", signoff = false })
-  bx = self:add_btn("chg:commit_sign", "✓ Sign (-s)", bx, cy, bar_h, C.purple, nil, { kind = "commit_prompt", signoff = true })
-  bx = self:add_btn("chg:stage_all", "+ Stage All", bx, cy, bar_h, C.cyan, nil, { kind = "stage_all" })
-  self:add_btn("chg:unstage_all", "- Unstage All", bx, cy, bar_h, C.muted, nil, { kind = "unstage_all" })
-  cy = cy + bar_h + 6 * SCALE
+  local chip_h = math.floor(fh + 8 * SCALE)
+  local top_y = content_y + 6 * SCALE - self.scroll.y
+  local cy = self:draw_flow_chips({
+    { kind = "btn", id = "chg:commit",      label = "✓ Commit Staged", fg = C.green,  bg = C.green_bg, payload = { kind = "commit_prompt", signoff = false } },
+    { kind = "btn", id = "chg:commit_sign", label = "✓ Sign (-s)",     fg = C.purple, payload = { kind = "commit_prompt", signoff = true } },
+    { kind = "btn", id = "chg:stage_all",   label = "+ Stage All",     fg = C.cyan,   payload = { kind = "stage_all" } },
+    { kind = "btn", id = "chg:unstage_all", label = "- Unstage All",   fg = C.muted,  payload = { kind = "unstage_all" } },
+  }, x + pad, top_y, x + w - pad, chip_h, 4 * SCALE, 4 * SCALE, true) + 6 * SCALE
 
   -- Contributor Preflight Hygiene Strip
   local pf_list = self.preflight or {}
@@ -733,6 +761,8 @@ function GitTimelineView:draw_changes_tab(x, content_y, w, content_h)
     end
     cy = cy + 4 * SCALE
   end
+
+  local compact = (w < 410 * SCALE)
   local function draw_group(title, col, items, group_kind)
     if #items == 0 then return end
     if cy + row_h >= content_y and cy <= content_y + content_h then
@@ -740,44 +770,57 @@ function GitTimelineView:draw_changes_tab(x, content_y, w, content_h)
     end
     cy = cy + row_h
     for i, item in ipairs(items) do
-      if cy + row_h >= content_y and cy <= content_y + content_h then
+      local item_h = compact and (row_h + chip_h + 4 * SCALE) or row_h
+      if cy + item_h >= content_y and cy <= content_y + content_h then
         local rid = group_kind .. ":" .. i .. ":" .. item.path
         if self.hover_id == rid then
-          renderer.draw_rect(x, cy, w, row_h, C.row_hover)
+          renderer.draw_rect(x, cy, w, item_h, C.row_hover)
         end
         local ty = math.floor(cy + (row_h - fh) * 0.5)
-        renderer.draw_text(sf, item.code, x + pad + 6 * SCALE, ty, col)
-        local rx = x + w - pad
+        renderer.draw_text(sf, item.code, x + pad + 4 * SCALE, ty, col)
+        local lbl_x = x + pad + 30 * SCALE
+
+        local row_btns = {}
         if group_kind == "conflict" then
-          local sw = math.ceil(sf:get_width("Stage") + 14 * SCALE)
-          rx = rx - sw
-          self:add_btn("cf_st:" .. i, "Stage", rx, cy + 2, row_h - 4, C.green, C.green_bg, { kind = "stage_conflict", path = item.path })
-          rx = rx - 4 * SCALE
-          local tw = math.ceil(sf:get_width("Theirs") + 14 * SCALE)
-          rx = rx - tw
-          self:add_btn("cf_th:" .. i, "Theirs", rx, cy + 2, row_h - 4, C.blue, C.blue_bg, { kind = "theirs", path = item.path })
-          rx = rx - 4 * SCALE
-          local ow = math.ceil(sf:get_width("Ours") + 14 * SCALE)
-          rx = rx - ow
-          self:add_btn("cf_ou:" .. i, "Ours", rx, cy + 2, row_h - 4, C.cyan, nil, { kind = "ours", path = item.path })
+          row_btns = {
+            { kind = "btn", id = "cf_ou:" .. i, label = "Ours",   fg = C.cyan,  payload = { kind = "ours", path = item.path } },
+            { kind = "btn", id = "cf_th:" .. i, label = "Theirs", fg = C.blue,  bg = C.blue_bg,  payload = { kind = "theirs", path = item.path } },
+            { kind = "btn", id = "cf_st:" .. i, label = "Stage",  fg = C.green, bg = C.green_bg, payload = { kind = "stage_conflict", path = item.path } },
+          }
         elseif group_kind == "staged" then
-          local uw = math.ceil(sf:get_width("Unstage") + 14 * SCALE)
-          rx = rx - uw
-          self:add_btn("unstage:" .. i, "Unstage", rx, cy + 2, row_h - 4, C.orange, nil, { kind = "unstage", path = item.path })
+          row_btns = {
+            { kind = "btn", id = "unstage:" .. i, label = "Unstage", fg = C.orange, payload = { kind = "unstage", path = item.path } },
+          }
         else
-          local sw = math.ceil(sf:get_width("Stage") + 14 * SCALE)
-          rx = rx - sw
-          self:add_btn("stage:" .. i, "Stage", rx, cy + 2, row_h - 4, C.green, nil, { kind = "stage", path = item.path })
+          row_btns = {
+            { kind = "btn", id = "stage:" .. i, label = "Stage", fg = C.green, payload = { kind = "stage", path = item.path } },
+          }
         end
-        local lbl_x = x + pad + 34 * SCALE
-        local disp = truncate_text(sf, item.path, math.max(40, rx - lbl_x - 8 * SCALE))
-        renderer.draw_text(sf, disp, lbl_x, ty, style.text)
-        self.hit_rects[#self.hit_rects + 1] = {
-          id = rid, x = x + pad, y = cy, w = math.max(20, rx - x - pad - 4 * SCALE), h = row_h,
-          payload = { kind = "open_file", path = item.path, is_conflict = (group_kind == "conflict") },
-        }
+
+        if compact then
+          renderer.draw_text(sf, truncate_text(sf, item.path, math.max(40, x + w - pad - lbl_x)), lbl_x, ty, style.text)
+          self.hit_rects[#self.hit_rects + 1] = {
+            id = rid, x = x + pad, y = cy, w = math.max(20, w - pad * 2), h = row_h,
+            payload = { kind = "open_file", path = item.path, is_conflict = (group_kind == "conflict") },
+          }
+          self:draw_flow_chips(row_btns, lbl_x, cy + row_h, x + w - pad, chip_h - 2, 4 * SCALE, 2 * SCALE, true)
+        else
+          local rx = x + w - pad
+          for bi = #row_btns, 1, -1 do
+            local rb = row_btns[bi]
+            local bw = math.ceil(sf:get_width(rb.label) + 14 * SCALE)
+            rx = rx - bw
+            self:add_btn(rb.id, rb.label, rx, cy + 2, row_h - 4, rb.fg, rb.bg, rb.payload)
+            rx = rx - 4 * SCALE
+          end
+          renderer.draw_text(sf, truncate_text(sf, item.path, math.max(40, rx - lbl_x - 8 * SCALE)), lbl_x, ty, style.text)
+          self.hit_rects[#self.hit_rects + 1] = {
+            id = rid, x = x + pad, y = cy, w = math.max(20, rx - x - pad - 4 * SCALE), h = row_h,
+            payload = { kind = "open_file", path = item.path, is_conflict = (group_kind == "conflict") },
+          }
+        end
       end
-      cy = cy + row_h
+      cy = cy + item_h
     end
     cy = cy + 4 * SCALE
   end
@@ -789,7 +832,9 @@ function GitTimelineView:draw_changes_tab(x, content_y, w, content_h)
 
   if #(sum.conflicts or {}) + #(sum.staged or {}) + #(sum.unstaged or {}) + #(sum.untracked or {}) == 0 then
     renderer.draw_text(sf, "Working tree clean — no uncommitted changes.", x + pad, cy + 8 * SCALE, style.dim)
+    cy = cy + row_h
   end
+  self._last_scroll_h = (cy - top_y) + 24 * SCALE
 end
 
 --------------------------------------------------------------------------------
@@ -835,34 +880,40 @@ function GitTimelineView:draw_commits_tab(x, content_y, w, content_h)
   local list_y = content_y
   local list_h = content_h
 
-  -- Selected Commit Action Strip docked at top of Commits area
+  -- Selected Commit Action Strip (auto-wraps cleanly across narrow sidebars)
   if self.selected_commit then
-    local act_h = math.floor(fh + 10 * SCALE)
-    renderer.draw_rect(x, content_y, w, act_h, style.background3 or style.background)
     local sc = self.selected_commit
-    local cx = x + 8 * SCALE
-    cx = self:draw_badge(sc.short_hash, cx, content_y + 2, act_h - 4, C.blue, C.blue_bg)
+    local chip_h = math.floor(fh + 8 * SCALE)
+    local cm_items = {
+      { kind = "badge", label = sc.short_hash, fg = C.blue, bg = C.blue_bg },
+    }
     if sc.hash ~= "UNCOMMITTED" then
-      cx = self:add_btn("cm:diff", "Diff Files", cx, content_y + 2, act_h - 4, C.cyan, nil, { kind = "commit_diff", commit = sc })
-      cx = self:add_btn("cm:cp", "Cherry-Pick", cx, content_y + 2, act_h - 4, C.green, nil, { kind = "cherry_pick", commit = sc })
-      cx = self:add_btn("cm:br", "Branch Here", cx, content_y + 2, act_h - 4, C.purple, nil, { kind = "branch_from", commit = sc })
-      cx = self:add_btn("cm:co", "Checkout", cx, content_y + 2, act_h - 4, C.orange, nil, { kind = "checkout_ref", ref = sc.hash })
-      self:add_btn("cm:copy", "Copy SHA", cx, content_y + 2, act_h - 4, style.text, nil, { kind = "copy", text = sc.hash })
+      cm_items[#cm_items + 1] = { kind = "btn", id = "cm:diff", label = "Diff Files",  fg = C.cyan,   payload = { kind = "commit_diff", commit = sc } }
+      cm_items[#cm_items + 1] = { kind = "btn", id = "cm:cp",   label = "Cherry-Pick", fg = C.green,  payload = { kind = "cherry_pick", commit = sc } }
+      cm_items[#cm_items + 1] = { kind = "btn", id = "cm:br",   label = "Branch Here", fg = C.purple, payload = { kind = "branch_from", commit = sc } }
+      cm_items[#cm_items + 1] = { kind = "btn", id = "cm:co",   label = "Checkout",    fg = C.orange, payload = { kind = "checkout_ref", ref = sc.hash } }
+      cm_items[#cm_items + 1] = { kind = "btn", id = "cm:copy", label = "Copy SHA",    fg = style.text, payload = { kind = "copy", text = sc.hash } }
     else
-      self:add_btn("cm:open_chg", "Inspect Changes →", cx, content_y + 2, act_h - 4, C.orange, C.orange_bg, { kind = "tab", idx = 1 })
+      cm_items[#cm_items + 1] = { kind = "btn", id = "cm:open_chg", label = "Inspect Changes →", fg = C.orange, bg = C.orange_bg, payload = { kind = "tab", idx = 1 } }
     end
+    local act_end = self:draw_flow_chips(cm_items, x + 8 * SCALE, content_y + 3 * SCALE, x + w - 8 * SCALE, chip_h, 4 * SCALE, 3 * SCALE, false)
+    local act_h = (act_end - content_y) + 3 * SCALE
+    renderer.draw_rect(x, content_y, w, act_h, style.background3 or style.background)
+    self:draw_flow_chips(cm_items, x + 8 * SCALE, content_y + 3 * SCALE, x + w - 8 * SCALE, chip_h, 4 * SCALE, 3 * SCALE, true)
     list_y = content_y + act_h
     list_h = math.max(0, content_h - act_h)
   end
 
-  if not self.cached_layout or self.last_width ~= w then
+  if not self.cached_layout or self.last_width ~= w or self.last_pos_x ~= x then
     self.cached_layout = self:calculate_layout(w)
     self.last_width = w
+    self.last_pos_x = x
   end
   local layout = self.cached_layout
   local col_w, gx, eff_cols = layout.col_w, layout.graph_abs_x, layout.eff_cols
   local rh, mt, ph = self.row_height, cfg.margin_top * SCALE, cfg.pad_h * SCALE
   local content_bot = list_y + list_h
+  self._last_scroll_h = #self.commits * rh + (list_y - content_y) + 24 * SCALE
 
   for i, commit in ipairs(self.commits) do
     local cy = list_y + mt + (i - 1) * rh + rh * 0.5 - self.scroll.y
@@ -890,7 +941,9 @@ function GitTimelineView:draw_commits_tab(x, content_y, w, content_h)
     end
 
     local ty = math.floor(cy - fh * 0.5)
-    renderer.draw_text(sf, commit.short_hash, math.floor(layout.hash_abs_x), ty, style.dim)
+    if layout.show_hash then
+      renderer.draw_text(sf, commit.short_hash, math.floor(layout.hash_abs_x), ty, style.dim)
+    end
 
     local tx = layout.msg_abs_x
     for _, br in ipairs(self:parse_branches(commit.refs)) do
@@ -926,52 +979,63 @@ end
 --------------------------------------------------------------------------------
 
 function GitTimelineView:draw_branches_tab(x, content_y, w, content_h)
-  local sf, fh, pad = self.sf, self.fh, 10 * SCALE
-  local bar_h = math.floor(fh + 10 * SCALE)
+  local sf, fh, pad = self.sf, self.fh, 8 * SCALE
+  local chip_h = math.floor(fh + 8 * SCALE)
   local row_h = math.floor(fh + 10 * SCALE)
-  local cy = content_y + 6 * SCALE - self.scroll.y
+  local top_y = content_y + 6 * SCALE - self.scroll.y
+  local compact = (w < 430 * SCALE)
 
-  local bx = x + pad
-  bx = self:add_btn("br:new", "+ Create Branch", bx, cy, bar_h, C.green, C.green_bg, { kind = "create_branch" })
-  bx = self:add_btn("rem:add_up", "+ Add Upstream", bx, cy, bar_h, C.purple, C.purple_bg, { kind = "add_upstream" })
+  local br_toolbar = {
+    { kind = "btn", id = "br:new",      label = "+ Create Branch", fg = C.green,  bg = C.green_bg,  payload = { kind = "create_branch" } },
+    { kind = "btn", id = "rem:add_up",  label = "+ Add Upstream",  fg = C.purple, bg = C.purple_bg, payload = { kind = "add_upstream" } },
+  }
   if not (self.summary and self.summary.remotes and self.summary.remotes.upstream) then
-    bx = self:add_btn("rem:fork", "Fork Repo", bx, cy, bar_h, C.orange, C.orange_bg, { kind = "fork_repo" })
+    br_toolbar[#br_toolbar + 1] = { kind = "btn", id = "rem:fork", label = "Fork Repo", fg = C.orange, bg = C.orange_bg, payload = { kind = "fork_repo" } }
   end
-  self:add_btn("rel:draft", "Release Draft", bx, cy, bar_h, C.cyan, nil, { kind = "draft_release" })
-  cy = cy + bar_h + 8 * SCALE
+  br_toolbar[#br_toolbar + 1] = { kind = "btn", id = "rel:draft", label = "Release Draft", fg = C.cyan, payload = { kind = "draft_release" } }
+
+  local cy = self:draw_flow_chips(br_toolbar, x + pad, top_y, x + w - pad, chip_h, 4 * SCALE, 4 * SCALE, true) + 8 * SCALE
 
   renderer.draw_text(sf, "LOCAL BRANCHES & UPSTREAM TRACKING", x + pad, cy, C.blue)
   cy = cy + row_h
   for i, br in ipairs(self.branches) do
-    if cy + row_h >= content_y and cy <= content_y + content_h then
-      local ty = math.floor(cy + (row_h - fh) * 0.5)
-      local label = (br.is_current and "* " or "  ") .. br.name
-      if br.upstream then
-        label = label .. string.format("  →  %s (↑%d ↓%d)", br.upstream, br.ahead, br.behind)
-      else
-        label = label .. "  (no upstream)"
-      end
-      local rx = x + w - pad
-      if not br.is_current then
-        local rb_w = math.ceil(sf:get_width("Rebase") + 14 * SCALE)
-        rx = rx - rb_w
-        self:add_btn("br_rb:" .. i, "Rebase", rx, cy + 2, row_h - 4, C.purple, nil, { kind = "rebase_branch", branch = br.name })
-        rx = rx - 4 * SCALE
-        local mg_w = math.ceil(sf:get_width("Merge") + 14 * SCALE)
-        rx = rx - mg_w
-        self:add_btn("br_mg:" .. i, "Merge", rx, cy + 2, row_h - 4, C.cyan, nil, { kind = "merge_branch", branch = br.name })
-        rx = rx - 4 * SCALE
-        local co_w = math.ceil(sf:get_width("Checkout") + 14 * SCALE)
-        rx = rx - co_w
-        self:add_btn("br_co:" .. i, "Checkout", rx, cy + 2, row_h - 4, C.green, nil, { kind = "checkout_ref", ref = br.name })
-      else
-        local up_w = math.ceil(sf:get_width("Set Upstream") + 14 * SCALE)
-        rx = rx - up_w
-        self:add_btn("br_up:" .. i, "Set Upstream", rx, cy + 2, row_h - 4, C.orange, nil, { kind = "set_upstream", branch = br.name })
-      end
-      renderer.draw_text(sf, truncate_text(sf, label, math.max(40, rx - x - pad - 8 * SCALE)), x + pad, ty, br.is_current and C.green or style.text)
+    local label = (br.is_current and "* " or "  ") .. br.name
+    if br.upstream then
+      label = label .. string.format("  →  %s (↑%d ↓%d)", br.upstream, br.ahead, br.behind)
+    else
+      label = label .. "  (no upstream)"
     end
-    cy = cy + row_h
+    local br_btns = {}
+    if not br.is_current then
+      br_btns = {
+        { kind = "btn", id = "br_co:" .. i, label = "Checkout", fg = C.green,  payload = { kind = "checkout_ref", ref = br.name } },
+        { kind = "btn", id = "br_mg:" .. i, label = "Merge",    fg = C.cyan,   payload = { kind = "merge_branch", branch = br.name } },
+        { kind = "btn", id = "br_rb:" .. i, label = "Rebase",   fg = C.purple, payload = { kind = "rebase_branch", branch = br.name } },
+      }
+    else
+      br_btns = {
+        { kind = "btn", id = "br_up:" .. i, label = "Set Upstream", fg = C.orange, payload = { kind = "set_upstream", branch = br.name } },
+      }
+    end
+    local item_h = compact and (row_h + chip_h + 4 * SCALE) or row_h
+    if cy + item_h >= content_y and cy <= content_y + content_h then
+      local ty = math.floor(cy + (row_h - fh) * 0.5)
+      if compact then
+        renderer.draw_text(sf, truncate_text(sf, label, w - pad * 2), x + pad, ty, br.is_current and C.green or style.text)
+        self:draw_flow_chips(br_btns, x + pad + 10 * SCALE, cy + row_h, x + w - pad, chip_h - 2, 4 * SCALE, 2 * SCALE, true)
+      else
+        local rx = x + w - pad
+        for bi = #br_btns, 1, -1 do
+          local bb = br_btns[bi]
+          local bw = math.ceil(sf:get_width(bb.label) + 14 * SCALE)
+          rx = rx - bw
+          self:add_btn(bb.id, bb.label, rx, cy + 2, row_h - 4, bb.fg, bb.bg, bb.payload)
+          rx = rx - 4 * SCALE
+        end
+        renderer.draw_text(sf, truncate_text(sf, label, math.max(40, rx - x - pad - 8 * SCALE)), x + pad, ty, br.is_current and C.green or style.text)
+      end
+    end
+    cy = cy + item_h
   end
 
   cy = cy + 8 * SCALE
@@ -993,102 +1057,114 @@ function GitTimelineView:draw_branches_tab(x, content_y, w, content_h)
     renderer.draw_text(sf, "ISOLATED WORKTREES", x + pad, cy, C.cyan)
     cy = cy + row_h
     for i, wt in ipairs(wts) do
-      if cy + row_h >= content_y and cy <= content_y + content_h then
+      local is_cur_wt = core.project_dir and (wt.path:lower():gsub("[/\\]+$", "") == core.project_dir:lower():gsub("[/\\]+$", ""))
+      local wt_btns = is_cur_wt and {} or {
+        { kind = "btn", id = "wt_op:" .. i, label = "Open",   fg = C.green, payload = { kind = "wt_open", path = wt.path } },
+        { kind = "btn", id = "wt_rm:" .. i, label = "Remove", fg = C.red, bg = C.red_bg, payload = { kind = "wt_remove", path = wt.path } },
+      }
+      local item_h = (compact and #wt_btns > 0) and (row_h + chip_h + 4 * SCALE) or row_h
+      if cy + item_h >= content_y and cy <= content_y + content_h then
         local ty = math.floor(cy + (row_h - fh) * 0.5)
-        local is_cur_wt = core.project_dir and (wt.path:lower():gsub("[/\\]+$", "") == core.project_dir:lower():gsub("[/\\]+$", ""))
-        local rx = x + w - pad
-        if not is_cur_wt then
-          local rm_w = math.ceil(sf:get_width("Remove") + 14 * SCALE)
-          rx = rx - rm_w
-          self:add_btn("wt_rm:" .. i, "Remove", rx, cy + 2, row_h - 4, C.red, C.red_bg, { kind = "wt_remove", path = wt.path })
-          rx = rx - 4 * SCALE
-          local op_w = math.ceil(sf:get_width("Open") + 14 * SCALE)
-          rx = rx - op_w
-          self:add_btn("wt_op:" .. i, "Open", rx, cy + 2, row_h - 4, C.green, nil, { kind = "wt_open", path = wt.path })
-        end
         local lbl = string.format("%s [%s]  %s", wt.branch or "HEAD", wt.head or "", wt.path)
-        renderer.draw_text(sf, truncate_text(sf, lbl, math.max(40, rx - x - pad - 12 * SCALE)), x + pad + 6 * SCALE, ty, is_cur_wt and C.green or style.text)
+        if compact and #wt_btns > 0 then
+          renderer.draw_text(sf, truncate_text(sf, lbl, w - pad * 2 - 6 * SCALE), x + pad + 6 * SCALE, ty, is_cur_wt and C.green or style.text)
+          self:draw_flow_chips(wt_btns, x + pad + 10 * SCALE, cy + row_h, x + w - pad, chip_h - 2, 4 * SCALE, 2 * SCALE, true)
+        else
+          local rx = x + w - pad
+          for bi = #wt_btns, 1, -1 do
+            local wb = wt_btns[bi]
+            local bw = math.ceil(sf:get_width(wb.label) + 14 * SCALE)
+            rx = rx - bw
+            self:add_btn(wb.id, wb.label, rx, cy + 2, row_h - 4, wb.fg, wb.bg, wb.payload)
+            rx = rx - 4 * SCALE
+          end
+          renderer.draw_text(sf, truncate_text(sf, lbl, math.max(40, rx - x - pad - 12 * SCALE)), x + pad + 6 * SCALE, ty, is_cur_wt and C.green or style.text)
+        end
       end
-      cy = cy + row_h
+      cy = cy + item_h
     end
   end
+  self._last_scroll_h = (cy - top_y) + 24 * SCALE
 end
 
 --------------------------------------------------------------------------------
--- Tab 4 & 5: GitHub Issues & PRs
+-- Tab 4 & 5: GitHub Issues & PRs (100% Width-Flexible Cards)
 --------------------------------------------------------------------------------
 
 function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
-  local sf, fh, pad = self.sf, self.fh, 10 * SCALE
+  local sf, fh, pad = self.sf, self.fh, 8 * SCALE
   local is_pr = (gh_idx == 2)
-  local bar_h = math.floor(fh + 10 * SCALE)
+  local chip_h = math.floor(fh + 8 * SCALE)
 
-  -- Top Filter & Create Bar
-  renderer.draw_rect(x, content_y, w, bar_h + 6 * SCALE, style.background3 or style.background)
-  local fx = x + pad
-  local fy = content_y + 3 * SCALE
+  -- Responsive Wrapping Top Filter & Create Bar
+  local flt_items = {}
   local states = is_pr and { "open", "merged", "closed", "all" } or { "open", "closed", "all" }
   for _, st in ipairs(states) do
     local active = (self.gh_states[gh_idx] == st)
-    fx = self:add_btn("gh_st:" .. gh_idx .. ":" .. st, st:sub(1, 1):upper() .. st:sub(2), fx, fy, bar_h,
-      active and C.white or style.dim, active and C.blue_bg or nil, { kind = "gh_state", gh_idx = gh_idx, state = st })
+    flt_items[#flt_items + 1] = {
+      kind = "btn", id = "gh_st:" .. gh_idx .. ":" .. st,
+      label = st:sub(1, 1):upper() .. st:sub(2),
+      fg = active and C.white or style.dim, bg = active and C.blue_bg or nil,
+      payload = { kind = "gh_state", gh_idx = gh_idx, state = st },
+    }
   end
-
   local modes = is_pr
     and { { id = "all", lbl = "All" }, { id = "me", lbl = "@me" }, { id = "triage", lbl = "Reviews" } }
     or  { { id = "all", lbl = "All" }, { id = "me", lbl = "@me" }, { id = "triage", lbl = "Assigned" } }
   for _, m in ipairs(modes) do
     local active = (self.gh_author_modes[gh_idx] == m.id)
-    fx = self:add_btn("gh_am:" .. gh_idx .. ":" .. m.id, m.lbl, fx, fy, bar_h,
-      active and C.white or style.dim, active and C.purple_bg or nil, { kind = "gh_author_mode", gh_idx = gh_idx, mode = m.id })
+    flt_items[#flt_items + 1] = {
+      kind = "btn", id = "gh_am:" .. gh_idx .. ":" .. m.id,
+      label = m.lbl, fg = active and C.white or style.dim, bg = active and C.purple_bg or nil,
+      payload = { kind = "gh_author_mode", gh_idx = gh_idx, mode = m.id },
+    }
   end
-
   local filter_txt = (self.gh_filters[gh_idx] ~= "") and ("Filter: " .. self.gh_filters[gh_idx]) or "🔍 Search"
-  fx = self:add_btn("gh_flt:" .. gh_idx, filter_txt, fx, fy, bar_h, C.cyan, nil, { kind = "gh_filter", gh_idx = gh_idx })
-  self:add_btn("gh_new:" .. gh_idx, is_pr and "+ New PR" or "+ New Issue", x + w - pad - math.ceil(sf:get_width(is_pr and "+ New PR" or "+ New Issue") + 14 * SCALE),
-    fy, bar_h, C.green, C.green_bg, { kind = is_pr and "new_pr" or "new_issue" })
+  flt_items[#flt_items + 1] = { kind = "btn", id = "gh_flt:" .. gh_idx, label = filter_txt, fg = C.cyan, payload = { kind = "gh_filter", gh_idx = gh_idx } }
+  flt_items[#flt_items + 1] = { kind = "btn", id = "gh_new:" .. gh_idx, label = is_pr and "+ New PR" or "+ New Issue", fg = C.green, bg = C.green_bg, payload = { kind = is_pr and "new_pr" or "new_issue" } }
 
-  local list_y = content_y + bar_h + 6 * SCALE
-  local list_h = math.max(0, content_h - (bar_h + 6 * SCALE))
+  local fbar_end = self:draw_flow_chips(flt_items, x + pad, content_y + 4 * SCALE, x + w - pad, chip_h, 4 * SCALE, 4 * SCALE, false)
+  local fbar_h = (fbar_end - content_y) + 4 * SCALE
+  renderer.draw_rect(x, content_y, w, fbar_h, style.background3 or style.background)
+  self:draw_flow_chips(flt_items, x + pad, content_y + 4 * SCALE, x + w - pad, chip_h, 4 * SCALE, 4 * SCALE, true)
+
+  local list_y = content_y + fbar_h
+  local list_h = math.max(0, content_h - fbar_h)
+  renderer.set_clip_rect(x, list_y, w, list_h)
 
   if self.gh_loading[gh_idx] then
     renderer.draw_text(sf, "Loading...", x + pad, list_y + pad, style.dim)
+    self._last_scroll_h = 80 * SCALE
     return
   elseif self.gh_error[gh_idx] then
-    renderer.draw_text(sf, self.gh_error[gh_idx], x + pad, list_y + pad, C.red)
+    renderer.draw_text(sf, truncate_text(sf, self.gh_error[gh_idx], w - pad * 2), x + pad, list_y + pad, C.red)
+    self._last_scroll_h = 80 * SCALE
     return
   end
 
   local items = self:filtered_gh_items(gh_idx)
   if #items == 0 then
     renderer.draw_text(sf, "No matching items.", x + pad, list_y + pad, style.dim)
+    self._last_scroll_h = 80 * SCALE
     return
   end
 
-  local row_h = math.floor(fh * 2.7 + 10 * SCALE)
+  local row_top_y = list_y + 4 * SCALE - self.scroll.y
+  local cy = row_top_y
+  local badge_h = math.floor(fh + 4 * SCALE)
+  local act_h = math.floor(fh + 6 * SCALE)
+
   for i, item in ipairs(items) do
-    local iy = list_y + (i - 1) * row_h - self.scroll.y
-    if iy + row_h < list_y or iy > list_y + list_h then goto skip_gh end
-
-    local is_hov = (self.gh_hovered == i)
-    renderer.draw_rect(x, iy, w, row_h, is_hov and C.row_hover or style.background)
-    if i > 1 then
-      renderer.draw_rect(x + pad, iy, w - pad * 2, 1, C.row_div)
-    end
-
-    local top_y = iy + 4 * SCALE
-    local bot_y = iy + fh + 9 * SCALE
-    local lx = x + pad
-
-    -- State pill
     local state = item.state or "OPEN"
-    lx = self:draw_badge(state, lx, top_y, fh + 4 * SCALE, status_color(state), { status_color(state)[1], status_color(state)[2], status_color(state)[3], 42 })
-
+    local top_badges = {
+      { kind = "badge", label = state, fg = status_color(state), bg = { status_color(state)[1], status_color(state)[2], status_color(state)[3], 42 } },
+      { kind = "badge", label = "#" .. tostring(item.number or "?"), fg = style.dim, bg = C.pill_bg },
+    }
     if is_pr and item.isDraft then
-      lx = self:draw_badge("Draft", lx, top_y, fh + 4 * SCALE, C.muted, C.pill_bg)
+      top_badges[#top_badges + 1] = { kind = "badge", label = "Draft", fg = C.muted, bg = C.pill_bg }
     end
     if is_pr and item.mergeable == "CONFLICTING" then
-      lx = self:draw_badge("⚠ Conflicts", lx, top_y, fh + 4 * SCALE, C.red, C.red_bg)
+      top_badges[#top_badges + 1] = { kind = "badge", label = "⚠ Conflicts", fg = C.red, bg = C.red_bg }
     end
     if is_pr and type(item.statusCheckRollup) == "table" and #item.statusCheckRollup > 0 then
       local has_fail, has_pend = false, false
@@ -1100,37 +1176,19 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
       local ci_lbl = has_fail and "✕ CI" or (has_pend and "● CI" or "✓ CI")
       local ci_fg  = has_fail and C.red or (has_pend and C.yellow or C.green)
       local ci_bg  = has_fail and C.red_bg or (has_pend and C.orange_bg or C.green_bg)
-      lx = self:add_btn("pr_ci:" .. i, ci_lbl, lx, top_y, fh + 4 * SCALE, ci_fg, ci_bg, { kind = "pr_checks", number = item.number })
+      top_badges[#top_badges + 1] = { kind = "btn", id = "pr_ci:" .. i, label = ci_lbl, fg = ci_fg, bg = ci_bg, payload = { kind = "pr_checks", number = item.number } }
     end
 
-    local num_str = "#" .. tostring(item.number or "?")
-    renderer.draw_text(sf, num_str, lx, top_y + 2 * SCALE, style.dim)
-    lx = lx + sf:get_width(num_str) + 6 * SCALE
-
-    -- Right-aligned action pills on hovered/selected row + date
-    local date_str = time_ago(item.createdAt or "")
-    local rx = x + w - pad - sf:get_width(date_str)
-    renderer.draw_text(sf, date_str, rx, top_y + 2 * SCALE, style.dim)
-
-    local ttl = truncate_text(sf, item.title or "(no title)", math.max(20, rx - lx - 8 * SCALE))
-    if ttl ~= "" then renderer.draw_text(sf, ttl, lx, top_y + 2 * SCALE, style.text) end
-
-    -- Second row: Author, branch info (PRs), Labels, + Quick Actions
-    local blx = x + pad
+    local meta_chips = {}
     local author_login = type(item.author) == "table" and item.author.login or item.author
     if author_login and author_login ~= "" then
-      local auth = "@" .. tostring(author_login)
-      renderer.draw_text(sf, auth, blx, bot_y, C.cyan)
-      blx = blx + sf:get_width(auth) + 8 * SCALE
+      meta_chips[#meta_chips + 1] = { kind = "badge", label = "@" .. tostring(author_login), fg = C.cyan, bg = C.pill_bg }
     end
-
     if is_pr and item.headRefName and item.baseRefName then
       local owner = (item.isCrossRepository and type(item.headRepositoryOwner) == "table" and item.headRepositoryOwner.login)
         and (item.headRepositoryOwner.login .. ":") or ""
-      local br_info = owner .. item.headRefName .. " → " .. item.baseRefName
-      blx = self:draw_badge(truncate_text(sf, br_info, 220 * SCALE), blx, bot_y - 1, fh + 3 * SCALE, C.blue, C.blue_bg)
+      meta_chips[#meta_chips + 1] = { kind = "badge", label = owner .. item.headRefName .. " → " .. item.baseRefName, fg = C.blue, bg = C.blue_bg }
     end
-
     if type(item.labels) == "table" then
       for _, lbl in ipairs(item.labels) do
         if type(lbl) == "table" and lbl.name then
@@ -1138,41 +1196,59 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
           local r = tonumber(hex:sub(1, 2), 16) or 140
           local g = tonumber(hex:sub(3, 4), 16) or 140
           local b = tonumber(hex:sub(5, 6), 16) or 140
-          if blx < x + w - 210 * SCALE then
-            blx = self:draw_badge(lbl.name, blx, bot_y - 1, fh + 3 * SCALE, { r, g, b, 240 }, { r, g, b, 45 })
-          end
+          meta_chips[#meta_chips + 1] = { kind = "badge", label = lbl.name, fg = { r, g, b, 240 }, bg = { r, g, b, 45 } }
         end
       end
     end
 
-    -- Right-side row action pills
-    local ax = x + w - pad
-    local function put_row_act(aid, lbl, fg, bg, payload)
-      local bw = math.ceil(sf:get_width(lbl) + 12 * SCALE)
-      ax = ax - bw
-      if ax > blx + 4 * SCALE then
-        self:add_btn(aid, lbl, ax, bot_y - 2, fh + 5 * SCALE, fg, bg, payload)
-      end
-      ax = ax - 4 * SCALE
-    end
-    put_row_act("gh_web:" .. i, "Browser", style.dim, nil, { kind = "open_url", url = item.url })
+    local act_chips = {}
     if is_pr and item.number then
-      put_row_act("gh_wt:" .. i, "Worktree", C.purple, C.purple_bg, { kind = "pr_worktree", number = item.number })
-      put_row_act("gh_df:" .. i, "Diff", C.cyan, nil, { kind = "pr_diff", number = item.number })
-      put_row_act("gh_co:" .. i, "Checkout", C.green, C.green_bg, { kind = "pr_checkout", number = item.number })
+      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_co:" .. i, label = "Checkout", fg = C.green, bg = C.green_bg, payload = { kind = "pr_checkout", number = item.number } }
+      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_df:" .. i, label = "Diff",     fg = C.cyan,  payload = { kind = "pr_diff", number = item.number } }
+      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_wt:" .. i, label = "Worktree", fg = C.purple, bg = C.purple_bg, payload = { kind = "pr_worktree", number = item.number } }
     elseif (not is_pr) and item.number then
-      put_row_act("gh_ib:" .. i, "Branch", C.purple, C.purple_bg, { kind = "issue_branch", number = item.number, title = item.title })
+      act_chips[#act_chips + 1] = { kind = "btn", id = "gh_ib:" .. i, label = "Branch",   fg = C.purple, bg = C.purple_bg, payload = { kind = "issue_branch", number = item.number, title = item.title } }
     end
+    act_chips[#act_chips + 1] = { kind = "btn", id = "gh_web:" .. i, label = "Browser", fg = style.dim, payload = { kind = "open_url", url = item.url } }
 
-    local iy1, iy2 = math.max(list_y, iy), math.min(list_y + list_h, iy + row_h)
-    if iy2 > iy1 then
-      self.hit_rects[#self.hit_rects + 1] = {
-        id = "gh_row:" .. i, x = x, y = iy1, w = math.max(20, ax - x), h = iy2 - iy1,
-        payload = { kind = "gh_open", item = item, is_pr = is_pr, idx = i },
-      }
+    -- Measure total wrapped card height at current width `w`
+    local date_str = time_ago(item.createdAt or "")
+    local date_w = sf:get_width(date_str)
+    local b1_end = self:draw_flow_chips(top_badges, x + pad, cy + 5 * SCALE, x + w - pad - date_w - 6 * SCALE, badge_h, 4 * SCALE, 3 * SCALE, false)
+    local ttl_y = b1_end + 4 * SCALE
+    local meta_y = ttl_y + fh + 4 * SCALE
+    local meta_end = (#meta_chips > 0) and self:draw_flow_chips(meta_chips, x + pad, meta_y, x + w - pad, badge_h, 4 * SCALE, 3 * SCALE, false) or (meta_y - 3 * SCALE)
+    local act_y = meta_end + 4 * SCALE
+    local act_end = self:draw_flow_chips(act_chips, x + pad, act_y, x + w - pad, act_h, 4 * SCALE, 3 * SCALE, false)
+    local card_h = (act_end - cy) + 6 * SCALE
+
+    if cy + card_h >= list_y and cy <= list_y + list_h then
+      local is_hov = (self.gh_hovered == i)
+      renderer.draw_rect(x, cy, w, card_h, is_hov and C.row_hover or style.background)
+      if i > 1 then
+        renderer.draw_rect(x + pad, cy, w - pad * 2, 1, C.row_div)
+      end
+
+      -- Card hitbox (buttons drawn afterwards cleanly win priority in reverse hit_rects scan!)
+      local iy1, iy2 = math.max(list_y, cy), math.min(list_y + list_h, cy + card_h)
+      if iy2 > iy1 then
+        self.hit_rects[#self.hit_rects + 1] = {
+          id = "gh_row:" .. i, x = x, y = iy1, w = w, h = iy2 - iy1,
+          payload = { kind = "gh_open", item = item, is_pr = is_pr, idx = i },
+        }
+      end
+
+      renderer.draw_text(sf, date_str, x + w - pad - date_w, cy + 6 * SCALE, style.dim)
+      self:draw_flow_chips(top_badges, x + pad, cy + 5 * SCALE, x + w - pad - date_w - 6 * SCALE, badge_h, 4 * SCALE, 3 * SCALE, true)
+      renderer.draw_text(sf, truncate_text(sf, item.title or "(no title)", math.max(20, w - pad * 2)), x + pad, ttl_y, style.text)
+      if #meta_chips > 0 then
+        self:draw_flow_chips(meta_chips, x + pad, meta_y, x + w - pad, badge_h, 4 * SCALE, 3 * SCALE, true)
+      end
+      self:draw_flow_chips(act_chips, x + pad, act_y, x + w - pad, act_h, 4 * SCALE, 3 * SCALE, true)
     end
-    ::skip_gh::
+    cy = cy + card_h
   end
+  self._last_scroll_h = (cy - row_top_y) + 24 * SCALE
 end
 
 --------------------------------------------------------------------------------
@@ -1284,6 +1360,7 @@ function GitTimelineView:exec_action(p)
     if self.active_tab ~= p.idx then
       self.scroll_pos[self.active_tab] = self.scroll.y
       self.active_tab = p.idx
+      self._last_scroll_h = nil
       self.scroll.y = self.scroll_pos[self.active_tab] or 0
       self.scroll.to.y = self.scroll.y
       core.redraw = true
