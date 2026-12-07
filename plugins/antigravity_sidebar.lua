@@ -875,22 +875,23 @@ if not config.ai_sidebar then
   }
 end
 
--- Run tool detection once at startup in a background coroutine
-core.add_thread(function()
-  coroutine.yield(1.5)  -- wait for editor to settle
-  local detected = AI_TOOLS.detect_all()
-  -- Ensure agy is always in the detected list (it's the default)
-  if config.antigravity.cli and config.antigravity.cli ~= "" then
-    detected["agy"] = detected["agy"] or { bin = config.antigravity.cli }
-  end
-  config.ai_sidebar.detected      = detected
-  config.ai_sidebar.detected_list = AI_TOOLS.get_detected(detected)
-  -- Add any custom tools
-  for _, ct in ipairs(config.ai_sidebar.custom_tools or {}) do
-    table.insert(config.ai_sidebar.detected_list, ct)
-  end
-  core.redraw = true
-end)
+local _ai_tools_detected = false
+local function ensure_ai_tools_detected()
+  if _ai_tools_detected then return end
+  _ai_tools_detected = true
+  core.add_thread(function()
+    local detected = AI_TOOLS.detect_all()
+    if config.antigravity.cli and config.antigravity.cli ~= "" then
+      detected["agy"] = detected["agy"] or { bin = config.antigravity.cli }
+    end
+    config.ai_sidebar.detected      = detected
+    config.ai_sidebar.detected_list = AI_TOOLS.get_detected(detected)
+    for _, ct in ipairs(config.ai_sidebar.custom_tools or {}) do
+      table.insert(config.ai_sidebar.detected_list, ct)
+    end
+    core.redraw = true
+  end)
+end
 
 -- ── PTY Bridge helper ─────────────────────────────────────────────────────────
 -- This is the VS Code Copilot approach: spawn agy inside a real pseudoterminal
@@ -3714,6 +3715,9 @@ end
 
 function AGView:update()
   AGView.super.update(self)
+  if self.visible and self.size.x > 10 and not _ai_tools_detected then
+    ensure_ai_tools_detected()
+  end
   self.tick = (self.tick + 1) % 120
 
   if self._pending_reparse_at and system.get_time() >= self._pending_reparse_at then
@@ -10849,6 +10853,7 @@ command.add(nil, {
       rawset(_G, "_ag_sidebar_node", nil)
     else
       -- Toggle ON: force AI open, closing any other plugin in the sidebar
+      ensure_ai_tools_detected()
       if sidebar then
         -- Sidebar exists — add AI first, then remove other views so node is never destroyed
         if not core.root_view.root_node:get_node_for_view(instance) then

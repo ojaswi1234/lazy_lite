@@ -452,6 +452,11 @@ foreach ($sub in $subDirs) {
         Copy-Item -LiteralPath $srcSub -Destination "$configDir\plugins" -Recurse -Force
     }
 }
+# Remove non-Windows ELF binary from toggle_terminal on Windows installs (keep Windows lite-pty.exe)
+$unixPty = "$configDir\plugins\toggle_terminal\lite-pty\lite-pty"
+if (Test-Path -LiteralPath $unixPty) {
+    Remove-Item -LiteralPath $unixPty -Force -ErrorAction SilentlyContinue
+}
 Write-Host "[+] Copied plugins, scripts, fonts, and color schemes." -ForegroundColor Green
 
 # Install WSL Wrapper if WSL is present

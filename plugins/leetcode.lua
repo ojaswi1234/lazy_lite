@@ -308,14 +308,15 @@ local function refresh_companies_list()
 end
 
 local companies_loaded = false
--- Refresh companies lazily after editor startup finishes so boot isn't blocked
-core.add_thread(function()
-  coroutine.yield(2.0)
-  if not companies_loaded then
-    companies_loaded = true
+-- Deferred until LeetCode view opens so editor startup doesn't parse JSON or spawn Python needlessly
+local function ensure_companies_loaded()
+  if companies_loaded then return end
+  companies_loaded = true
+  core.add_thread(function()
+    coroutine.yield(0.05)
     refresh_companies_list()
-  end
-end)
+  end)
+end
 
 
 -- -- Drawing utilities (defined early so ResultView can use them) -----------------
@@ -607,6 +608,7 @@ local LeetCodeView = View:extend()
 function LeetCodeView:new()
   LeetCodeView.super.new(self)
   lc_view = self
+  ensure_companies_loaded()
   self.scrollable = true
   self.target_size   = 800 * SCALE
   self.state         = "auth"

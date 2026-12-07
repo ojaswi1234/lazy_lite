@@ -73,16 +73,26 @@ local function start_monitor()
   else
     local script = string.format([[
       $ErrorActionPreference = 'SilentlyContinue'
+      Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public struct MemStatEx {
+  public uint dwLength, dwMemoryLoad;
+  public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
+  [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx(ref MemStatEx lpBuffer);
+  public static int GetPct() {
+    MemStatEx m = new MemStatEx(); m.dwLength = (uint)Marshal.SizeOf(typeof(MemStatEx));
+    return GlobalMemoryStatusEx(ref m) ? (int)m.dwMemoryLoad : 0;
+  }
+}
+"@
       $cpuCounter = New-Object System.Diagnostics.PerformanceCounter('Processor', '%% Processor Time', '_Total')
       $null = $cpuCounter.NextValue()
       while ($true) {
         Start-Sleep -Seconds %d
         $c = [math]::Round($cpuCounter.NextValue())
-        $o = Get-CimInstance Win32_OperatingSystem
-        if ($o) {
-          $m = [math]::Round(($o.TotalVisibleMemorySize - $o.FreePhysicalMemory) / $o.TotalVisibleMemorySize * 100)
-          Write-Output "$c,$m"
-        }
+        $m = [MemStatEx]::GetPct()
+        Write-Output "$c,$m"
       }
     ]], config.resource_monitor.poll_rate)
 
@@ -115,13 +125,16 @@ core.add_thread(function()
           
           local cpu, mem = line:match("(%d+),(%d+)")
           if cpu and mem then
+            local prev_cpu, prev_ram = current_cpu, current_ram
             current_cpu = tonumber(cpu) or 0
             current_ram = tonumber(mem) or 0
             table.remove(cpu_history, 1)
             table.insert(cpu_history, current_cpu)
             table.remove(ram_history, 1)
             table.insert(ram_history, current_ram)
-            core.redraw = true
+            if math.abs(current_cpu - prev_cpu) >= 2 or current_ram ~= prev_ram then
+              core.redraw = true
+            end
           end
         end
       end

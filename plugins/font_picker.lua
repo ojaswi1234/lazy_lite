@@ -19,6 +19,8 @@ if not settings_ok then return end
 -- ─────────────────────────────────────────────────────────────────────────────
 local font_catalogue  = {}   -- { { text = "display name", path = "full/path.ttf" }, … }
 local catalogue_ready = false
+local scan_started    = false
+local scan_callbacks  = {}
 
 local function build_catalogue(raw_output)
   local seen, list = {}, {}
@@ -43,11 +45,18 @@ local function build_catalogue(raw_output)
   return list
 end
 
--- Launch the scanner in a background coroutine
-core.add_thread(function()
-  coroutine.yield(1.5)
+-- Launch the scanner lazily when the user opens the font picker (saves boot-time cmd/find)
+local function ensure_fonts_scanned(on_ready)
+  if catalogue_ready then
+    if on_ready then on_ready() end
+    return
+  end
+  if on_ready then table.insert(scan_callbacks, on_ready) end
+  if scan_started then return end
+  scan_started = true
 
-  local cmd
+  core.add_thread(function()
+    local cmd
 
   if PLATFORM == "Windows" then
     local windir    = os.getenv("WINDIR") or "C:\\Windows"
@@ -121,10 +130,15 @@ core.add_thread(function()
   catalogue_ready = true
   core.log_quiet(string.format("[font_picker] Found %d system fonts.", #font_catalogue))
 
-  if PLATFORM == "Windows" then
-    os.remove(USERDIR .. "\\font_picker_scan.bat")
-  end
-end)
+    if PLATFORM == "Windows" then
+      os.remove(USERDIR .. "\\font_picker_scan.bat")
+    end
+
+    local cbs = scan_callbacks
+    scan_callbacks = {}
+    for _, cb in ipairs(cbs) do pcall(cb) end
+  end)
+end
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 2.  Helpers
@@ -207,11 +221,7 @@ settings.add("Fonts", {
     type     = settings.type.BUTTON,
     -- on_click receives (button_name, x, y) — we ignore them
     on_click = function()
-      if not catalogue_ready then
-        core.log("[font_picker] Still scanning fonts — please wait a moment.")
-        return
-      end
-
+      local function open_picker()
       -- Open a standard CommandView search box (works in all Lite XL 3.x versions)
       core.command_view:enter("Pick System Font", {
         submit = function(name)
@@ -257,6 +267,13 @@ settings.add("Fonts", {
           return results
         end,
       })
+      end
+      if catalogue_ready then
+        open_picker()
+      else
+        core.log("[font_picker] Scanning installed fonts...")
+        ensure_fonts_scanned(open_picker)
+      end
     end,
   },
 })
