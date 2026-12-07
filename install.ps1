@@ -10,7 +10,8 @@ param(
     [switch]$SkipLiteXl,
     [switch]$SkipAgy,
     [switch]$SkipLeetcode,
-    [switch]$SkipMongo
+    [switch]$SkipMongo,
+    [switch]$SkipLsp
 )
 
 $ErrorActionPreference = "Continue"
@@ -164,13 +165,30 @@ if (-not $ghCmd) {
     }
 }
 
-# 1.6. Check Node.js and npx (Recommended for Smithery & MCP Tools)
+# 1.6. Check Node.js and npx (Needed for TS/JS LSP, Smithery & MCP Tools)
 $npxCmd = Get-Command "npx" -ErrorAction SilentlyContinue
+if (-not $npxCmd -and -not $SkipLsp) {
+    $wgNode = Get-Command "winget" -ErrorAction SilentlyContinue
+    if ($wgNode) {
+        $installNode = "Y"
+        if (-not $Unattended) {
+            $installNode = Read-Host "Node.js/npm not found (used for JS/TS LSP & MCP tools). Install Node.js LTS via winget? (Y/N) [default: Y]"
+            if ([string]::IsNullOrWhiteSpace($installNode)) { $installNode = "Y" }
+        }
+        if ($installNode -match "^[yY]") {
+            Write-Host "[*] Installing Node.js LTS via winget..." -ForegroundColor Cyan
+            try {
+                winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements --silent | Out-Null
+                Refresh-EnvPath
+                $npxCmd = Get-Command "npx" -ErrorAction SilentlyContinue
+            } catch {}
+        }
+    }
+}
 if (-not $npxCmd) {
     Write-Host "[!] Notice: 'npx' / Node.js not detected in PATH." -ForegroundColor Yellow
-    Write-Host "    Node.js is strongly recommended for running Smithery and MCP server tools." -ForegroundColor Gray
 } else {
-    Write-Host "[+] Node.js / npx detected for MCP and Smithery tools." -ForegroundColor Gray
+    Write-Host "[+] Node.js / npx detected for JS/TS LSP, MCP, and Smithery tools." -ForegroundColor Gray
 }
 
 # 1.7. Download Nerd Font for icons (Safe fallback)
@@ -521,14 +539,63 @@ config.ai_sidebar.active_tool = "cloud_api"
     Write-Host "[+] Configured AI Sidebar to default to API Mode (cloud_api)." -ForegroundColor Green
 }
 Write-Host ""
+if (-not $SkipLsp) {
+    Write-Host "[*] Auto-configuring Language Servers (LSP) for detected toolchains..." -ForegroundColor Cyan
+    if ($realPython) {
+        if (-not (Get-Command "pyright-langserver" -ErrorAction SilentlyContinue) -or -not (Get-Command "ruff" -ErrorAction SilentlyContinue)) {
+            Write-Host "  -> Installing Python LSP (pyright + ruff)..." -ForegroundColor Gray
+            try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "pyright", "ruff", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
+        }
+    }
+    if (Get-Command "npm" -ErrorAction SilentlyContinue) {
+        if (-not (Get-Command "typescript-language-server" -ErrorAction SilentlyContinue)) {
+            Write-Host "  -> Installing JS/TS LSP (typescript + typescript-language-server)..." -ForegroundColor Gray
+            try { & npm install -g typescript typescript-language-server --silent 2>$null } catch {}
+        }
+    }
+    if (Get-Command "go" -ErrorAction SilentlyContinue) {
+        if (-not (Get-Command "gopls" -ErrorAction SilentlyContinue)) {
+            Write-Host "  -> Installing Go LSP (gopls)..." -ForegroundColor Gray
+            try { & go install golang.org/x/tools/gopls@latest 2>$null } catch {}
+        }
+    }
+    if (Get-Command "rustup" -ErrorAction SilentlyContinue) {
+        if (-not (Get-Command "rust-analyzer" -ErrorAction SilentlyContinue)) {
+            Write-Host "  -> Installing Rust LSP (rust-analyzer)..." -ForegroundColor Gray
+            try { & rustup component add rust-analyzer 2>$null } catch {}
+        }
+    }
+    if ((Get-Command "java" -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath "$configDir\jdtls\bin\jdtls.bat")) {
+        Write-Host "  -> Installing Java LSP (Eclipse JDTLS)..." -ForegroundColor Gray
+        try {
+            $latestName = (Invoke-RestMethod -Uri "https://download.eclipse.org/jdtls/snapshots/latest.txt" -TimeoutSec 20 -ErrorAction Stop).Trim()
+            if ($latestName -and $latestName -match "\.tar\.gz$") {
+                $jdtlsTmp = "$env:TEMP\$latestName"
+                if (Safe-Download "https://download.eclipse.org/jdtls/snapshots/$latestName" $jdtlsTmp "Eclipse JDTLS") {
+                    New-Item -ItemType Directory -Force -Path "$configDir\jdtls" | Out-Null
+                    & tar.exe -xzf $jdtlsTmp -C "$configDir\jdtls" 2>$null
+                    Remove-Item -LiteralPath $jdtlsTmp -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } catch {
+            Write-Host "  [-] JDTLS auto-download skipped ($($_.Exception.Message))." -ForegroundColor Yellow
+        }
+    }
+}
 Write-Host ""
 Write-Host "=== Setup Verification Summary ===" -ForegroundColor Cyan
 $liteOk = [bool](Get-Command "lite-xl" -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath "$env:ProgramFiles\Lite XL\lite-xl.exe") -or (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Lite XL\lite-xl.exe") -or (Test-Path -LiteralPath "$env:LOCALAPPDATA\Programs\Lite XL\lite-xl.exe")
 $plugCount = (Get-ChildItem -LiteralPath "$configDir\plugins" -Filter "*.lua" -ErrorAction SilentlyContinue | Measure-Object).Count
+$pyLspOk = [bool](Get-Command "pyright-langserver" -ErrorAction SilentlyContinue) -or [bool](Get-Command "pyright" -ErrorAction SilentlyContinue)
+$tsLspOk = [bool](Get-Command "typescript-language-server" -ErrorAction SilentlyContinue)
+$goLspOk = [bool](Get-Command "gopls" -ErrorAction SilentlyContinue)
+$rsLspOk = [bool](Get-Command "rust-analyzer" -ErrorAction SilentlyContinue)
+$jvLspOk = (Test-Path -LiteralPath "$configDir\jdtls\bin\jdtls.bat") -or [bool](Get-Command "jdtls" -ErrorAction SilentlyContinue)
 Write-Host ("  Lite-XL binary : " + $(if ($liteOk) { "OK" } else { "NOT FOUND (install Lite XL v2.1.8+)" })) -ForegroundColor $(if ($liteOk) { "Green" } else { "Yellow" })
 Write-Host ("  Python 3       : " + $(if ($realPython) { "OK ($pyExe)" } else { "MISSING (optional for AI/PDF/LeetCode)" })) -ForegroundColor $(if ($realPython) { "Green" } else { "Yellow" })
 Write-Host ("  Plugins synced : $plugCount Lua plugins in $configDir\plugins") -ForegroundColor Green
 Write-Host ("  Init config    : " + $(if (Test-Path -LiteralPath $initFile) { "OK ($initFile)" } else { "MISSING" })) -ForegroundColor $(if (Test-Path -LiteralPath $initFile) { "Green" } else { "Yellow" })
+Write-Host ("  LSP Readiness  : Python=" + $(if ($pyLspOk) {"OK"} else {"-"}) + ", TS/JS=" + $(if ($tsLspOk) {"OK"} else {"-"}) + ", Go=" + $(if ($goLspOk) {"OK"} else {"-"}) + ", Rust=" + $(if ($rsLspOk) {"OK"} else {"-"}) + ", Java=" + $(if ($jvLspOk) {"OK"} else {"-"})) -ForegroundColor Cyan
 Write-Host ""
 Write-Host "==================================================================" -ForegroundColor Green
 Write-Host "  Installation complete! Restart Lite-XL to enjoy LazyLite." -ForegroundColor Green

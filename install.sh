@@ -13,6 +13,7 @@ INSTALL_LITE=true
 INSTALL_AGY=true
 INSTALL_LEETCODE=true
 INSTALL_MONGO=true
+INSTALL_LSP=true
 
 for arg in "$@"; do
     case "$arg" in
@@ -31,6 +32,9 @@ for arg in "$@"; do
         --skip-mongo)
             INSTALL_MONGO=false
             ;;
+        --skip-lsp)
+            INSTALL_LSP=false
+            ;;
         -h|--help)
             echo "Usage: ./install.sh [OPTIONS]"
             echo "Options:"
@@ -39,6 +43,7 @@ for arg in "$@"; do
             echo "  --skip-agy                    Do not install Antigravity CLI"
             echo "  --skip-leetcode               Skip LeetCode dependencies"
             echo "  --skip-mongo                  Skip MongoDB explorer & mongosh"
+            echo "  --skip-lsp                    Skip auto-installing language servers (LSP)"
             exit 0
             ;;
     esac
@@ -211,12 +216,43 @@ if ! command -v gh &> /dev/null; then
     fi
 fi
 
-# 1.6. Check Node.js and npx (Recommended for Smithery & MCP Tools)
+# 1.6. Check & Auto-Install Node.js/npm & Python 3/pip (for LSPs, AI Bridge & MCP Tools)
+if ! command -v npx &> /dev/null && [ "$INSTALL_LSP" = true ]; then
+    echo "Installing Node.js & npm (required for JS/TS LSP & MCP tools)..."
+    if command -v apt-get &> /dev/null && [ -n "$SUDO" -o "$EUID" -eq 0 ]; then
+        $SUDO apt-get update -yq >/dev/null 2>&1 || true
+        $SUDO apt-get install -yq nodejs npm >/dev/null 2>&1 || true
+    elif command -v apk &> /dev/null; then
+        $SUDO apk add --no-cache nodejs npm >/dev/null 2>&1 || true
+    elif command -v dnf &> /dev/null; then
+        $SUDO dnf install -y nodejs npm >/dev/null 2>&1 || true
+    elif command -v pacman &> /dev/null; then
+        $SUDO pacman -Sy --noconfirm nodejs npm >/dev/null 2>&1 || true
+    elif command -v brew &> /dev/null; then
+        brew install node >/dev/null 2>&1 || true
+    fi
+fi
 if ! command -v npx &> /dev/null; then
     echo -e "\033[1;33m[!] Notice: 'npx' / Node.js not detected in PATH.\033[0m"
-    echo "    Node.js is strongly recommended for running Smithery and MCP server tools."
+    echo "    Node.js is strongly recommended for running JS/TS LSP, Smithery, and MCP server tools."
 else
-    echo "[+] Node.js / npx detected for MCP and Smithery tools."
+    echo "[+] Node.js / npx detected for JS/TS LSP, MCP, and Smithery tools."
+fi
+
+if ! command -v python3 &> /dev/null || ! python3 -m pip --version &> /dev/null; then
+    echo "Installing Python 3 & pip..."
+    if command -v apt-get &> /dev/null && [ -n "$SUDO" -o "$EUID" -eq 0 ]; then
+        $SUDO apt-get update -yq >/dev/null 2>&1 || true
+        $SUDO apt-get install -yq python3 python3-pip >/dev/null 2>&1 || true
+    elif command -v apk &> /dev/null; then
+        $SUDO apk add --no-cache python3 py3-pip >/dev/null 2>&1 || true
+    elif command -v dnf &> /dev/null; then
+        $SUDO dnf install -y python3 python3-pip >/dev/null 2>&1 || true
+    elif command -v pacman &> /dev/null; then
+        $SUDO pacman -Sy --noconfirm python python-pip >/dev/null 2>&1 || true
+    elif command -v brew &> /dev/null; then
+        brew install python >/dev/null 2>&1 || true
+    fi
 fi
 
 # 1.7. Download Nerd Font for icons (Safe fallback)
@@ -432,7 +468,7 @@ fi
 if [ -d "$SRC_DIR/plugins/yt_player" ]; then
     cp -rf "$SRC_DIR/plugins/yt_player" "$CONFIG_DIR/plugins/"
     if command -v go >/dev/null 2>&1; then
-        (cd "$CONFIG_DIR/plugins/yt_player" && go build -o yt_backend yt_backend.go) 2>/dev/null || true
+        (cd "$CONFIG_DIR/plugins/yt_player" && go build -o yt_backend .) 2>/dev/null || true
         chmod +x "$CONFIG_DIR/plugins/yt_player/yt_backend" 2>/dev/null || true
     fi
 fi
@@ -479,6 +515,51 @@ EOF
     echo "[+] Configured AI Sidebar to default to API Mode (cloud_api)."
 fi
 
+if [ "$INSTALL_LSP" = true ]; then
+    echo "Auto-configuring Language Servers (LSP) for detected toolchains..."
+    if command -v python3 &> /dev/null; then
+        if ! command -v pyright-langserver &> /dev/null || ! command -v ruff &> /dev/null; then
+            python3 -m pip install pyright ruff --break-system-packages --quiet 2>/dev/null || \
+            python3 -m pip install pyright ruff --user --quiet 2>/dev/null || \
+            python3 -m pip install pyright ruff --quiet 2>/dev/null || true
+        fi
+    fi
+    if command -v npm &> /dev/null && ! command -v typescript-language-server &> /dev/null; then
+        $SUDO npm install -g typescript typescript-language-server --silent 2>/dev/null || \
+        npm install -g typescript typescript-language-server --silent 2>/dev/null || true
+    fi
+    if command -v go &> /dev/null && ! command -v gopls &> /dev/null; then
+        go install golang.org/x/tools/gopls@latest >/dev/null 2>&1 || true
+    fi
+    if command -v rustup &> /dev/null && ! command -v rust-analyzer &> /dev/null; then
+        rustup component add rust-analyzer >/dev/null 2>&1 || true
+    fi
+    if command -v java &> /dev/null && [ ! -f "$CONFIG_DIR/jdtls/bin/jdtls" ]; then
+        JDTLS_FILE=$(curl -fsSL --connect-timeout 10 "https://download.eclipse.org/jdtls/snapshots/latest.txt" 2>/dev/null | tr -d '\r\n' || true)
+        if [[ "$JDTLS_FILE" == *.tar.gz ]]; then
+            if download_file "https://download.eclipse.org/jdtls/snapshots/$JDTLS_FILE" "/tmp/$JDTLS_FILE" "Eclipse JDTLS"; then
+                mkdir -p "$CONFIG_DIR/jdtls"
+                tar -xzf "/tmp/$JDTLS_FILE" -C "$CONFIG_DIR/jdtls" 2>/dev/null || true
+                rm -f "/tmp/$JDTLS_FILE"
+            fi
+        fi
+    fi
+fi
+
+export PATH="$HOME/.local/bin:$PATH"
+if command -v go &> /dev/null; then
+    GOPATH_BIN="$(go env GOPATH 2>/dev/null)/bin"
+    export PATH="$GOPATH_BIN:$PATH"
+fi
+
+echo ""
+echo "=== Setup Verification Summary ==="
+PY_LSP_STATUS="-"; (command -v pyright-langserver &> /dev/null || command -v pyright &> /dev/null) && PY_LSP_STATUS="OK"
+TS_LSP_STATUS="-"; command -v typescript-language-server &> /dev/null && TS_LSP_STATUS="OK"
+GO_LSP_STATUS="-"; command -v gopls &> /dev/null && GO_LSP_STATUS="OK"
+RS_LSP_STATUS="-"; command -v rust-analyzer &> /dev/null && RS_LSP_STATUS="OK"
+JV_LSP_STATUS="-"; ([ -f "$CONFIG_DIR/jdtls/bin/jdtls" ] || command -v jdtls &> /dev/null) && JV_LSP_STATUS="OK"
+echo "  LSP Readiness  : Python=$PY_LSP_STATUS, TS/JS=$TS_LSP_STATUS, Go=$GO_LSP_STATUS, Rust=$RS_LSP_STATUS, Java=$JV_LSP_STATUS"
 echo ""
 echo "=================================================================="
 echo -e "\033[1;32m  Installation complete! Restart Lite-XL to enjoy LazyLite.\033[0m"

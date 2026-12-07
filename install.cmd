@@ -152,6 +152,26 @@ if %errorlevel% equ 0 (
     echo Installing Core AI, Memory Tree, YouTube ^& Voice Dependencies...
     python -m pip install requests pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp --quiet >nul 2>nul
     python -m pip install langchain-core langchain-google-genai langchain-groq langchain-openai langchain-anthropic langgraph langgraph-checkpoint-sqlite groq openai anthropic mcp langchain-mcp-adapters graphifyy duckduckgo-search psutil google-genai --quiet >nul 2>nul
+    echo Auto-configuring Python LSP ^(pyright + ruff^)...
+    python -m pip install pyright ruff --quiet >nul 2>nul
+)
+where npm >nul 2>nul
+if %errorlevel% equ 0 (
+    where typescript-language-server >nul 2>nul
+    if !errorlevel! neq 0 (
+        echo Auto-configuring JS/TS LSP...
+        call npm install -g typescript typescript-language-server --silent >nul 2>nul
+    )
+)
+where go >nul 2>nul
+if %errorlevel% equ 0 (
+    where gopls >nul 2>nul
+    if !errorlevel! neq 0 go install golang.org/x/tools/gopls@latest >nul 2>nul
+)
+where rustup >nul 2>nul
+if %errorlevel% equ 0 (
+    where rust-analyzer >nul 2>nul
+    if !errorlevel! neq 0 rustup component add rust-analyzer >nul 2>nul
 )
 
 if /i "!SETUP_MONGO!"=="y" (

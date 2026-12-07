@@ -120,40 +120,44 @@ if lspconfig then
   end
   
   -- 5. JS/TS (TSServer): Auto-resolve tsserver.js cleanly across Windows/macOS/Linux
-  local tsserver_path = nil
-  local appdata_npm = os.getenv("APPDATA")
-  local npm_prefix = os.getenv("NPM_CONFIG_PREFIX")
-  local home_dir = HOME or os.getenv("USERPROFILE") or os.getenv("HOME")
-  local ts_candidates = {
-    core.project_dir and (core.project_dir .. "/node_modules/typescript/lib/tsserver.js"),
-    npm_prefix and (npm_prefix .. "/node_modules/typescript/lib/tsserver.js"),
-    appdata_npm and (appdata_npm .. "/npm/node_modules/typescript/lib/tsserver.js"),
-    appdata_npm and (appdata_npm .. "/npm/node_modules/eas-cli/node_modules/typescript/lib/tsserver.js"),
-    home_dir and (home_dir .. "/.npm-global/lib/node_modules/typescript/lib/tsserver.js"),
-    "/usr/local/lib/node_modules/typescript/lib/tsserver.js",
-  }
-  for _, p in ipairs(ts_candidates) do
-    if p and util.file_exists(p) then
-      tsserver_path = p
-      break
+  if util.command_exists("typescript-language-server") then
+    local tsserver_path = nil
+    local appdata_npm = os.getenv("APPDATA")
+    local npm_prefix = os.getenv("NPM_CONFIG_PREFIX")
+    local home_dir = HOME or os.getenv("USERPROFILE") or os.getenv("HOME")
+    local ts_candidates = {
+      core.project_dir and (core.project_dir .. "/node_modules/typescript/lib/tsserver.js"),
+      npm_prefix and (npm_prefix .. "/node_modules/typescript/lib/tsserver.js"),
+      appdata_npm and (appdata_npm .. "/npm/node_modules/typescript/lib/tsserver.js"),
+      appdata_npm and (appdata_npm .. "/npm/node_modules/eas-cli/node_modules/typescript/lib/tsserver.js"),
+      home_dir and (home_dir .. "/.npm-global/lib/node_modules/typescript/lib/tsserver.js"),
+      "/usr/local/lib/node_modules/typescript/lib/tsserver.js",
+    }
+    for _, p in ipairs(ts_candidates) do
+      if p and util.file_exists(p) then
+        tsserver_path = p
+        break
+      end
     end
-  end
 
-  local ts_init = {
-    typescript = { disableAutomaticTypeAcquisition = true },
-    javascript = { disableAutomaticTypeAcquisition = true }
-  }
-  if tsserver_path then
-    ts_init.tsserver = { path = tsserver_path }
-  end
-
-  lspconfig.tsserver.setup({
-    init_options = ts_init,
-    settings = {
+    local ts_init = {
       typescript = { disableAutomaticTypeAcquisition = true },
       javascript = { disableAutomaticTypeAcquisition = true }
     }
-  })
+    if tsserver_path then
+      ts_init.tsserver = { path = tsserver_path }
+    end
+
+    lspconfig.tsserver.setup({
+      init_options = ts_init,
+      settings = {
+        typescript = { disableAutomaticTypeAcquisition = true },
+        javascript = { disableAutomaticTypeAcquisition = true }
+      }
+    })
+  else
+    core.log_quiet("[LSP Setup] 'typescript-language-server' not found on system. JS/TS LSP disabled until installed.")
+  end
 end
 
 -- Command for toggling LSP on demand

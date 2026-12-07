@@ -18,7 +18,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"sync"
 	"time"
 )
@@ -172,11 +171,6 @@ func send(ev Event) {
 
 
 func sendInfo(msg string) { send(Event{"event": "info", "message": msg}) }
-
-func hideCmd(cmd *exec.Cmd) *exec.Cmd {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd
-}
 
 func sendErr(msg string)  { send(Event{"event": "error", "message": msg}) }
 
