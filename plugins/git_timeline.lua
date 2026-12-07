@@ -159,11 +159,13 @@ function GitTimelineView:new()
   self.hit_rects = {}
   self.hover_id = nil
 
-  -- Repo tracking, upstream/downstream, & working tree state
+  -- Repo tracking, upstream/downstream, worktrees, preflight & working tree state
   self.summary = nil
   self.busy_action = nil
   self.action_feedback = nil
   self.branches = {}
+  self.worktrees = {}
+  self.preflight = {}
 
   -- Commit graph state
   self.commits = {}
@@ -173,12 +175,13 @@ function GitTimelineView:new()
   self.total_columns = 1
 
   -- GitHub Issues (index 1) & PRs (index 2) state
-  self.gh_items   = { {}, {} }
-  self.gh_loading = { false, false }
-  self.gh_error   = { nil, nil }
-  self.gh_states  = { "open", "open" } -- "open" | "closed" | "merged" | "all"
-  self.gh_filters = { "", "" }
-  self.gh_hovered = nil
+  self.gh_items        = { {}, {} }
+  self.gh_loading      = { false, false }
+  self.gh_error        = { nil, nil }
+  self.gh_states       = { "open", "open" } -- "open" | "closed" | "merged" | "all"
+  self.gh_author_modes = { "all", "all" }   -- "all" | "me" | "triage"
+  self.gh_filters      = { "", "" }
+  self.gh_hovered      = nil
 
   self:refresh_all()
 end
@@ -212,6 +215,10 @@ function GitTimelineView:refresh_summary()
       if core.refresh_git_status_indicator then
         core.refresh_git_status_indicator()
       end
+      git_core.run_preflight_checks(p_dir, summary, function(findings)
+        self.preflight = findings or {}
+        core.redraw = true
+      end)
     elseif err then
       self.summary = nil
     end
@@ -220,6 +227,12 @@ function GitTimelineView:refresh_summary()
   git_core.list_branches(p_dir, function(branches)
     if branches then
       self.branches = branches
+      core.redraw = true
+    end
+  end)
+  git_core.list_worktrees(p_dir, function(wts)
+    if wts then
+      self.worktrees = wts
       core.redraw = true
     end
   end)
@@ -256,6 +269,7 @@ function GitTimelineView:fetch_gh(gh_idx)
 
   local p_dir = core.project_dir or ""
   local state_arg = self.gh_states[gh_idx] or "open"
+  local amode = self.gh_author_modes[gh_idx] or "all"
   local cmd
   if gh_idx == 1 then
     cmd = {
@@ -264,13 +278,23 @@ function GitTimelineView:fetch_gh(gh_idx)
       "--limit", "50",
       "--state", state_arg,
     }
+    if amode == "me" then
+      cmd[#cmd + 1] = "--author"; cmd[#cmd + 1] = "@me"
+    elseif amode == "triage" then
+      cmd[#cmd + 1] = "--assignee"; cmd[#cmd + 1] = "@me"
+    end
   else
     cmd = {
       "pr", "list",
-      "--json", "number,title,state,author,labels,headRefName,baseRefName,headRepositoryOwner,isCrossRepository,isDraft,mergeable,reviewDecision,createdAt,url",
+      "--json", "number,title,state,author,labels,headRefName,baseRefName,headRepositoryOwner,isCrossRepository,isDraft,mergeable,reviewDecision,statusCheckRollup,createdAt,url",
       "--limit", "50",
       "--state", state_arg,
     }
+    if amode == "me" then
+      cmd[#cmd + 1] = "--author"; cmd[#cmd + 1] = "@me"
+    elseif amode == "triage" then
+      cmd[#cmd + 1] = "--search"; cmd[#cmd + 1] = "review-requested:@me"
+    end
   end
 
   git_core.run_gh(cmd, p_dir, function(out, err)
@@ -506,8 +530,8 @@ function GitTimelineView:get_scrollable_size()
   if self.active_tab == 1 then
     local sum = self.summary
     if not sum then return 200 * SCALE end
-    local rows = 4 + #(sum.conflicts or {}) + #(sum.staged or {}) + #(sum.unstaged or {}) + #(sum.untracked or {})
-    return rows * (fh + 10 * SCALE) + 60 * SCALE
+    local rows = 4 + #(self.preflight or {}) + #(sum.conflicts or {}) + #(sum.staged or {}) + #(sum.unstaged or {}) + #(sum.untracked or {})
+    return rows * (fh + 10 * SCALE) + 70 * SCALE
   elseif self.active_tab == 2 then
     return #self.commits * self.row_height + 44 * SCALE
   elseif self.active_tab == 3 then
@@ -515,7 +539,7 @@ function GitTimelineView:get_scrollable_size()
     if self.summary and self.summary.remotes then
       for _ in pairs(self.summary.remotes) do rem_count = rem_count + 1 end
     end
-    return (#self.branches + rem_count + 5) * (fh + 12 * SCALE) + 40 * SCALE
+    return (#self.branches + rem_count + #(self.worktrees or {}) + 7) * (fh + 12 * SCALE) + 50 * SCALE
   else
     local items = self:filtered_gh_items(self.active_tab - 3)
     local row_h = math.floor(fh * 2.7 + 10 * SCALE)
@@ -576,6 +600,9 @@ function GitTimelineView:draw()
   end
   if sum and sum.upstream then
     add_right_btn("hdr:sync", "⇅ Sync", C.green, C.green_bg, { kind = "sync" })
+    if (sum.ahead or 0) > 0 and (sum.behind or 0) > 0 and sum.branch ~= "main" and sum.branch ~= "master" then
+      add_right_btn("hdr:push_lease", "↑f Lease", C.orange, C.orange_bg, { kind = "push_lease" })
+    end
     add_right_btn("hdr:push", "↑ Push", C.cyan, nil, { kind = "push" })
     add_right_btn("hdr:pull", "↓ Pull", C.blue, nil, { kind = "pull" })
   elseif sum and sum.branch and not sum.detached then
@@ -680,16 +707,30 @@ function GitTimelineView:draw_changes_tab(x, content_y, w, content_h)
     return
   end
 
-  -- Action toolbar (Commit Staged | Stage All | Unstage All)
+  -- Action toolbar (Commit Staged | Commit+Sign -s | Stage All | Unstage All)
   local bar_h = math.floor(fh + 10 * SCALE)
   local cy = content_y + 6 * SCALE - self.scroll.y
   local bx = x + pad
-  bx = self:add_btn("chg:commit", "✓ Commit Staged", bx, cy, bar_h, C.green, C.green_bg, { kind = "commit_prompt" })
+  bx = self:add_btn("chg:commit", "✓ Commit Staged", bx, cy, bar_h, C.green, C.green_bg, { kind = "commit_prompt", signoff = false })
+  bx = self:add_btn("chg:commit_sign", "✓ Sign (-s)", bx, cy, bar_h, C.purple, nil, { kind = "commit_prompt", signoff = true })
   bx = self:add_btn("chg:stage_all", "+ Stage All", bx, cy, bar_h, C.cyan, nil, { kind = "stage_all" })
   self:add_btn("chg:unstage_all", "- Unstage All", bx, cy, bar_h, C.muted, nil, { kind = "unstage_all" })
   cy = cy + bar_h + 6 * SCALE
 
+  -- Contributor Preflight Hygiene Strip
+  local pf_list = self.preflight or {}
   local row_h = math.floor(fh + 8 * SCALE)
+  if #pf_list > 0 then
+    for _, pf in ipairs(pf_list) do
+      if cy + row_h >= content_y and cy <= content_y + content_h then
+        local pcol = (pf.level == "err" and C.red) or (pf.level == "warn" and C.orange) or (pf.level == "ok" and C.green) or C.cyan
+        local pfx  = (pf.level == "err" and "✕ ") or (pf.level == "warn" and "⚠ ") or (pf.level == "ok" and "✓ ") or "ℹ "
+        renderer.draw_text(sf, truncate_text(sf, pfx .. pf.text, w - pad * 2), x + pad, math.floor(cy + (row_h - fh) * 0.5), pcol)
+      end
+      cy = cy + row_h
+    end
+    cy = cy + 4 * SCALE
+  end
   local function draw_group(title, col, items, group_kind)
     if #items == 0 then return end
     if cy + row_h >= content_y and cy <= content_y + content_h then
@@ -890,7 +931,11 @@ function GitTimelineView:draw_branches_tab(x, content_y, w, content_h)
 
   local bx = x + pad
   bx = self:add_btn("br:new", "+ Create Branch", bx, cy, bar_h, C.green, C.green_bg, { kind = "create_branch" })
-  self:add_btn("rem:add_up", "+ Add Upstream Remote", bx, cy, bar_h, C.purple, C.purple_bg, { kind = "add_upstream" })
+  bx = self:add_btn("rem:add_up", "+ Add Upstream", bx, cy, bar_h, C.purple, C.purple_bg, { kind = "add_upstream" })
+  if not (self.summary and self.summary.remotes and self.summary.remotes.upstream) then
+    bx = self:add_btn("rem:fork", "Fork Repo", bx, cy, bar_h, C.orange, C.orange_bg, { kind = "fork_repo" })
+  end
+  self:add_btn("rel:draft", "Release Draft", bx, cy, bar_h, C.cyan, nil, { kind = "draft_release" })
   cy = cy + bar_h + 8 * SCALE
 
   renderer.draw_text(sf, "LOCAL BRANCHES & UPSTREAM TRACKING", x + pad, cy, C.blue)
@@ -939,6 +984,32 @@ function GitTimelineView:draw_branches_tab(x, content_y, w, content_h)
       cy = cy + row_h
     end
   end
+
+  local wts = self.worktrees or {}
+  if #wts > 0 then
+    cy = cy + 8 * SCALE
+    renderer.draw_text(sf, "ISOLATED WORKTREES", x + pad, cy, C.cyan)
+    cy = cy + row_h
+    for i, wt in ipairs(wts) do
+      if cy + row_h >= content_y and cy <= content_y + content_h then
+        local ty = math.floor(cy + (row_h - fh) * 0.5)
+        local is_cur_wt = core.project_dir and (wt.path:lower():gsub("[/\\]+$", "") == core.project_dir:lower():gsub("[/\\]+$", ""))
+        local rx = x + w - pad
+        if not is_cur_wt then
+          local rm_w = math.ceil(sf:get_width("Remove") + 14 * SCALE)
+          rx = rx - rm_w
+          self:add_btn("wt_rm:" .. i, "Remove", rx, cy + 2, row_h - 4, C.red, C.red_bg, { kind = "wt_remove", path = wt.path })
+          rx = rx - 4 * SCALE
+          local op_w = math.ceil(sf:get_width("Open") + 14 * SCALE)
+          rx = rx - op_w
+          self:add_btn("wt_op:" .. i, "Open", rx, cy + 2, row_h - 4, C.green, nil, { kind = "wt_open", path = wt.path })
+        end
+        local lbl = string.format("%s [%s]  %s", wt.branch or "HEAD", wt.head or "", wt.path)
+        renderer.draw_text(sf, truncate_text(sf, lbl, math.max(40, rx - x - pad - 12 * SCALE)), x + pad + 6 * SCALE, ty, is_cur_wt and C.green or style.text)
+      end
+      cy = cy + row_h
+    end
+  end
 end
 
 --------------------------------------------------------------------------------
@@ -959,6 +1030,15 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
     local active = (self.gh_states[gh_idx] == st)
     fx = self:add_btn("gh_st:" .. gh_idx .. ":" .. st, st:sub(1, 1):upper() .. st:sub(2), fx, fy, bar_h,
       active and C.white or style.dim, active and C.blue_bg or nil, { kind = "gh_state", gh_idx = gh_idx, state = st })
+  end
+
+  local modes = is_pr
+    and { { id = "all", lbl = "All" }, { id = "me", lbl = "@me" }, { id = "triage", lbl = "Reviews" } }
+    or  { { id = "all", lbl = "All" }, { id = "me", lbl = "@me" }, { id = "triage", lbl = "Assigned" } }
+  for _, m in ipairs(modes) do
+    local active = (self.gh_author_modes[gh_idx] == m.id)
+    fx = self:add_btn("gh_am:" .. gh_idx .. ":" .. m.id, m.lbl, fx, fy, bar_h,
+      active and C.white or style.dim, active and C.purple_bg or nil, { kind = "gh_author_mode", gh_idx = gh_idx, mode = m.id })
   end
 
   local filter_txt = (self.gh_filters[gh_idx] ~= "") and ("Filter: " .. self.gh_filters[gh_idx]) or "🔍 Search"
@@ -1007,6 +1087,18 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
     end
     if is_pr and item.mergeable == "CONFLICTING" then
       lx = self:draw_badge("⚠ Conflicts", lx, top_y, fh + 4 * SCALE, C.red, C.red_bg)
+    end
+    if is_pr and type(item.statusCheckRollup) == "table" and #item.statusCheckRollup > 0 then
+      local has_fail, has_pend = false, false
+      for _, chk in ipairs(item.statusCheckRollup) do
+        local st = tostring(chk.conclusion or chk.status or chk.state or ""):lower()
+        if st == "failure" or st == "timed_out" or st == "error" then has_fail = true
+        elseif st == "in_progress" or st == "queued" or st == "pending" or st == "expected" then has_pend = true end
+      end
+      local ci_lbl = has_fail and "✕ CI" or (has_pend and "● CI" or "✓ CI")
+      local ci_fg  = has_fail and C.red or (has_pend and C.yellow or C.green)
+      local ci_bg  = has_fail and C.red_bg or (has_pend and C.orange_bg or C.green_bg)
+      lx = self:add_btn("pr_ci:" .. i, ci_lbl, lx, top_y, fh + 4 * SCALE, ci_fg, ci_bg, { kind = "pr_checks", number = item.number })
     end
 
     local num_str = "#" .. tostring(item.number or "?")
@@ -1063,6 +1155,7 @@ function GitTimelineView:draw_gh_tab(gh_idx, x, content_y, w, content_h)
     end
     put_row_act("gh_web:" .. i, "Browser", style.dim, nil, { kind = "open_url", url = item.url })
     if is_pr and item.number then
+      put_row_act("gh_wt:" .. i, "Worktree", C.purple, C.purple_bg, { kind = "pr_worktree", number = item.number })
       put_row_act("gh_df:" .. i, "Diff", C.cyan, nil, { kind = "pr_diff", number = item.number })
       put_row_act("gh_co:" .. i, "Checkout", C.green, C.green_bg, { kind = "pr_checkout", number = item.number })
     elseif (not is_pr) and item.number then
@@ -1203,6 +1296,9 @@ function GitTimelineView:exec_action(p)
   elseif p.kind == "push" then
     self.busy_action = "Pushing"
     git_core.push_branch(p_dir, {}, wrap_op("Push"))
+  elseif p.kind == "push_lease" then
+    self.busy_action = "Force-pushing (lease)"
+    git_core.push_branch(p_dir, { force_with_lease = true }, wrap_op("Push --force-with-lease"))
   elseif p.kind == "publish" and self.summary and self.summary.branch then
     self.busy_action = "Publishing"
     git_core.push_branch(p_dir, { set_upstream = true, branch = self.summary.branch }, wrap_op("Publish"))
@@ -1237,13 +1333,14 @@ function GitTimelineView:exec_action(p)
   elseif p.kind == "unstage_all" then
     git_core.run_git({ "restore", "--staged", "." }, p_dir, wrap_op("Unstage All", nil, true))
   elseif p.kind == "commit_prompt" then
-    core.command_view:enter("Commit Message", {
+    local sign_lbl = p.signoff and "Commit Message (Signed-Off-By)" or "Commit Message"
+    core.command_view:enter(sign_lbl, {
       submit = function(msg)
-        git_core.commit_staged(p_dir, msg, wrap_op("Commit"))
+        git_core.commit_staged(p_dir, msg, { signoff = p.signoff }, wrap_op(p.signoff and "Commit -s" or "Commit"))
       end,
     })
   elseif p.kind == "open_file" then
-    local abs = p_dir .. PATHSEP .. p.path:gsub("[/\\]+", PATHSEP)
+    local abs = (p_dir:gsub("[/\\]+$", "")) .. PATHSEP .. p.path:gsub("[/\\]+", PATHSEP)
     local doc = core.open_doc(abs)
     if doc then
       local dv = core.root_view:open_doc(doc)
@@ -1309,6 +1406,10 @@ function GitTimelineView:exec_action(p)
     self.gh_states[p.gh_idx] = p.state
     self.scroll.y, self.scroll.to.y = 0, 0
     self:fetch_gh(p.gh_idx)
+  elseif p.kind == "gh_author_mode" then
+    self.gh_author_modes[p.gh_idx] = p.mode
+    self.scroll.y, self.scroll.to.y = 0, 0
+    self:fetch_gh(p.gh_idx)
   elseif p.kind == "gh_filter" then
     core.command_view:enter("Filter " .. (p.gh_idx == 1 and "Issues" or "PRs"), {
       text = self.gh_filters[p.gh_idx] or "",
@@ -1317,6 +1418,59 @@ function GitTimelineView:exec_action(p)
         core.redraw = true
       end,
     })
+  elseif p.kind == "fork_repo" then
+    self.busy_action = "Forking repo"
+    git_core.fork_and_setup_upstream(p_dir, wrap_op("Fork & Setup Upstream"))
+  elseif p.kind == "wt_open" then
+    if core.open_folder_project then
+      core.open_folder_project(p.path)
+    end
+  elseif p.kind == "wt_remove" then
+    git_core.remove_worktree(p_dir, p.path, wrap_op("Remove Worktree", nil, true))
+  elseif p.kind == "draft_release" then
+    git_core.generate_release_notes(p_dir, function(log_out, last_tag)
+      local Doc = require "core.doc"
+      local doc = Doc()
+      local feats, fixes, docs_chores, other, authors, seen_a = {}, {}, {}, {}, {}, {}
+      for line in (log_out or ""):gmatch("[^\r\n]+") do
+        local sha, subj, auth = line:match("^([^|]+)|([^|]+)|(.*)$")
+        if sha and subj then
+          if auth ~= "" and not seen_a[auth] then seen_a[auth] = true; authors[#authors + 1] = auth end
+          local entry = string.format("- %s (`%s` by %s)", subj, sha, auth)
+          local low = subj:lower()
+          if low:match("^feat") then feats[#feats + 1] = entry
+          elseif low:match("^fix") then fixes[#fixes + 1] = entry
+          elseif low:match("^docs?") or low:match("^chore") or low:match("^ci") or low:match("^style") then docs_chores[#docs_chores + 1] = entry
+          else other[#other + 1] = entry end
+        end
+      end
+      local out_lines = {
+        "# Release Notes Draft" .. (last_tag and (" (since `" .. last_tag .. "`)") or ""),
+        "",
+      }
+      local function add_sec(title, list)
+        if #list > 0 then
+          out_lines[#out_lines + 1] = "## " .. title
+          for _, item in ipairs(list) do out_lines[#out_lines + 1] = item end
+          out_lines[#out_lines + 1] = ""
+        end
+      end
+      add_sec("Features", feats)
+      add_sec("Bug Fixes", fixes)
+      add_sec("Documentation & Maintenance", docs_chores)
+      add_sec("Other Changes", other)
+      if #authors > 0 then
+        out_lines[#out_lines + 1] = "## Contributors"
+        out_lines[#out_lines + 1] = table.concat(authors, ", ")
+      end
+      doc.filename, doc.abs_filename = "RELEASE_NOTES.md", "RELEASE_NOTES.md"
+      doc:insert(1, 1, table.concat(out_lines, "\n") .. "\n")
+      doc:clean()
+      table.insert(core.docs, doc)
+      local MarkdownView = require "plugins.markdown_view"
+      core.root_view:get_primary_node():add_view(MarkdownView(doc))
+      core.redraw = true
+    end)
   elseif p.kind == "new_issue" then
     core.command_view:enter("New GitHub Issue Title", {
       submit = function(title)
@@ -1329,10 +1483,19 @@ function GitTimelineView:exec_action(p)
       end,
     })
   elseif p.kind == "new_pr" then
-    core.command_view:enter("New Pull Request Title", {
-      submit = function(title)
-        if title and title:match("%S") then
-          git_core.run_gh({ "pr", "create", "--title", title, "--body", "" }, p_dir, function(out, err)
+    core.command_view:enter("New Pull Request Title (prefix 'draft:' for Draft PR)", {
+      submit = function(raw_title)
+        if raw_title and raw_title:match("%S") then
+          local is_draft = false
+          local title = raw_title:match("^%s*(.-)%s*$")
+          if title:lower():match("^draft:") then
+            is_draft = true
+            title = title:sub(7):match("^%s*(.-)%s*$")
+          end
+          local _, tpl_body = git_core.read_pr_template(p_dir)
+          local args = { "pr", "create", "--title", title, "--body", tpl_body or "" }
+          if is_draft then args[#args + 1] = "--draft" end
+          git_core.run_gh(args, p_dir, function(out, err)
             if err then self:set_feedback("PR create failed: " .. err, true)
             else self:set_feedback("Created PR: " .. (out or ""), false); self:fetch_gh(2) end
           end)
@@ -1346,13 +1509,52 @@ function GitTimelineView:exec_action(p)
   elseif p.kind == "pr_checkout" then
     self.busy_action = "Checking out PR #" .. tostring(p.number)
     git_core.run_gh({ "pr", "checkout", tostring(p.number) }, p_dir, wrap_op("Checkout PR #" .. tostring(p.number)))
+  elseif p.kind == "pr_worktree" then
+    self.busy_action = "Creating PR #" .. tostring(p.number) .. " worktree"
+    git_core.test_pr_worktree(p_dir, p.number, function(wt_path, err)
+      self.busy_action = nil
+      if err then
+        self:set_feedback("Worktree failed: " .. err, true)
+      else
+        self:set_feedback("PR #" .. p.number .. " worktree ready: " .. wt_path, false)
+        self:refresh_summary()
+        self.active_tab = 3
+      end
+      core.redraw = true
+    end)
+  elseif p.kind == "pr_checks" then
+    git_core.get_pr_checks(p_dir, p.number, function(checks, err)
+      local Doc = require "core.doc"
+      local doc = Doc()
+      local out_l = { "# CI Checks — PR #" .. tostring(p.number), "" }
+      if err then
+        out_l[#out_l + 1] = "Error: " .. tostring(err)
+      elseif not checks or #checks == 0 then
+        out_l[#out_l + 1] = "*No status checks reported for this PR.*"
+      else
+        for _, chk in ipairs(checks) do
+          local ico = (chk.bucket == "pass" and "✅") or (chk.bucket == "fail" and "❌") or "⏳"
+          local ln = string.format("- %s **%s** (`%s`)", ico, tostring(chk.name or "Check"), tostring(chk.state or chk.bucket or ""))
+          if chk.link and chk.link ~= "" then ln = ln .. " — " .. chk.link end
+          out_l[#out_l + 1] = ln
+        end
+      end
+      local fname = "PR #" .. tostring(p.number) .. " Checks.md"
+      doc.filename, doc.abs_filename = fname, fname
+      doc:insert(1, 1, table.concat(out_l, "\n") .. "\n")
+      doc:clean()
+      table.insert(core.docs, doc)
+      local MarkdownView = require "plugins.markdown_view"
+      core.root_view:get_primary_node():add_view(MarkdownView(doc))
+      core.redraw = true
+    end)
   elseif p.kind == "pr_diff" then
     git_core.run_gh({ "pr", "diff", tostring(p.number) }, p_dir, function(out, err)
       if err or not out or out == "" then
         self:set_feedback(err or "No PR diff", err ~= nil)
       else
         local GitDiffView = require "plugins.git_diff_view"
-        core.root_view:get_primary_node():add_view(GitDiffView(out, "PR #" .. tostring(p.number) .. " (Diff)"))
+        core.root_view:get_primary_node():add_view(GitDiffView(out, "PR #" .. tostring(p.number) .. " (Diff)", { pr_number = p.number, cwd = p_dir }))
         core.redraw = true
       end
     end)
@@ -1431,6 +1633,12 @@ command.add(nil, {
   end,
   ["git-timeline:sync-fork"] = function()
     if timeline_view then timeline_view:exec_action({ kind = "sync_fork" }) end
+  end,
+  ["git-timeline:fork-repo"] = function()
+    if timeline_view then timeline_view:exec_action({ kind = "fork_repo" }) end
+  end,
+  ["git-timeline:draft-release"] = function()
+    if timeline_view then timeline_view:exec_action({ kind = "draft_release" }) end
   end,
 })
 

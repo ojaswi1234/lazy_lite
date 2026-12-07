@@ -686,12 +686,18 @@ function M.sync_upstream_fork(cwd, branch, target_ref, use_rebase, push_origin, 
   end)
 end
 
-function M.commit_staged(cwd, message, cb)
+function M.commit_staged(cwd, message, opts_or_cb, cb)
+  local opts = type(opts_or_cb) == "table" and opts_or_cb or {}
+  local done = (type(opts_or_cb) == "function") and opts_or_cb or cb
   if not message or not message:match("%S") then
-    if cb then cb(nil, "Commit message cannot be empty") end
+    if done then done(nil, "Commit message cannot be empty") end
     return
   end
-  M.run_git({"commit", "-m", message}, cwd, cb)
+  local args = { "commit" }
+  if opts.signoff then args[#args + 1] = "-s" end
+  args[#args + 1] = "-m"
+  args[#args + 1] = message
+  M.run_git(args, cwd, done)
 end
 
 function M.abort_in_progress(cwd, op_state, cb)
@@ -735,6 +741,264 @@ function M.list_branches(cwd, cb)
       end
     end
     if cb then cb(branches, nil) end
+  end)
+end
+
+--------------------------------------------------------------------------------
+-- 4. Open-Source Contributor & Maintainer Productivity Helpers
+--------------------------------------------------------------------------------
+
+local function read_first_existing(cwd, candidates)
+  if not cwd or cwd == "" then return nil, nil end
+  local base = cwd:gsub("[/\\]+$", "")
+  for _, rel in ipairs(candidates) do
+    local full = base .. PATHSEP .. rel:gsub("/", PATHSEP)
+    local fp = io.open(full, "r")
+    if fp then
+      local txt = fp:read("*a") or ""
+      fp:close()
+      return rel, txt
+    end
+  end
+  return nil, nil
+end
+
+function M.read_pr_template(cwd)
+  return read_first_existing(cwd, {
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/pull_request_template.md",
+    "PULL_REQUEST_TEMPLATE.md",
+    "docs/pull_request_template.md",
+  })
+end
+
+function M.fork_and_setup_upstream(cwd, cb)
+  M.run_gh({"repo", "fork", "--remote"}, cwd, function(out, err)
+    if err then if cb then cb(nil, err) end; return end
+    M.fetch_all(cwd, function(_, ferr)
+      if cb then cb(out, ferr) end
+    end)
+  end)
+end
+
+-- Checks contributor hygiene before committing or opening a PR
+function M.run_preflight_checks(cwd, summary, cb)
+  local findings = {}
+  if not cwd or cwd == "" then
+    if cb then cb(findings) end
+    return
+  end
+  local s = summary or {}
+  if s.branch == "main" or s.branch == "master" then
+    findings[#findings + 1] = {
+      level = "warn",
+      text  = "Working directly on `" .. s.branch .. "` — consider cutting a feature branch (`fix/...` or `feat/...`).",
+    }
+  end
+  if s.conflicts and #s.conflicts > 0 then
+    findings[#findings + 1] = {
+      level = "err",
+      text  = string.format("%d unresolved merge conflict(s) in working tree.", #s.conflicts),
+    }
+  end
+  if s.fork_behind and s.fork_behind > 0 then
+    findings[#findings + 1] = {
+      level = "warn",
+      text  = string.format("Branch is %d commit(s) behind upstream (`Sync Fork` recommended before PR).", s.fork_behind),
+    }
+  end
+  local contrib_rel = read_first_existing(cwd, {
+    "CONTRIBUTING.md", ".github/CONTRIBUTING.md", "docs/CONTRIBUTING.md",
+  })
+  local tpl_rel = M.read_pr_template(cwd)
+  if contrib_rel then
+    findings[#findings + 1] = { level = "ok", text = "Found " .. contrib_rel }
+  end
+  if tpl_rel then
+    findings[#findings + 1] = { level = "ok", text = "PR template ready: " .. tpl_rel }
+  end
+
+  M.run_git({"log", "-n", "12", "--pretty=format:%s"}, cwd, function(out)
+    local conv_hits, total = 0, 0
+    for subj in (out or ""):gmatch("[^\r\n]+") do
+      total = total + 1
+      if subj:match("^[a-z]+%s*%(?[^:]*%)?!?:%s+") then
+        conv_hits = conv_hits + 1
+      end
+    end
+    if total >= 3 and conv_hits >= math.ceil(total * 0.5) then
+      findings[#findings + 1] = {
+        level = "info",
+        text  = "Repo follows Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`).",
+      }
+    end
+    if cb then cb(findings) end
+  end)
+end
+
+function M.get_pr_checks(cwd, pr_number, cb)
+  M.run_gh({
+    "pr", "checks", tostring(pr_number),
+    "--json", "name,state,bucket,link,workflow",
+  }, cwd, function(out, err)
+    if not err and out then
+      local decoded, derr = M.decode_json(out)
+      if type(decoded) == "table" then
+        if cb then cb(decoded, nil) end
+        return
+      elseif derr and cb then
+        cb(nil, derr)
+        return
+      end
+    end
+    -- Fallback for older gh or empty checks
+    M.run_gh({
+      "pr", "view", tostring(pr_number),
+      "--json", "statusCheckRollup",
+    }, cwd, function(vout, verr)
+      if verr then if cb then cb(nil, verr) end; return end
+      local vdec = M.decode_json(vout or "{}")
+      local items = {}
+      if type(vdec) == "table" and type(vdec.statusCheckRollup) == "table" then
+        for _, c in ipairs(vdec.statusCheckRollup) do
+          local concl = (c.conclusion or c.state or ""):lower()
+          local b = (concl == "success" or concl == "neutral") and "pass"
+            or ((concl == "failure" or concl == "timed_out" or concl == "error") and "fail" or "pending")
+          items[#items + 1] = {
+            name   = c.name or c.context or "Check",
+            state  = c.conclusion or c.status or c.state or "PENDING",
+            bucket = b,
+            link   = c.detailsUrl or c.targetUrl,
+          }
+        end
+      end
+      if cb then cb(items, nil) end
+    end)
+  end)
+end
+
+function M.submit_pr_review(cwd, pr_number, event, body, cb)
+  local flag = "--comment"
+  if event == "approve" then flag = "--approve"
+  elseif event == "request_changes" then flag = "--request-changes" end
+  local args = { "pr", "review", tostring(pr_number), flag }
+  if body and body:match("%S") then
+    args[#args + 1] = "--body"
+    args[#args + 1] = body
+  elseif flag ~= "--approve" then
+    if cb then cb(nil, "Review comment body is required") end
+    return
+  end
+  M.run_gh(args, cwd, cb)
+end
+
+function M.submit_pr_line_comment(cwd, pr_number, rel_path, line_num, side, body, cb)
+  if not body or not body:match("%S") then
+    if cb then cb(nil, "Comment cannot be empty") end
+    return
+  end
+  -- Resolve latest PR head commit OID cleanly before creating line review comment
+  M.run_gh({
+    "pr", "view", tostring(pr_number),
+    "--json", "headRefOid",
+    "--jq", ".headRefOid",
+  }, cwd, function(sha_out, serr)
+    local sha = sha_out and sha_out:match("([%x]+)") or nil
+    if serr or not sha then
+      if cb then cb(nil, serr or "Could not resolve PR head commit SHA") end
+      return
+    end
+    local endpoint = string.format("repos/{owner}/{repo}/pulls/%s/comments", tostring(pr_number))
+    M.run_gh({
+      "api", endpoint,
+      "-X", "POST",
+      "-f", "body=" .. body,
+      "-f", "commit_id=" .. sha,
+      "-f", "path=" .. rel_path,
+      "-F", "line=" .. tostring(line_num),
+      "-f", "side=" .. (side == "LEFT" and "LEFT" or "RIGHT"),
+    }, cwd, cb)
+  end)
+end
+
+function M.merge_pr(cwd, pr_number, method, delete_branch, cb)
+  local flag = "--merge"
+  if method == "squash" then flag = "--squash"
+  elseif method == "rebase" then flag = "--rebase" end
+  local args = { "pr", "merge", tostring(pr_number), flag }
+  if delete_branch then args[#args + 1] = "--delete-branch" end
+  M.run_gh(args, cwd, cb)
+end
+
+function M.set_pr_ready(cwd, pr_number, to_draft, cb)
+  local args = { "pr", "ready", tostring(pr_number) }
+  if to_draft then args[#args + 1] = "--undo" end
+  M.run_gh(args, cwd, cb)
+end
+
+function M.list_worktrees(cwd, cb)
+  M.run_git({"worktree", "list", "--porcelain"}, cwd, function(out, err)
+    if err then if cb then cb({}, err) end; return end
+    local wts, cur = {}, nil
+    for line in (out or ""):gmatch("[^\r\n]+") do
+      local wt_p = line:match("^worktree (.+)$")
+      if wt_p then
+        if cur then wts[#wts + 1] = cur end
+        cur = { path = wt_p, head = "", branch = nil, prunable = false }
+      elseif cur then
+        local hd = line:match("^HEAD (%S+)")
+        local br = line:match("^branch refs/heads/(.+)$")
+        if hd then cur.head = hd:sub(1, 7)
+        elseif br then cur.branch = br
+        elseif line == "detached" then cur.branch = "(detached)"
+        elseif line:match("^prunable") then cur.prunable = true end
+      end
+    end
+    if cur then wts[#wts + 1] = cur end
+    if cb then cb(wts, nil) end
+  end)
+end
+
+function M.test_pr_worktree(cwd, pr_number, cb)
+  if not cwd or cwd == "" then
+    if cb then cb(nil, "No workspace directory") end
+    return
+  end
+  local norm_cwd = cwd:gsub("[/\\]+$", "")
+  local parent_dir = norm_cwd:match("^(.*)[/\\][^/\\]+$") or norm_cwd
+  local repo_name = norm_cwd:match("[^/\\]+$") or "repo"
+  local wt_root = parent_dir .. PATHSEP .. ".worktrees"
+  local wt_path = wt_root .. PATHSEP .. string.format("%s-pr-%s", repo_name, tostring(pr_number))
+  local branch_name = "pr-test-" .. tostring(pr_number)
+
+  M.run_git({"fetch", "origin", string.format("pull/%s/head:%s", tostring(pr_number), branch_name), "--force"}, cwd, function(_, ferr)
+    if ferr then if cb then cb(nil, ferr) end; return end
+    M.run_git({"worktree", "add", "--force", wt_path, branch_name}, cwd, function(_, werr)
+      if werr then if cb then cb(nil, werr) end; return end
+      if cb then cb(wt_path, nil) end
+    end)
+  end)
+end
+
+function M.remove_worktree(cwd, wt_path, cb)
+  M.run_git({"worktree", "remove", "--force", wt_path}, cwd, cb)
+end
+
+function M.generate_release_notes(cwd, cb)
+  M.run_git({"describe", "--tags", "--abbrev=0"}, cwd, function(tag_out, tag_err)
+    local last_tag = (not tag_err and tag_out) and tag_out:match("^%s*(.-)%s*$") or nil
+    if last_tag == "" then last_tag = nil end
+    local rev_range = last_tag and (last_tag .. "..HEAD") or "HEAD~30..HEAD"
+    M.run_git({"log", rev_range, "--pretty=format:%h|%s|%an"}, cwd, function(log_out, log_err)
+      if log_err then
+        -- Fallback if repo has fewer than 30 commits and no tags
+        M.run_git({"log", "--pretty=format:%h|%s|%an", "-n", "50"}, cwd, function(fb_out)
+          cb(fb_out or "", last_tag)
+        end)
+        return
+      end
+      cb(log_out or "", last_tag)
+    end)
   end)
 end
 
