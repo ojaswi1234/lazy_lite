@@ -1186,6 +1186,16 @@ local function generate_bfs_folder_tree(abs_dir, opts)
   }
 end
 
+local IMAGE_FILE_EXTS = {
+  png = true, jpg = true, jpeg = true, webp = true, bmp = true, gif = true, ico = true,
+}
+
+local function is_image_file_path(p)
+  if type(p) ~= "string" then return false end
+  local ext = p:match("%.([^%.\\/]+)$")
+  return ext and IMAGE_FILE_EXTS[ext:lower()] or false
+end
+
 local function read_attached_file_preview(abs_path, max_bytes)
   max_bytes = max_bytes or 10000
   local info = system.get_file_info(abs_path)
@@ -1278,6 +1288,12 @@ local function build_attached_context_block(items, prompt_text)
       table.insert(sections, string.format(
         "\n--- OPEN EDITOR TAB BUFFER: %s (unsaved/in-memory) ---\n```\n%s\n```",
         it.name or "untitled", content
+      ))
+    elseif is_image_file_path(it.path) then
+      table.insert(summary_labels, "🖼️ " .. (it.name or disp))
+      table.insert(sections, string.format(
+        "\n--- IMAGE ATTACHMENT: %s (Absolute: %s) ---\n[IMAGE_ATTACHMENT: %s]",
+        disp, it.path, it.path
       ))
     else
       table.insert(summary_labels, (it.source == "tab" and "🔖 " or "📄 ") .. (it.name or disp))
@@ -3334,7 +3350,7 @@ function AGView:submit(prompt, is_auto_continuation)
   self:_add_session("ai", "")
   self:state().scroll_to_bottom = true
 
-  -- ── Build argv via tool registry ────────────────────────────────────────────
+  -- ── Build argv & launch tool (expanding image embeddings async for non-bridge CLI tools) ──
   local project_root = core.project_dir
   if not project_root or project_root == "" then
     if fname then
@@ -3344,112 +3360,152 @@ function AGView:submit(prompt, is_auto_continuation)
     end
   end
 
-  local argv
-  local final_argv
-  local needs_pty = false
+  local current_tab = self:state()
+  local function dispatch_tool_process(resolved_prompt)
+    local argv
+    local final_argv
+    local needs_pty = false
 
-  if tool and tool.build_run_argv then
-    -- Hot-read local_skills.json so newly installed /slash skills work immediately without restart
-    self:reload_tools_and_skills(true)
-    local resolved_skill = nil
-    local slash_cmd = prompt_text:match("^/([%w_%-%.:]+)")
-    if slash_cmd and self.installed_skills_map and self.installed_skills_map[slash_cmd] then
-      resolved_skill = slash_cmd
-    elseif type(self.active_skill) == "table" and self.active_skill.id then
-      resolved_skill = self.active_skill.id
-    elseif type(self.active_skill) == "string" and self.active_skill ~= "" then
-      resolved_skill = self.active_skill
-    end
-    local encoded_skill_state = nil
-    if resolved_skill and self.skill_state and next(self.skill_state) ~= nil then
-      local ok_j, json = pcall(require, "plugins.lsp.json")
-      if ok_j and json and json.encode then
-        encoded_skill_state = json.encode(self.skill_state)
+    if tool and tool.build_run_argv then
+      -- Hot-read local_skills.json so newly installed /slash skills work immediately without restart
+      self:reload_tools_and_skills(true)
+      local resolved_skill = nil
+      local slash_cmd = prompt_text:match("^/([%w_%-%.:]+)")
+      if slash_cmd and self.installed_skills_map and self.installed_skills_map[slash_cmd] then
+        resolved_skill = slash_cmd
+      elseif type(self.active_skill) == "table" and self.active_skill.id then
+        resolved_skill = self.active_skill.id
+      elseif type(self.active_skill) == "string" and self.active_skill ~= "" then
+        resolved_skill = self.active_skill
       end
+      local encoded_skill_state = nil
+      if resolved_skill and self.skill_state and next(self.skill_state) ~= nil then
+        local ok_j, json = pcall(require, "plugins.lsp.json")
+        if ok_j and json and json.encode then
+          encoded_skill_state = json.encode(self.skill_state)
+        end
+      end
+
+      -- Use the tool's registered argv builder
+      local tc = self:_tool_cfg(tool_id)
+      local is_auto = config.ai_sidebar and config.ai_sidebar.autopilot or false
+      local is_tools = (self.enable_tools == true) or is_auto
+      argv = tool.build_run_argv({
+        bin          = bin,
+        prompt       = resolved_prompt,
+        model        = self:_active_model(),
+        session_id   = current_tab.cid,   -- tool-specific session id (for OpenCode, Devin)
+        has_session  = current_tab.has_session,
+        checkpoint_id = current_tab.checkpoint_id,
+        parent_thread = current_tab.parent_thread_id,
+        project_dir  = project_root,
+        extra_files  = nil,
+        autopilot    = is_auto,
+        enable_tools = is_tools,
+        active_skill = resolved_skill,
+        skill_state  = encoded_skill_state,
+      })
+      needs_pty = tool.needs_pty or false
+    else
+      -- Fallback: legacy AGY path
+      local cfg = config.antigravity
+      argv = { cfg.cli }
+      if current_tab.cid then
+        table.insert(argv, "--conversation"); table.insert(argv, current_tab.cid)
+      elseif current_tab.has_session then
+        table.insert(argv, "-c")
+      end
+      if cfg.selected_model then
+        table.insert(argv, "--model"); table.insert(argv, cfg.selected_model)
+      end
+      table.insert(argv, "-p"); table.insert(argv, resolved_prompt)
+      table.insert(argv, "--add-dir"); table.insert(argv, project_root)
+        if cfg.auto_skip_permissions and not (config.ai_sidebar and config.ai_sidebar.read_only) then
+        table.insert(argv, "--dangerously-skip-permissions")
+      end
+      needs_pty = true
     end
 
-    -- Use the tool's registered argv builder
-    local tc = self:_tool_cfg(tool_id)
-    local is_auto = config.ai_sidebar and config.ai_sidebar.autopilot or false
-    local is_tools = (self.enable_tools == true) or is_auto
-    argv = tool.build_run_argv({
-      bin          = bin,
-      prompt       = full_prompt,
-      model        = self:_active_model(),
-      session_id   = self:state().cid,   -- tool-specific session id (for OpenCode, Devin)
-      has_session  = self:state().has_session,
-      checkpoint_id = self:state().checkpoint_id,
-      parent_thread = self:state().parent_thread_id,
-      project_dir  = project_root,
-      extra_files  = nil,
-      autopilot    = is_auto,
-      enable_tools = is_tools,
-      active_skill = resolved_skill,
-      skill_state  = encoded_skill_state,
-    })
-    needs_pty = tool.needs_pty or false
-  else
-    -- Fallback: legacy AGY path
-    local cfg = config.antigravity
-    argv = { cfg.cli }
-    if self:state().cid then
-      table.insert(argv, "--conversation"); table.insert(argv, self:state().cid)
-    elseif self:state().has_session then
-      table.insert(argv, "-c")
-    end
-    if cfg.selected_model then
-      table.insert(argv, "--model"); table.insert(argv, cfg.selected_model)
-    end
-    table.insert(argv, "-p"); table.insert(argv, full_prompt)
-    table.insert(argv, "--add-dir"); table.insert(argv, project_root)
-      if cfg.auto_skip_permissions and not (config.ai_sidebar and config.ai_sidebar.read_only) then
-      table.insert(argv, "--dangerously-skip-permissions")
-    end
-    needs_pty = true
-  end
-
-  -- Route through PTY bridge if the tool requires it
-  if needs_pty then
-    local bridge = get_pty_bridge()
-    if bridge then
-      final_argv = { "python", bridge }
-      for _, a in ipairs(argv) do final_argv[#final_argv+1] = a end
+    -- Route through PTY bridge if the tool requires it
+    if needs_pty then
+      local bridge = get_pty_bridge()
+      if bridge then
+        final_argv = { "python", bridge }
+        for _, a in ipairs(argv) do final_argv[#final_argv+1] = a end
+      else
+        final_argv = argv
+      end
     else
       final_argv = argv
     end
-  else
-    final_argv = argv
+
+    -- Debug log
+    local log = io.open(USERDIR .. PATHSEP .. "antigravity_debug.log", "a")
+    if log then
+      log:write(os.date() .. "  TOOL:" .. tool_id .. "  ARGV: " .. table.concat(final_argv, " | ") .. "\n")
+      log:close()
+    end
+
+    local p, err = process.start(final_argv, {
+      stdin  = process.REDIRECT_PIPE,
+      stdout = process.REDIRECT_PIPE,
+      stderr = process.REDIRECT_PIPE,
+    })
+
+    if p then
+      current_tab.process = p
+      current_tab.has_session = true
+      current_tab._chat_started_at = os.time()
+      current_tab._chat_start_time = system.get_time()
+      -- One-shot pointers used by resume/fork for this run; clear immediately so subsequent turns
+      -- continue sequentially from the new head instead of rewinding to the old checkpoint.
+      current_tab.checkpoint_id = nil
+      current_tab.parent_thread_id = nil
+    else
+      local tool_name = (tool and tool.name) or "agy"
+      current_tab.sessions[#current_tab.sessions].text =
+        "ERROR: could not start " .. tool_name .. ".\nPath: " .. bin .. "\nError: " .. tostring(err)
+      current_tab.status = "error"
+    end
+    core.redraw = true
   end
 
-  -- Debug log
-  local log = io.open(USERDIR .. PATHSEP .. "antigravity_debug.log", "a")
-  if log then
-    log:write(os.date() .. "  TOOL:" .. tool_id .. "  ARGV: " .. table.concat(final_argv, " | ") .. "\n")
-    log:close()
+  if tool_id ~= "cloud_api" and full_prompt:find("[IMAGE_ATTACHMENT:", 1, true) then
+    local embedder = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "image_embedder.py"
+    local ptmp_dir = USERDIR .. PATHSEP .. "tempfiles"
+    pcall(system.mkdir, ptmp_dir)
+    local img_prompt_file = ptmp_dir .. PATHSEP .. "img_embed_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)) .. ".txt"
+    local pf = io.open(img_prompt_file, "wb")
+    if pf then
+      pf:write(full_prompt)
+      pf:close()
+      current_tab.progress_status = "Embedding image..."
+      local ep = process.start({ resolve_python_bin(), embedder, "--expand-prompt-file", img_prompt_file }, {
+        stdin = process.REDIRECT_DISCARD,
+        stdout = process.REDIRECT_DISCARD,
+        stderr = process.REDIRECT_DISCARD,
+      })
+      if ep then
+        core.add_thread(function()
+          while ep:running() do coroutine.yield(0.05) end
+          local expanded_p = full_prompt
+          local rf = io.open(img_prompt_file, "rb")
+          if rf then
+            local content = rf:read("*a")
+            rf:close()
+            if content and #content > 0 then expanded_p = content end
+          end
+          pcall(os.remove, img_prompt_file)
+          current_tab.progress_status = nil
+          dispatch_tool_process(expanded_p)
+        end)
+        return
+      end
+      pcall(os.remove, img_prompt_file)
+    end
   end
 
-  local p, err = process.start(final_argv, {
-    stdin  = process.REDIRECT_PIPE,
-    stdout = process.REDIRECT_PIPE,
-    stderr = process.REDIRECT_PIPE,
-  })
-
-  if p then
-    self:state().process = p
-    self:state().has_session = true
-    self:state()._chat_started_at = os.time()
-    self:state()._chat_start_time = system.get_time()
-    -- One-shot pointers used by resume/fork for this run; clear immediately so subsequent turns
-    -- continue sequentially from the new head instead of rewinding to the old checkpoint.
-    self:state().checkpoint_id = nil
-    self:state().parent_thread_id = nil
-  else
-    local tool_name = (tool and tool.name) or "agy"
-    self:state().sessions[#self:state().sessions].text =
-      "ERROR: could not start " .. tool_name .. ".\nPath: " .. bin .. "\nError: " .. tostring(err)
-    self:state().status = "error"
-  end
-  core.redraw = true
+  dispatch_tool_process(full_prompt)
 end
 
 local function is_resume_picker()
@@ -5538,13 +5594,14 @@ function AGView:draw()
       local cx_chip = inp_x + c_pad
       for _, cd in ipairs(chip_rows_layout[r_i]) do
         local is_dir = (cd.item.kind == "dir")
+        local is_img = is_image_file_path(cd.item.path)
         local is_hov = (self.hover_attach_chip_idx == cd.idx)
         local is_del_hov = (self.hover_attach_chip_del_idx == cd.idx)
-        local c_bg = is_hov and P.bg_btn_hl or (is_dir and { 40, 62, 52, 235 } or P.bg_btn)
-        local c_bd = (is_hov or is_dir) and P.fg_accent or P.border
+        local c_bg = is_hov and P.bg_btn_hl or (is_dir and { 40, 62, 52, 235 } or (is_img and { 38, 56, 74, 235 } or P.bg_btn))
+        local c_bd = (is_hov or is_dir or is_img) and (is_img and { 110, 210, 255, 255 } or P.fg_accent) or P.border
         renderer.draw_rect(cx_chip, cy_chip, cd.w, chip_h, c_bg)
         draw_rect_outline(cx_chip, cy_chip, cd.w, chip_h, c_bd)
-        draw_text_emoji(chip_font, cd.label, cx_chip + chip_pad_x, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_dir and P.fg_accent or P.fg)
+        draw_text_emoji(chip_font, cd.label, cx_chip + chip_pad_x, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_dir and P.fg_accent or (is_img and { 150, 225, 255, 255 } or P.fg))
         local del_x = cx_chip + cd.w - chip_del_w - 3 * SCALE
         renderer.draw_text(chip_font, "×", del_x + 2 * SCALE, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_del_hov and { common.color "#FB4934" } or P.fg_muted)
         table.insert(self._attach_chip_rects, { idx = cd.idx, item = cd.item, x = cx_chip, y = cy_chip, w = cd.w - chip_del_w - 4 * SCALE, h = chip_h })
@@ -10438,7 +10495,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
 
   -- Attachment button
   if ag_point_in(self._attach_rect, mx, my) then
-    self:open_artifacts_popup()
+    self:open_attach_picker()
     return true
   end
 
@@ -10724,6 +10781,73 @@ function AGView:_prompt_for_api_key(provider)
         end
       end
     end
+  })
+end
+
+function AGView:open_attach_picker()
+  local items = {}
+  local seen = {}
+  local function add_candidate(label, path)
+    if not path or path == "" then return end
+    local key = path:lower()
+    if seen[key] then return end
+    seen[key] = true
+    table.insert(items, { text = label, path = path })
+  end
+
+  local av = core.active_view
+  if av and av.doc then
+    local ap = av.doc.abs_filename or av.doc.filename
+    if ap and system.get_file_info(normalize_clean_path(ap)) then
+      local disp, abs_p = normalize_display_path(ap)
+      add_candidate("[Active File] " .. disp, abs_p)
+    end
+  end
+
+  local function collect_dir(dir, prefix, depth, limit)
+    if #items >= limit or depth > 2 then return end
+    local entries = system.list_dir(dir)
+    if not entries then return end
+    table.sort(entries)
+    -- Prioritize images first so screenshots/diagrams surface immediately
+    for _, pass in ipairs({ "images", "other" }) do
+      for _, f in ipairs(entries) do
+        if #items >= limit then break end
+        if not f:match("^%.") and f ~= "node_modules" and f ~= "__pycache__" and f ~= "target" and f ~= "dist" then
+          local full = dir .. PATHSEP .. f
+          local info = system.get_file_info(full)
+          if info then
+            if info.type == "file" then
+              local is_img = is_image_file_path(full)
+              if (pass == "images" and is_img) or (pass == "other" and not is_img) then
+                add_candidate((is_img and "[Image] " or "") .. prefix .. f, full)
+              end
+            elseif info.type == "dir" and pass == "other" and depth < 2 then
+              collect_dir(full, prefix .. f .. "/", depth + 1, limit)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if core.project_dir then
+    collect_dir(core.project_dir, "", 1, 140)
+  end
+
+  core.command_view:enter("Attach Image or File (select or paste path)", {
+    submit = function(text, item)
+      local chosen = (item and item.path) or text
+      chosen = chosen and chosen:match('^%s*"?(.-)"?%s*$') or ""
+      if chosen ~= "" then
+        if not self:attach_path(chosen, "picker") and core.project_dir then
+          self:attach_path(core.project_dir .. PATHSEP .. chosen, "picker")
+        end
+      end
+    end,
+    suggest = function(text)
+      return common.fuzzy_match(items, text)
+    end,
   })
 end
 

@@ -379,6 +379,60 @@ def clean_amd_model(m_name):
         m = m[len("amd/"):]
     return m or "DeepSeek-V4.1-Flash"
 
+def _is_vision_capable(provider: str, model_name: str) -> bool:
+    p = (provider or "").strip().lower()
+    m = (model_name or "").strip().lower()
+    if m.startswith(f"{p}/"):
+        m = m[len(p) + 1:]
+    if p == "amd":
+        bare = clean_amd_model(model_name)
+        meta = AMD_MODEL_CATALOG.get(bare)
+        if meta:
+            return "image" in (meta.get("input_modalities") or [])
+        return any(k in m for k in ("minicpm-v", "-vl", "vision", "gemma-4", "qwen3.8", "v4.1"))
+    if p == "gemini":
+        return not any(k in m for k in ("embed", "tts", "lyria", "veo"))
+    if p == "openai":
+        return any(k in m for k in ("gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4", "vision")) and "o1-mini" not in m
+    if p == "anthropic":
+        return any(k in m for k in ("claude-3", "claude-4", "sonnet", "opus", "haiku"))
+    if p == "nvidia":
+        return any(k in m for k in ("omni", "vision", "-vl", "vila", "neva", "gemma-4"))
+    if p == "groq":
+        return any(k in m for k in ("vision", "llama-4", "scout", "maverick"))
+    if p == "ollama":
+        return any(k in m for k in ("minicpm-v", "llava", "gemma4", "qwen2.5vl", "qwen3-vl", "vision", "bakllava", "moondream"))
+    if p == "omniroute":
+        return any(k in m for k in ("gpt-4o", "claude", "gemini", "vision", "-vl", "omni"))
+    return False
+
+def _prepare_multimodal_prompt(prompt: str, provider: str, model_name: str):
+    """Expand [IMAGE_ATTACHMENT: path] using lightweight image_embedder for all models + base64 image_url for vision models."""
+    if not prompt or "[IMAGE_ATTACHMENT:" not in prompt:
+        return prompt, []
+
+    vision_ok = _is_vision_capable(provider, model_name)
+    image_blocks = []
+    seen_paths = set()
+    max_vision_imgs = 4
+
+    try:
+        from image_embedder import embed_image
+    except Exception:
+        return prompt, []
+
+    def _replace_marker(match):
+        raw_p = match.group(1).strip()
+        want_b64 = vision_ok and (raw_p.lower() not in seen_paths) and (len(image_blocks) < max_vision_imgs)
+        meta = embed_image(raw_p, include_b64=want_b64)
+        if want_b64 and meta.get("data_uri"):
+            seen_paths.add(raw_p.lower())
+            image_blocks.append({"type": "image_url", "image_url": {"url": meta["data_uri"]}})
+        return meta.get("context_text") or match.group(0)
+
+    expanded = re.sub(r"\[IMAGE_ATTACHMENT:\s*([^\]]+)\]", _replace_marker, prompt)
+    return expanded, image_blocks
+
 def list_models(provider, keys):
     models = []
     providers = ["gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute"] if provider == "all" else [provider]
@@ -2370,6 +2424,7 @@ def clean_prompt_text(text: str, strip_attachments: bool = False) -> str:
     text = re.sub(r'\[Read this pasted text from file: [^\]]+\]\s*', '', text)
     if strip_attachments:
         text = re.sub(r'\[ATTACHED FILES & FOLDERS CONTEXT\][\s\S]*?\[/ATTACHED FILES & FOLDERS CONTEXT\]\s*', '[Attached files/folders context previously shared]\n', text)
+        text = re.sub(r'\[IMAGE EMBEDDING CONTEXT:[^\]]*\][\s\S]*?\[/IMAGE EMBEDDING CONTEXT\]\s*', '[Embedded image context previously shared]\n', text)
     return text.strip()
 
 
@@ -2442,7 +2497,7 @@ def _split_turns(raw_msgs: list) -> list:
     return turns
 
 
-def compact_messages_for_llm(raw_msgs: list, provider: str = "", max_messages: Optional[int] = None, max_char_budget: Optional[int] = None, preserve_latest_ide_tag: bool = True) -> list:
+def compact_messages_for_llm(raw_msgs: list, provider: str = "", max_messages: Optional[int] = None, max_char_budget: Optional[int] = None, preserve_latest_ide_tag: bool = True, preserve_images: bool = True) -> list:
     """
     Structure-aware context window manager.
     - Never drops the active user request or recent conversation turns.
@@ -2531,9 +2586,16 @@ def compact_messages_for_llm(raw_msgs: list, provider: str = "", max_messages: O
 
     # 2. Prepare current turn: NEVER drop its HumanMessage; summarize old tool loops if long
     cur_human_raw = ""
+    cur_image_blocks = []
     cur_rest = cur_turn
     if cur_turn and getattr(cur_turn[0], "type", "") == "human":
-        raw_h = _msg_content_to_text(getattr(cur_turn[0], "content", ""))
+        raw_content = getattr(cur_turn[0], "content", "")
+        if isinstance(raw_content, list):
+            cur_image_blocks = [
+                p for p in raw_content
+                if isinstance(p, dict) and p.get("type") == "image_url" and p.get("image_url")
+            ]
+        raw_h = _msg_content_to_text(raw_content)
         ide_match = re.match(r'^(\[IDE:[^\]]*\])\s*', raw_h) if preserve_latest_ide_tag else None
         cleaned_h = clean_prompt_text(raw_h)
         if ide_match and cleaned_h:
@@ -2605,7 +2667,11 @@ def compact_messages_for_llm(raw_msgs: list, provider: str = "", max_messages: O
         if earlier_step_notes:
             digest = "\n".join(earlier_step_notes[-16:])
             body = f"{body}\n\n[Completed Earlier Steps in Current Turn]:\n{digest}"
-        return HumanMessage(content=body) if (cur_human_raw or earlier_step_notes) else None
+        if not (cur_human_raw or earlier_step_notes or cur_image_blocks):
+            return None
+        if preserve_images and cur_image_blocks:
+            return HumanMessage(content=[{"type": "text", "text": body}] + cur_image_blocks)
+        return HumanMessage(content=body)
 
     def _assemble():
         flat_hist = []
@@ -2671,7 +2737,7 @@ def compact_messages_for_llm(raw_msgs: list, provider: str = "", max_messages: O
 def compact_messages_for_fallback(raw_msgs: list, provider: str = "", final_instruction: Optional[str] = None, max_char_budget: Optional[int] = None) -> list:
     """Convert conversation (including tool calls/outputs) into valid plain Human/AI turns without losing recent context."""
     from langchain_core.messages import HumanMessage, AIMessage
-    base = compact_messages_for_llm(raw_msgs, provider=provider, max_char_budget=max_char_budget, preserve_latest_ide_tag=False)
+    base = compact_messages_for_llm(raw_msgs, provider=provider, max_char_budget=max_char_budget, preserve_latest_ide_tag=False, preserve_images=False)
     plain = []
     tool_cap = 350 if provider == "groq" else 1200
     for m in base:
@@ -3059,6 +3125,7 @@ def prune_memory_tree(db_path: str, max_threads: int = 40, max_milestones_per_th
         return {"status": "error", "error": str(e)}
 
 def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, workspace, thread_id, enable_tools=True, active_skill=None, skill_state=None, team_config_file=None, checkpoint_id=None, parent_thread=None, no_editor_automation=False, disable_tools=False):
+    prompt, initial_image_blocks = _prepare_multimodal_prompt(prompt, provider, model_name)
     enable_core_tools = not disable_tools
     enable_mcp = bool(enable_tools and not read_only and enable_core_tools)
     async def _run_agent_async():
@@ -4042,7 +4109,7 @@ HOW TO ACT:
 
             except Exception as e:
                 err_str = str(e).lower()
-                if any(k in err_str for k in ["tool calling", "tools", "invalid_request", "400", "413", "too large", "tpm", "rate_limit_exceeded"]):
+                if any(k in err_str for k in ["tool calling", "tools", "invalid_request", "400", "413", "too large", "tpm", "rate_limit_exceeded", "image_url", "image", "multimodal", "vision"]):
                     sys.stderr.write(f"\n[DIAGNOSTIC] Tool schema rejected or TPM exceeded ({e}). Attempting core tools fallback.\n")
                     sys.stderr.flush()
                     
@@ -4473,7 +4540,8 @@ HOW TO ACT:
                 graph = graph_builder.compile(checkpointer=memory)
                 
                 try:
-                    inputs = {"messages": [HumanMessage(content=prompt)]}
+                    human_content = ([{"type": "text", "text": prompt}] + initial_image_blocks) if initial_image_blocks else prompt
+                    inputs = {"messages": [HumanMessage(content=human_content)]}
                     config_dict = {"thread_id": thread_id}
                     if checkpoint_id:
                         config_dict["checkpoint_id"] = checkpoint_id
