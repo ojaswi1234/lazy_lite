@@ -2277,9 +2277,17 @@ function AGView:new()
   self._attach_chip_del_rects = {}
   self._drop_flash_until = 0
   self._dnd_hover = nil
+  self._gen_img_rects = {}
+  self.hover_gen_img = nil
   self.tick = 0
   self.enable_tools = true
   self:_add_chat()
+  pcall(function()
+    local ig = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "image_generator.py"
+    if system.get_file_info(ig) then
+      process.start({ resolve_python_bin(), ig, "--gc" }, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
+    end
+  end)
   -- Model picker state (per-tool caches stored in self.tool_model_lists)
   self.tool_model_lists  = {}    -- map: tool_id → [{name,limited}]
   self.model_list        = {}    -- current tool's model list (for draw compat)
@@ -2954,7 +2962,7 @@ function AGView:submit(prompt, is_auto_continuation)
     self:state().has_session = true
     self:state().status = "idle"
     local tool_name = (tool and tool.name) or "Aether Engine"
-    local help_text = "Built-in commands:\n  `/help` - Show this message\n  `/reload` - Refresh MCP servers & skills from disk (zero pings)\n  `/reload test` - Run live stdio handshake test on all MCP servers\n  `/clear` - Clear chat history & active swarm\n  `/api` - Manage API Keys & MCP Tools\n  `/team clear` - Disband active swarm (keeps chat history)\n  `/usage` - Show model usage\n  `/resume` - Resume a past conversation\n  `/prune` - Prune dead branches & compact memory tree"
+    local help_text = "Built-in commands:\n  `/help` - Show this message\n  `/image <description>` - Generate an image preview (Approve to save / Reject / Redo)\n  `/reload` - Refresh MCP servers & skills from disk (zero pings)\n  `/reload test` - Run live stdio handshake test on all MCP servers\n  `/clear` - Clear chat history & active swarm\n  `/api` - Manage API Keys & MCP Tools\n  `/team clear` - Disband active swarm (keeps chat history)\n  `/usage` - Show model usage\n  `/resume` - Resume a past conversation\n  `/prune` - Prune dead branches & compact memory tree"
     core.add_thread(function()
       self:reload_tools_and_skills(true)
       local p = process.start({resolve_python_bin(), USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py", "--get-installed-skills"})
@@ -2987,6 +2995,15 @@ function AGView:submit(prompt, is_auto_continuation)
     end)
     return
   elseif prompt == "/clear" then
+    for _, s in ipairs(self:state().sessions or {}) do
+      for _, gc in ipairs(s.gen_images or {}) do
+        if gc.status == "pending" and gc.id then
+          gc.status = "rejected"
+          gc.rect_data = nil
+          pcall(process.start, { resolve_python_bin(), USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "image_generator.py", "--reject", tostring(gc.id) }, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
+        end
+      end
+    end
     self:state().sessions = {}
     self:state().has_session = false
     self:state().status = "idle"
@@ -2996,6 +3013,20 @@ function AGView:submit(prompt, is_auto_continuation)
     self.active_skill = nil
     os.remove(USERDIR .. PATHSEP .. "scripts/.team_config.json")
     core.redraw = true
+    return
+  elseif prompt:match("^/images?%s+(.+)$") or prompt:match("^/imagine%s+(.+)$") then
+    local desc = prompt:match("^/images?%s+(.+)$") or prompt:match("^/imagine%s+(.+)$")
+    desc = desc and desc:match("^%s*(.-)%s*$") or ""
+    if desc == "" then return end
+    local tab = self:state()
+    tab.has_session = true
+    self:_add_session("user", prompt)
+    local card = { id = "gen_" .. tostring(os.time()), prompt = desc, status = "loading", aspect_ratio = "1:1" }
+    local ai_sess = { role = "ai", text = "Generating image preview from description:\n> " .. desc, gen_images = { card } }
+    table.insert(tab.sessions, ai_sess)
+    tab.scroll_to_bottom = true
+    core.redraw = true
+    self:_run_image_gen_action(tab, ai_sess, card, "generate")
     return
   elseif prompt == "/team clear" then
     os.remove(USERDIR .. PATHSEP .. "scripts/.team_config.json")
@@ -3686,9 +3717,207 @@ function AGView:toggle_voice()
   end
 end
 
+-- ── Ephemeral Generated Image Card Helpers ────────────────────────────────────
+local function load_gen_image_rects(card)
+  if not card or card.rect_data or not card.rects_path then return end
+  if not system.get_file_info(card.rects_path) then return end
+  local ok, data = pcall(dofile, card.rects_path)
+  if ok and type(data) == "table" and data.rects then
+    card.rect_data = data
+  end
+end
+
+local function compute_gen_images_h(sess, msg_w, msg_pad)
+  local list = sess and sess.gen_images
+  if not list or #list == 0 then return 0 end
+  local lh = style.font:get_height() + 2 * SCALE
+  local inner_w = math.max(80 * SCALE, msg_w - 2 * msg_pad)
+  local total = 6 * SCALE
+  for _, card in ipairs(list) do
+    if card.status == "pending" then
+      load_gen_image_rects(card)
+      local pw, ph = 200 * SCALE, 150 * SCALE
+      if type(card.rect_data) == "table" and card.rect_data.w and card.rect_data.h then
+        local avail_w = math.min(inner_w - 12 * SCALE, 260 * SCALE)
+        local sc = math.min(avail_w / math.max(1, card.rect_data.w), (200 * SCALE) / math.max(1, card.rect_data.h))
+        pw = math.floor(card.rect_data.w * sc)
+        ph = math.floor(card.rect_data.h * sc)
+      end
+      card._render_w = pw
+      card._render_h = ph
+      total = total + 8 * SCALE + ph + 8 * SCALE + lh + 6 * SCALE + 26 * SCALE + 10 * SCALE
+    elseif card.status == "loading" then
+      total = total + lh + 20 * SCALE + 6 * SCALE
+    elseif card.status == "error" then
+      total = total + lh * 2 + 34 * SCALE + 6 * SCALE
+    else
+      total = total + lh + 16 * SCALE + 6 * SCALE
+    end
+  end
+  return total
+end
+
+function AGView:_run_image_gen_action(tab, sess, card, mode)
+  if not card then return end
+  local gen_script = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "image_generator.py"
+  local py_bin = resolve_python_bin()
+
+  if mode == "reject" then
+    local old_id = card.id
+    card.status = "rejected"
+    card.rect_data = nil
+    card.rects_path = nil
+    if sess then sess._raw_content_h = nil end
+    if old_id and old_id ~= "" then
+      pcall(process.start, { py_bin, gen_script, "--reject", tostring(old_id) }, {
+        stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+      })
+    end
+    core.redraw = true
+    return
+  end
+
+  local argv
+  if mode == "accept" then
+    local dest_dir = core.project_dir
+    if not dest_dir or dest_dir == "" then
+      local av = core.active_view
+      local fpath = av and av.doc and (av.doc.abs_filename or av.doc.filename)
+      if fpath then dest_dir = fpath:match("^(.*)[/\\][^/\\]+$") end
+    end
+    if not dest_dir or dest_dir == "" then
+      dest_dir = os.getenv("USERPROFILE") or os.getenv("HOME") or USERDIR
+    end
+    card._busy = true
+    argv = { py_bin, gen_script, "--accept", tostring(card.id), "--dest-dir", dest_dir }
+  elseif mode == "redo" then
+    local old_id = card.id
+    local orig_prompt = card.prompt or ""
+    card.status = "loading"
+    card.error = nil
+    card.rect_data = nil
+    card.rects_path = nil
+    card._busy = true
+    if sess then sess._raw_content_h = nil end
+    argv = { py_bin, gen_script, "--redo", tostring(old_id), "--prompt", orig_prompt }
+    if card.aspect_ratio and card.aspect_ratio ~= "" then
+      table.insert(argv, "--aspect")
+      table.insert(argv, tostring(card.aspect_ratio))
+    end
+  else
+    card.status = "loading"
+    card.error = nil
+    card.rect_data = nil
+    card.rects_path = nil
+    card._busy = true
+    if sess then sess._raw_content_h = nil end
+    argv = { py_bin, gen_script, "--prompt", tostring(card.prompt or "") }
+    if card.aspect_ratio and card.aspect_ratio ~= "" then
+      table.insert(argv, "--aspect")
+      table.insert(argv, tostring(card.aspect_ratio))
+    end
+  end
+
+  local p, err = process.start(argv, {
+    stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE
+  })
+  if not p then
+    card._busy = false
+    card.status = (mode == "accept") and "pending" or "error"
+    card.error = "Failed to launch image generator: " .. tostring(err)
+    core.redraw = true
+    return
+  end
+
+  core.add_thread(function()
+    local out_buf, err_buf = "", ""
+    while p:running() do
+      local c = p:read_stdout(4096); if c and #c > 0 then out_buf = out_buf .. c end
+      local e = p:read_stderr(4096); if e and #e > 0 then err_buf = err_buf .. e end
+      coroutine.yield(0.08)
+    end
+    while true do local c = p:read_stdout(4096); if not c or #c == 0 then break end; out_buf = out_buf .. c end
+    while true do local e = p:read_stderr(4096); if not e or #e == 0 then break end; err_buf = err_buf .. e end
+
+    card._busy = false
+    local ok_j, json = pcall(require, "plugins.lsp.json")
+    local parsed = nil
+    if ok_j and json and json.decode then
+      local json_line = out_buf:match("({.*})") or out_buf
+      local dec_ok, res = pcall(json.decode, json_line)
+      if dec_ok and type(res) == "table" then parsed = res end
+    end
+
+    if mode == "accept" then
+      if parsed and parsed.ok then
+        card.status = "saved"
+        card.saved_path = parsed.saved_path
+        card.saved_filename = parsed.filename
+        card.rect_data = nil
+        card.rects_path = nil
+        core.log("[Aether] Approved & saved image to: " .. tostring(parsed.saved_path))
+      else
+        card.status = "pending"
+        core.log("[Aether] Save failed: " .. tostring((parsed and parsed.error) or err_buf))
+      end
+    else
+      if parsed and parsed.ok then
+        card.id = parsed.id
+        card.prompt = parsed.prompt or card.prompt
+        card.cache_path = parsed.cache_path
+        card.rects_path = parsed.rects_path
+        card.provider = parsed.provider
+        card.model = parsed.model
+        card.aspect_ratio = parsed.aspect_ratio or card.aspect_ratio
+        card.status = "pending"
+        card.error = nil
+        load_gen_image_rects(card)
+        if mode == "redo" then
+          core.log("[Aether] Previous image cache cleared; regenerated candidate ready.")
+        end
+      else
+        card.status = "error"
+        card.error = (parsed and parsed.error) or (err_buf ~= "" and err_buf) or "Image generation failed"
+      end
+    end
+    if sess then sess._raw_content_h = nil end
+    if tab then tab.scroll_to_bottom = true end
+    core.redraw = true
+  end)
+  core.redraw = true
+end
+
 -- ── Sanitize AI stdout stream (strips internal tags, tool markers & hallucinated scripts) ──
 local function sanitize_ai_output(out, tab)
   if not out or #out == 0 then return "" end
+  if tab then
+    if tab._img_card_partial and tab._img_card_partial ~= "" then
+      out = tab._img_card_partial .. out
+      tab._img_card_partial = nil
+    end
+    local partial_start = out:find("%[GENERATED_IMAGE_CARD:")
+    if partial_start then
+      local after = out:sub(partial_start)
+      if not after:find("%]") then
+        tab._img_card_partial = after
+        out = out:sub(1, partial_start - 1)
+      end
+    end
+    out = out:gsub("%[GENERATED_IMAGE_CARD:([^\r\n]+)%]\r?\n?", function(raw_json)
+      local clean_j = raw_json:gsub("%]%s*$", "")
+      local ok_j, json = pcall(require, "plugins.lsp.json")
+      if ok_j and json and json.decode then
+        local dec_ok, card = pcall(json.decode, clean_j)
+        if dec_ok and type(card) == "table" and card.id then
+          card.status = card.status or "pending"
+          load_gen_image_rects(card)
+          tab._pending_gen_images = tab._pending_gen_images or {}
+          table.insert(tab._pending_gen_images, card)
+        end
+      end
+      return ""
+    end)
+  end
   out = out:gsub("%[STATUS:([^\r\n]*%])\r?\n?", function(st_block)
     local st = st_block:match("^(.-)%]%s*$") or st_block:gsub("%]%s*$", "")
     if tab then tab.progress_status = st end
@@ -4156,6 +4385,19 @@ function AGView:update()
       if dirty and tab.sessions[#tab.sessions] and tab.sessions[#tab.sessions].role == "ai" then
         local last_s = tab.sessions[#tab.sessions]
         last_s.text = utf8_safe_sub(tab._ai_buf, 1, tab._ai_displayed_chars or 0)
+        if tab._pending_gen_images and #tab._pending_gen_images > 0 then
+          last_s.gen_images = last_s.gen_images or {}
+          local seen_g = {}
+          for _, ex in ipairs(last_s.gen_images) do if ex.id then seen_g[ex.id] = true end end
+          for _, nc in ipairs(tab._pending_gen_images) do
+            if nc.id and not seen_g[nc.id] then
+              seen_g[nc.id] = true
+              table.insert(last_s.gen_images, nc)
+            end
+          end
+          tab._pending_gen_images = nil
+          last_s._raw_content_h = nil
+        end
         local now_b = system.get_time()
         local finished = (tab.process == nil) and ((tab._ai_displayed_chars or 0) >= (tab._ai_buf and #tab._ai_buf or 0))
         if finished or not last_s._last_blk_inv or (now_b - last_s._last_blk_inv) >= 0.066 then
@@ -5173,6 +5415,7 @@ function AGView:draw()
   local pad   = 10 * SCALE
   local cur_y = y
   self._hitl_rects = {}
+  self._gen_img_rects = {}
 
   -- ── Full background ─────────────────────────────────────────────────────────
   renderer.draw_rect(x, y, w, h, P.bg)
@@ -6029,6 +6272,7 @@ function AGView:draw()
     if has_hitl and is_running_ai then
       msg_h = msg_h + 36 * SCALE
     end
+    msg_h = msg_h + compute_gen_images_h(sess, msg_w, msg_pad)
 
     -- Reserve vertical header band for role label badge (drawn solid after card so sticky label stays opaque above scrolled text)
     local badge_start_y = ty
@@ -6463,6 +6707,121 @@ function AGView:draw()
         renderer.draw_text(style.font, "No", no_x + math.floor((btn_w - style.font:get_width("No"))/2), btn_y + math.floor((btn_h - style.font:get_height())/2), P.fg)
       end
       line_y = line_y + btn_h + 12 * SCALE
+    end
+
+    if sess.gen_images and #sess.gen_images > 0 then
+      local box_x = x + pad + msg_pad
+      local box_w = math.max(80 * SCALE, msg_w - 2 * msg_pad)
+      local sf = style.font
+      local sf_h = sf:get_height()
+      line_y = line_y + 6 * SCALE
+      for g_idx, gcard in ipairs(sess.gen_images) do
+        if gcard.status == "pending" then
+          load_gen_image_rects(gcard)
+          local pw = gcard._render_w or 200 * SCALE
+          local ph = gcard._render_h or 150 * SCALE
+          local card_h = 8 * SCALE + ph + 8 * SCALE + sf_h + 6 * SCALE + 26 * SCALE
+          if line_y + card_h >= chat_top and line_y <= chat_bot then
+            renderer.draw_rect(box_x, line_y, box_w, card_h, P.bg_darker)
+            draw_rect_outline(box_x, line_y, box_w, card_h, P.border)
+            local img_x = box_x + math.floor((box_w - pw) / 2)
+            local img_y = line_y + 8 * SCALE
+            renderer.draw_rect(img_x - 1, img_y - 1, pw + 2, ph + 2, P.border)
+            if type(gcard.rect_data) == "table" and gcard.rect_data.rects then
+              local sx = pw / math.max(1, gcard.rect_data.w or 1)
+              local sy = ph / math.max(1, gcard.rect_data.h or 1)
+              local rh_px = math.max(1, math.ceil(sy))
+              for _, r in ipairs(gcard.rect_data.rects) do
+                local ry_px = math.floor(img_y + r[2] * sy)
+                if ry_px + rh_px >= chat_top and ry_px <= chat_bot then
+                  renderer.draw_rect(math.floor(img_x + r[1] * sx), ry_px, math.max(1, math.ceil(r[3] * sx)), rh_px, { r[4], r[5], r[6], 255 })
+                end
+              end
+            else
+              renderer.draw_text(sf, "Preview unavailable", img_x + 8 * SCALE, img_y + math.floor(ph / 2), P.fg_muted)
+            end
+            local cap_y = img_y + ph + 6 * SCALE
+            local cap = string.format("%s • %s (temp cache — choose action)", tostring(gcard.model or "Image"), truncate_text(sf, tostring(gcard.prompt or ""), math.max(60 * SCALE, box_w - 130 * SCALE)))
+            renderer.draw_text(sf, cap, box_x + 8 * SCALE, cap_y, P.fg_muted)
+            local by = cap_y + sf_h + 6 * SCALE
+            local bh = 22 * SCALE
+            local actions = {
+              { id = "accept", label = "Approve & Save", col = { 120, 225, 140, 255 }, bd = { 70, 175, 95, 255 } },
+              { id = "redo",   label = "Redo",           col = P.fg_accent,              bd = P.fg_accent },
+              { id = "reject", label = "Reject",         col = { 245, 115, 115, 255 }, bd = { 180, 75, 75, 255 } },
+            }
+            local bx = box_x + 8 * SCALE
+            for _, act in ipairs(actions) do
+              local bw = sf:get_width(act.label) + 16 * SCALE
+              if bx + bw <= box_x + box_w - 6 * SCALE then
+                local hit_id = tostring(_) .. "_" .. tostring(g_idx) .. "_" .. act.id
+                local is_hov = (self.hover_gen_img == hit_id)
+                renderer.draw_rect(bx, by, bw, bh, is_hov and P.bg_btn_hl or P.bg_btn)
+                draw_rect_outline(bx, by, bw, bh, act.bd)
+                renderer.draw_text(sf, act.label, bx + 8 * SCALE, by + math.floor((bh - sf_h) / 2), act.col)
+                if by + bh >= chat_top and by <= chat_bot then
+                  table.insert(self._gen_img_rects, { x = bx, y = by, w = bw, h = bh, id = hit_id, action = act.id, sess = sess, card = gcard })
+                end
+                bx = bx + bw + 8 * SCALE
+              end
+            end
+          end
+          line_y = line_y + card_h + 8 * SCALE
+        elseif gcard.status == "loading" then
+          local card_h = sf_h + 18 * SCALE
+          if line_y + card_h >= chat_top and line_y <= chat_bot then
+            renderer.draw_rect(box_x, line_y, box_w, card_h, P.bg_darker)
+            draw_rect_outline(box_x, line_y, box_w, card_h, P.fg_accent)
+            renderer.draw_text(sf, "Generating candidate image from description...", box_x + 8 * SCALE, line_y + math.floor((card_h - sf_h) / 2), P.fg_accent)
+          end
+          line_y = line_y + card_h + 6 * SCALE
+        elseif gcard.status == "saved" then
+          local card_h = sf_h + 14 * SCALE
+          if line_y + card_h >= chat_top and line_y <= chat_bot then
+            renderer.draw_rect(box_x, line_y, box_w, card_h, P.bg_darker)
+            draw_rect_outline(box_x, line_y, box_w, card_h, { 70, 175, 95, 255 })
+            local msg_s = "Saved to workspace: " .. tostring(gcard.saved_filename or gcard.saved_path or "image.png")
+            renderer.draw_text(sf, truncate_text(sf, msg_s, box_w - 70 * SCALE), box_x + 8 * SCALE, line_y + math.floor((card_h - sf_h) / 2), { 120, 225, 140, 255 })
+            if gcard.saved_path then
+              local ow = sf:get_width("Open") + 12 * SCALE
+              local ox = box_x + box_w - ow - 6 * SCALE
+              local oy = line_y + 2 * SCALE
+              local oh = card_h - 4 * SCALE
+              local hit_id = tostring(_) .. "_" .. tostring(g_idx) .. "_open"
+              renderer.draw_rect(ox, oy, ow, oh, (self.hover_gen_img == hit_id) and P.bg_btn_hl or P.bg_btn)
+              draw_rect_outline(ox, oy, ow, oh, P.border)
+              renderer.draw_text(sf, "Open", ox + 6 * SCALE, oy + math.floor((oh - sf_h) / 2), P.fg)
+              table.insert(self._gen_img_rects, { x = ox, y = oy, w = ow, h = oh, id = hit_id, action = "open", sess = sess, card = gcard })
+            end
+          end
+          line_y = line_y + card_h + 6 * SCALE
+        elseif gcard.status == "rejected" then
+          local card_h = sf_h + 10 * SCALE
+          if line_y + card_h >= chat_top and line_y <= chat_bot then
+            renderer.draw_rect(box_x, line_y, box_w, card_h, P.bg_darker)
+            draw_rect_outline(box_x, line_y, box_w, card_h, P.border)
+            renderer.draw_text(sf, "Declined — temporary image cache cleared silently.", box_x + 8 * SCALE, line_y + math.floor((card_h - sf_h) / 2), P.fg_muted)
+          end
+          line_y = line_y + card_h + 6 * SCALE
+        elseif gcard.status == "error" then
+          local card_h = sf_h * 2 + 28 * SCALE
+          if line_y + card_h >= chat_top and line_y <= chat_bot then
+            renderer.draw_rect(box_x, line_y, box_w, card_h, P.bg_darker)
+            draw_rect_outline(box_x, line_y, box_w, card_h, { 180, 75, 75, 255 })
+            renderer.draw_text(sf, truncate_text(sf, "Image Error: " .. tostring(gcard.error or "failed"), box_w - 16 * SCALE), box_x + 8 * SCALE, line_y + 6 * SCALE, { 245, 115, 115, 255 })
+            local rw = sf:get_width("Retry") + 14 * SCALE
+            local rx = box_x + 8 * SCALE
+            local ry = line_y + sf_h + 10 * SCALE
+            local rh = 20 * SCALE
+            local hit_id = tostring(_) .. "_" .. tostring(g_idx) .. "_retry"
+            renderer.draw_rect(rx, ry, rw, rh, (self.hover_gen_img == hit_id) and P.bg_btn_hl or P.bg_btn)
+            draw_rect_outline(rx, ry, rw, rh, P.fg_accent)
+            renderer.draw_text(sf, "Retry", rx + 7 * SCALE, ry + math.floor((rh - sf_h) / 2), P.fg_accent)
+            table.insert(self._gen_img_rects, { x = rx, y = ry, w = rw, h = rh, id = hit_id, action = "retry", sess = sess, card = gcard })
+          end
+          line_y = line_y + card_h + 6 * SCALE
+        end
+      end
     end
 
     -- Save bounds for hover/click detection
@@ -7808,6 +8167,7 @@ function AGView:on_mouse_moved(mx, my, ...)
   self.hover_model_btn = false
   self.hover_model_idx = nil
   self.hover_hitl = nil
+  self.hover_gen_img = nil
   self._tool_hdr_rect_hov = false
   self.hover_tool_idx = nil
   self.hover_hist_btn = false
@@ -8302,6 +8662,16 @@ function AGView:on_mouse_moved(mx, my, ...)
         end
       end
     end
+
+    if self._gen_img_rects then
+      for _, r in ipairs(self._gen_img_rects) do
+        if ag_point_in(r, mx, my) then
+          self.hover_gen_img = r.id
+          any_hand = true
+          break
+        end
+      end
+    end
   end
 
   if ag_point_in(self._ed_auto_rect, mx, my) then self.hover_ed_auto_btn = true; any_hand = true end
@@ -8346,7 +8716,7 @@ function AGView:on_mouse_moved(mx, my, ...)
                   .. tostring(self.hover_attach_chip_idx) .. tostring(self.hover_attach_chip_del_idx)
                   .. tostring(self.hover_hist_node) .. tostring(self.hover_hist_action) .. tostring(self.hover_hist_btn) .. tostring(self.hover_prune_btn)
                   .. tostring(self.hover_model_btn) .. tostring(self.hover_model_idx)
-                  .. tostring(self.hover_copy_idx) .. tostring(self.hover_insert_idx) .. tostring(self.hover_starter_idx) .. tostring(self.hover_hitl)
+                  .. tostring(self.hover_copy_idx) .. tostring(self.hover_insert_idx) .. tostring(self.hover_starter_idx) .. tostring(self.hover_hitl) .. tostring(self.hover_gen_img)
                   .. tostring(self.hover_link_url)
                   .. tostring(self.hover_ed_auto_btn) .. tostring(self.hover_auto_btn) .. tostring(self.hover_ro_btn) .. tostring(self.hover_voice_btn)
                   .. tostring(self.hover_queue_run_idx) .. tostring(self.hover_queue_del_idx) .. tostring(self.hover_tool_idx) .. tostring(self._tool_hdr_rect_hov)
@@ -10562,6 +10932,23 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
   -- Scrolled chat body items (gated inside _chat_clip_rect)
   local in_chat = (not self._chat_clip_rect) or ag_point_in(self._chat_clip_rect, mx, my)
   if in_chat then
+    if self._gen_img_rects then
+      for _, r in ipairs(self._gen_img_rects) do
+        if ag_point_in(r, mx, my) then
+          if r.card and not r.card._busy then
+            if r.action == "open" and r.card.saved_path then
+              core.root_view:open_doc(core.open_doc(r.card.saved_path))
+            elseif r.action == "retry" then
+              self:_run_image_gen_action(self:state(), r.sess, r.card, "generate")
+            else
+              self:_run_image_gen_action(self:state(), r.sess, r.card, r.action)
+            end
+          end
+          return true
+        end
+      end
+    end
+
     if self._hitl_rects and self:state().status == "running" then
       for _, r in ipairs(self._hitl_rects) do
         if ag_point_in(r, mx, my) then

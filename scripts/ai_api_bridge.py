@@ -3239,6 +3239,10 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
             filepath: str = Field(..., description="The path to the file to create or overwrite (absolute path or relative to workspace).")
             content: str = Field(..., description="The complete, functional file content to write.")
 
+        class GenerateImageInput(BaseModel):
+            prompt: str = Field(..., description="Detailed visual description of the image to generate.")
+            aspect_ratio: Optional[str] = Field(default="1:1", description="Aspect ratio: '1:1', '16:9', '9:16', '4:3', or '3:4'.")
+
         class WebSearchInput(BaseModel):
             query: str = Field(..., description="The search query terms to look up on the web.")
 
@@ -3588,11 +3592,29 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
             except Exception as e:
                 return f"Web search error: {str(e)}"
             return "No results found."
-                
+
+        @tool(args_schema=GenerateImageInput)
+        def generate_image(prompt: str, aspect_ratio: Optional[str] = "1:1") -> str:
+            """Generates an image into temporary preview cache for user Approve / Reject / Redo review in the AI Sidebar (never saved directly to workspace)."""
+            print("\n[STATUS:Generating image preview]", flush=True)
+            try:
+                from image_generator import generate_pending_image
+                res = generate_pending_image(prompt=prompt, aspect_ratio=aspect_ratio or "1:1", provider="auto")
+            except Exception as e:
+                return f"Image generation error: {e}"
+            if not res.get("ok"):
+                return f"Image generation failed: {res.get('error', 'Unknown error')}"
+            print(f"\n[GENERATED_IMAGE_CARD:{json.dumps(res)}]\n", flush=True)
+            return (
+                f"Generated temporary preview image (id={res.get('id')}, model={res.get('model')}). "
+                "The image is shown in the AI Sidebar viewer for the user to Approve (save to workspace folder), "
+                "Reject (delete cache), or Redo."
+            )
+
         if no_editor_automation:
-            core_tools = [list_dir, read_file, web_search] if read_only else [list_dir, local_shell, read_file, write_file, web_search]
+            core_tools = [list_dir, read_file, web_search, generate_image] if read_only else [list_dir, local_shell, read_file, write_file, web_search, generate_image]
         else:
-            core_tools = [list_dir, read_file, web_search, litexl_pulse, litexl_do, litexl_discover] if read_only else [list_dir, local_shell, read_file, write_file, web_search, litexl_pulse, litexl_do, litexl_discover]
+            core_tools = [list_dir, read_file, web_search, generate_image, litexl_pulse, litexl_do, litexl_discover] if read_only else [list_dir, local_shell, read_file, write_file, web_search, generate_image, litexl_pulse, litexl_do, litexl_discover]
         tools = list(core_tools)
         mcp_tools = []
 
