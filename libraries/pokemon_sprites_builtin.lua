@@ -370,11 +370,74 @@ M.STARTERS = {
 -- Indexed order for random/preset spawning
 M.DEFAULT_ROSTER = { "pikachu", "mudkip", "charmander", "eevee", "bulbasaur", "squirtle", "gengar" }
 
+-- Known elemental types for fast offline trait assignment across iconic species
+M.SPECIES_TYPES = {
+  pikachu    = { "electric" }, raichu = { "electric" }, jolteon = { "electric" }, shinx = { "electric" },
+  charmander = { "fire" }, charmeleon = { "fire" }, charizard = { "fire", "flying" },
+  vulpix     = { "fire" }, ninetales = { "fire" }, flareon = { "fire" }, growlithe = { "fire" },
+  arcanine   = { "fire" }, cyndaquil = { "fire" }, torchic = { "fire" }, chimchar = { "fire" },
+  tepig      = { "fire" }, fuecoco = { "fire" }, chandelure = { "ghost", "fire" },
+  bulbasaur  = { "grass", "poison" }, ivysaur = { "grass", "poison" }, venusaur = { "grass", "poison" },
+  chikorita  = { "grass" }, treecko = { "grass" }, turtwig = { "grass" }, snivy = { "grass" },
+  rowlet     = { "grass", "flying" }, sprigatito = { "grass" }, scyther = { "bug", "flying" },
+  squirtle   = { "water" }, wartortle = { "water" }, blastoise = { "water" }, mudkip = { "water" },
+  totodile   = { "water" }, piplup = { "water" }, oshawott = { "water" }, froakie = { "water" },
+  greninja   = { "water", "dark" }, vaporeon = { "water" }, lapras = { "water", "ice" },
+  gyarados   = { "water", "flying" }, quaxly = { "water" },
+  gengar     = { "ghost", "poison" }, gastly = { "ghost", "poison" }, haunter = { "ghost", "poison" },
+  mimikyu    = { "ghost", "fairy" }, dragapult = { "dragon", "ghost" }, sableye = { "dark", "ghost" },
+  mew        = { "psychic" }, mewtwo = { "psychic" }, alakazam = { "psychic" }, abra = { "psychic" },
+  espeon     = { "psychic" }, gardevoir = { "psychic", "fairy" }, lugia = { "psychic", "flying" },
+  metagross  = { "steel", "psychic" }, latias = { "dragon", "psychic" }, latios = { "dragon", "psychic" },
+  eevee      = { "normal" }, snorlax = { "normal" }, ditto = { "normal" }, togepi = { "fairy" },
+  sylveon    = { "fairy" }, tinkaton = { "fairy", "steel" },
+  lucario    = { "fighting", "steel" }, riolu = { "fighting" }, scizor = { "bug", "steel" },
+  machamp    = { "fighting" }, rayquaza = { "dragon", "flying" }, dragonite = { "dragon", "flying" },
+  garchomp   = { "dragon", "ground" }, hydreigon = { "dark", "dragon" }, tyranitar = { "rock", "dark" },
+  umbreon    = { "dark" }, absol = { "dark" }, darkrai = { "dark" }, zoroark = { "dark" },
+  ["25"] = { "electric" }, ["4"] = { "fire" }, ["1"] = { "grass", "poison" },
+  ["7"]  = { "water" }, ["133"] = { "normal" }, ["94"] = { "ghost", "poison" },
+  ["258"] = { "water" }, ["151"] = { "psychic" }, ["150"] = { "psychic" }, ["249"] = { "psychic", "flying" },
+  ["282"] = { "psychic", "fairy" }, ["384"] = { "dragon", "flying" }, ["448"] = { "fighting", "steel" },
+}
+
+local FLOATER_SPECIES = {
+  gastly = true, haunter = true, gengar = true, mew = true, mewtwo = true,
+  lugia = true, rayquaza = true, dragonite = true, latias = true, latios = true,
+  chandelure = true, darkrai = true, butterfree = true, hydreigon = true, dragapult = true,
+}
+
+local HOPPER_SPECIES = {
+  pikachu = true, mudkip = true, torchic = true, froakie = true, scorbunny = true,
+  togepi = true, mimikyu = true, shinx = true, sprigatito = true, eevee = true,
+}
+
+function M.infer_types(query, spr)
+  if spr and type(spr.types) == "table" and #spr.types > 0 then
+    return spr.types
+  end
+  local q = tostring(query or ""):lower():gsub("^%s*(.-)%s*$", "%1")
+  if M.SPECIES_TYPES[q] then return M.SPECIES_TYPES[q] end
+  if spr and spr.id and M.SPECIES_TYPES[tostring(spr.id)] then
+    return M.SPECIES_TYPES[tostring(spr.id)]
+  end
+  return { "normal" }
+end
+
+function M.infer_move_style(query, types)
+  local q = tostring(query or ""):lower()
+  if FLOATER_SPECIES[q] then return "float" end
+  if HOPPER_SPECIES[q] then return "hop" end
+  for _, t in ipairs(types or {}) do
+    if t == "ghost" or t == "psychic" then return "float" end
+  end
+  return "walk"
+end
+
 function M.get(query)
   if type(query) ~= "string" and type(query) ~= "number" then return M.STARTERS.pikachu end
   local q = tostring(query):lower():gsub("^%s*(.-)%s*$", "%1")
   if M.STARTERS[q] then return M.STARTERS[q] end
-  -- Map Dex IDs of starters too
   for _, spr in pairs(M.STARTERS) do
     if tostring(spr.id) == q then return spr end
   end

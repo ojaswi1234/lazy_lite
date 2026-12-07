@@ -80,6 +80,7 @@ def resolve_pokemon(query: str, shiny: bool):
     slug = query.strip().lower().replace(" ", "-")
     dex_id = int(slug) if slug.isdigit() else POPULAR_IDS.get(slug)
     display_name = slug.capitalize()
+    types = []
 
     urls = []
     if dex_id is not None:
@@ -93,13 +94,14 @@ def resolve_pokemon(query: str, shiny: bool):
             if v == dex_id:
                 display_name = k.capitalize()
                 break
-        return dex_id, display_name, urls
+        return dex_id, display_name, urls, types
 
     # Fallback: query PokéAPI REST v2 for any Pokemon name across Gen 1-9
     api_raw = fetch_bytes(f"{POKEAPI_BASE}/{slug}", timeout=8.0)
     data = json.loads(api_raw.decode("utf-8"))
     dex_id = int(data["id"])
     display_name = str(data.get("name", slug)).replace("-", " ").title()
+    types = [t["type"]["name"] for t in (data.get("types") or []) if t.get("type", {}).get("name")]
     sprites = data.get("sprites", {}) or {}
     anim = (
         sprites.get("versions", {})
@@ -111,7 +113,7 @@ def resolve_pokemon(query: str, shiny: bool):
     for candidate in (anim.get(key), anim.get("front_default"), sprites.get(key), sprites.get("front_default")):
         if candidate:
             urls.extend(mirror_url(candidate))
-    return dex_id, display_name, urls
+    return dex_id, display_name, urls, types
 
 
 def _maximal_rects_2d(grid, w: int, h: int):
@@ -212,9 +214,10 @@ def extract_frames(img_bytes: bytes, max_size: int, max_frames: int, max_colors:
     return out_w, out_h, rle_frames
 
 
-def write_lua_sprite(out_path: str, dex_id: int, name: str, shiny: bool, w: int, h: int, frames):
+def write_lua_sprite(out_path: str, dex_id: int, name: str, shiny: bool, w: int, h: int, frames, types=None):
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tmp_path = out_path + ".tmp"
+    types_lua = ", ".join(json.dumps(t) for t in (types or []))
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(
             f"return {{\n"
@@ -222,6 +225,7 @@ def write_lua_sprite(out_path: str, dex_id: int, name: str, shiny: bool, w: int,
             f"  id = {dex_id},\n"
             f"  name = {json.dumps(name)},\n"
             f"  shiny = {'true' if shiny else 'false'},\n"
+            f"  types = {{{types_lua}}},\n"
             f"  w = {w},\n"
             f"  h = {h},\n"
             f"  frames = {{\n"
@@ -246,7 +250,7 @@ def main():
     args = parser.parse_args()
 
     try:
-        dex_id, name, urls = resolve_pokemon(args.query, args.shiny)
+        dex_id, name, urls, types = resolve_pokemon(args.query, args.shiny)
         raw_bytes = None
         last_err = None
         for u in urls:
@@ -260,8 +264,8 @@ def main():
             raise RuntimeError(last_err or "All sprite URLs failed")
 
         w, h, frames = extract_frames(raw_bytes, args.max_size, args.max_frames, args.max_colors)
-        write_lua_sprite(args.out_lua, dex_id, name, args.shiny, w, h, frames)
-        print(json.dumps({"ok": True, "id": dex_id, "name": name, "w": w, "h": h, "frames": len(frames)}))
+        write_lua_sprite(args.out_lua, dex_id, name, args.shiny, w, h, frames, types=types)
+        print(json.dumps({"ok": True, "id": dex_id, "name": name, "types": types, "w": w, "h": h, "frames": len(frames)}))
     except Exception as exc:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_lua)), exist_ok=True)
         with open(args.out_lua, "w", encoding="utf-8") as f:
