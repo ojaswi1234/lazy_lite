@@ -7,12 +7,12 @@ local M = {}
 
 local _TRUNC_CACHE = setmetatable({}, { __mode = "k" })
 
---- Exponential dt-independent smoothing step; snaps within 0.25px so idle redraws stop.
-function M.lerp(cur, target, dt, speed)
+--- Exponential dt-independent smoothing step; snaps within snap_eps (default 0.25) so idle redraws stop.
+function M.lerp(cur, target, dt, speed, snap_eps)
   if cur == nil then return target or 0 end
   if target == nil then return cur end
   local diff = target - cur
-  if math.abs(diff) <= 0.25 then
+  if math.abs(diff) <= (snap_eps or 0.25) then
     return target, false
   end
   local clamped_dt = math.min(math.max(dt or 0.016, 0.001), 0.05)

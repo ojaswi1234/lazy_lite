@@ -11,7 +11,7 @@ local MAX_EDITOR_SPLITS = 4
 local function is_editor_node(node)
   if not node or node.type ~= "leaf" or not node.views then return false end
   for _, v in ipairs(node.views) do
-    if v:is(DocView) then return true end
+    if v:is(DocView) or v.is_markdown_view then return true end
   end
   return false
 end
@@ -24,9 +24,28 @@ local function count_editor_leaves(root)
   return count_editor_leaves(root.a) + count_editor_leaves(root.b)
 end
 
--- ── Cache real size in update() ────────────────────────────────────────────
--- Node:update() runs every frame with true layout dimensions, before any hook
--- (like close_all_tabs) can spoof self.size.x. It is the only safe place.
+local function get_node_tab_height(node)
+  if node and node.get_tab_height then
+    local h = node:get_tab_height()
+    if h then return h end
+  end
+  if node and node.get_tab_rect then
+    local _, _, _, h = node:get_tab_rect(1)
+    if h and h > 0 then return h end
+  end
+  return style.tab_height or (style.font:get_height() + (style.padding.y * 2))
+end
+
+-- ── Track current layout width without 1-frame drag lag ────────────────────
+local old_update_layout = Node.update_layout
+function Node:update_layout(...)
+  local res = old_update_layout(self, ...)
+  if self.type == "leaf" and is_editor_node(self) then
+    self._real_size_x = self.size.x
+  end
+  return res
+end
+
 local old_update = Node.update
 function Node:update(...)
   if self.type == "leaf" and is_editor_node(self) then
@@ -103,10 +122,11 @@ function Node:draw_tabs(...)
 
   if not is_editor_node(self) or self.size.x < 180 * SCALE then return end
 
-  local real_right = self.position.x + (self._real_size_x or self.size.x)
+  local real_w = self.size.x
+  local real_right = self.position.x + real_w
   local btn_w = 25 * SCALE
 
-  local th = style.tab_height or (style.font:get_height() + (style.padding.y * 2))
+  local th = get_node_tab_height(self)
 
   -- Detect split state and limit using built-in API
   local root = core.root_view.root_node
@@ -121,7 +141,13 @@ function Node:draw_tabs(...)
   local icon_font = style.icon_font
   local icon_y = by + math.floor((th - icon_font:get_height()) / 2)
 
-  core.push_clip_rect(self.position.x, by, real_right - self.position.x, th)
+  core.push_clip_rect(self.position.x, by, real_w, th)
+
+  -- Paint slot background + bottom hairline behind split buttons so resizing never leaves stale pixels
+  local idle_bg = (style.mossy and (style.tab_bar_background or style.mossy.activity_bg)) or style.background2
+  local ds = style.divider_size or 1
+  renderer.draw_rect(bx_right, by, btn_w * 2, th, idle_bg)
+  renderer.draw_rect(bx_right, by + th - ds, btn_w * 2, ds, style.divider)
 
   local hovered_right = (self.hovered_split == "right")
   local hovered_down  = (self.hovered_split == "down")
@@ -177,39 +203,37 @@ function Node:on_mouse_moved(x, y, ...)
     return old_on_mouse_moved(self, x, y, ...)
   end
 
-  local th = style.font:get_height() + (style.padding.y * 2)
-  if self.tab_height then th = self.tab_height end
+  local th = get_node_tab_height(self)
 
   local prev_hovered = self.hovered_split
   self.hovered_split = nil
   if y >= self.position.y and y <= self.position.y + th then
     local root = core.root_view.root_node
-    local real_right = self.position.x + (self._real_size_x or self.size.x)
+    local real_right = self.position.x + self.size.x
     local btn_w    = 25 * SCALE
     local bx_down  = real_right - btn_w
     local bx_right = real_right - 2 * btn_w
 
-    -- Check if this specific direction can be toggled (active → can close)
-    -- or if we are still under the limit (can open)
-    local parent = self:get_parent_node(root)
-    local is_split_right = parent and parent.type == "hsplit" and parent.a == self
-    local is_split_down  = parent and parent.type == "vsplit" and parent.a == self
-    local at_limit = count_editor_leaves(root) >= MAX_EDITOR_SPLITS
+    if x >= bx_right and x < bx_down + btn_w then
+      local parent = self:get_parent_node(root)
+      local is_split_right = parent and parent.type == "hsplit" and parent.a == self
+      local is_split_down  = parent and parent.type == "vsplit" and parent.a == self
+      local at_limit = count_editor_leaves(root) >= MAX_EDITOR_SPLITS
 
-    if x >= bx_down and x < bx_down + btn_w then
-      if is_split_down or not at_limit then
-        self.hovered_split = "down"
-        if prev_hovered ~= self.hovered_split then core.redraw = true end
-        core.request_cursor("hand")
-        return true
-      end
-    end
-    if x >= bx_right and x < bx_right + btn_w then
-      if is_split_right or not at_limit then
-        self.hovered_split = "right"
-        if prev_hovered ~= self.hovered_split then core.redraw = true end
-        core.request_cursor("hand")
-        return true
+      if x >= bx_down and x < bx_down + btn_w then
+        if is_split_down or not at_limit then
+          self.hovered_split = "down"
+          if prev_hovered ~= self.hovered_split then core.redraw = true end
+          core.request_cursor("hand")
+          return true
+        end
+      elseif x >= bx_right and x < bx_right + btn_w then
+        if is_split_right or not at_limit then
+          self.hovered_split = "right"
+          if prev_hovered ~= self.hovered_split then core.redraw = true end
+          core.request_cursor("hand")
+          return true
+        end
       end
     end
   end
@@ -222,11 +246,10 @@ local old_on_mouse_pressed = RootView.on_mouse_pressed
 function RootView:on_mouse_pressed(button, x, y, clicks)
   local node = self.root_node:get_child_overlapping_point(x, y)
   if node and is_editor_node(node) and node:should_show_tabs() and (node.size.x or 0) >= 180 * SCALE then
-    local th = style.font:get_height() + (style.padding.y * 2)
-    if node.tab_height then th = node.tab_height end
+    local th = get_node_tab_height(node)
     if y >= node.position.y and y <= node.position.y + th then
       local root = self.root_node
-      local real_right = node.position.x + (node._real_size_x or node.size.x)
+      local real_right = node.position.x + node.size.x
       local btn_w = 25 * SCALE
       local bx_down = real_right - btn_w
       local bx_right = real_right - 2 * btn_w

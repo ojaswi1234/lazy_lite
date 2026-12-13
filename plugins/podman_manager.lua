@@ -149,18 +149,23 @@ end
 
 function PodmanView:get_name() return self.name end
 
-local function scan_k8s_files(dir, pods, deployments, is_root)
+local function scan_k8s_files(dir, pods, deployments, is_root, state)
   local files = system.list_dir(dir)
   if not files then return end
+  state = state or { count = 0 }
   for _, f in ipairs(files) do
     if f:sub(1,1) == "." then goto continue end
+    state.count = state.count + 1
+    if state.count % 32 == 0 and coroutine.running() then
+      coroutine.yield(0)
+    end
     local path = dir .. PATHSEP .. f
     local info = system.get_file_info(path)
     if info and info.type == "dir" then
       if is_root and (f == "pods" or f == "deployments" or f == "k8s" or f == "kubernetes" or f == "manifests") then
-        scan_k8s_files(path, pods, deployments, false)
+        scan_k8s_files(path, pods, deployments, false, state)
       elseif not is_root then
-        scan_k8s_files(path, pods, deployments, false)
+        scan_k8s_files(path, pods, deployments, false, state)
       end
     elseif info and info.type == "file" and f:match("%.ya?ml$") then
       local file = io.open(path, "r")
@@ -189,21 +194,21 @@ function PodmanView:refresh_local_k8s()
     if s.id == "local_deployments" then deps_sec = s end
   end
   if not pods_sec or not deps_sec then return end
-  
+
   pods_sec.loading = true
   deps_sec.loading = true
   core.redraw = true
-  
+
   local proj_dir = core.project_dir or (core.project_directories and core.project_directories[1] and core.project_directories[1].name) or system.absolute_path(".") or ""
-  local pods, deployments = {}, {}
-  scan_k8s_files(proj_dir, pods, deployments, true)
-  
-  pods_sec.data = pods
-  deps_sec.data = deployments
-  
-  pods_sec.loading = false
-  deps_sec.loading = false
-  core.redraw = true
+  core.add_thread(function()
+    local pods, deployments = {}, {}
+    scan_k8s_files(proj_dir, pods, deployments, true)
+    pods_sec.data = pods
+    deps_sec.data = deployments
+    pods_sec.loading = false
+    deps_sec.loading = false
+    core.redraw = true
+  end)
 end
 
 function PodmanView:refresh_all()

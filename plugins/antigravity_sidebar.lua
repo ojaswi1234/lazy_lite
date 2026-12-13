@@ -43,6 +43,14 @@ local _C_GEN_ACC_FG   = { 120, 225, 140, 255 }
 local _C_GEN_ACC_BD   = { 70, 175, 95, 255 }
 local _C_GEN_REJ_FG   = { 245, 115, 115, 255 }
 local _C_GEN_REJ_BD   = { 180, 75, 75, 255 }
+local _C_CHIP_DIR_BG  = { 40, 62, 52, 235 }
+local _C_CHIP_IMG_BG  = { 38, 56, 74, 235 }
+local _C_CHIP_IMG_BD  = { 110, 210, 255, 255 }
+local _C_CHIP_IMG_FG  = { 150, 225, 255, 255 }
+local _C_CHIP_DEL_HV  = { 251, 73, 52, 255 }
+local _C_VOICE_PH     = { 224, 108, 117, 255 }
+local _C_BORDER_DIV   = { 128, 128, 128, 120 }
+local _C_TAB_PILL_BG  = { 142, 186, 43, 35 }
 local _COLOR_CACHE_28 = {200, 50, 50, 255}
 local _COLOR_CACHE_29 = { 0, 50, 150, 255 }
 local _COLOR_CACHE_30 = {84, 52, 20, 255}
@@ -355,19 +363,25 @@ local function resolve_python_bin()
   return _cached_py_bin
 end
 
--- Draw text handling math symbol & emoji segments with dedicated vector fonts.
--- Returns the final x position (same interface as renderer.draw_text).
-local function draw_text_emoji(font, text, tx, ty, col)
+-- Walk text handling math symbol & emoji segments with dedicated vector fonts.
+-- If col is nil, measures width without drawing; otherwise draws and returns final x.
+local function walk_text_emoji(font, text, tx, ty, col)
   if not text or text == "" then return tx end
   -- Fast path: pure ASCII needs no UTF-8 decoding, variation-selector stripping, or fallback lookup
   if not text:find("[\128-\255]") then
-    return renderer.draw_text(font, text, tx, ty, col)
+    if col then
+      return renderer.draw_text(font, text, tx, ty, col)
+    end
+    return tx + font:get_width(text)
   end
   local sz = font and (font.get_size and font:get_size() or font:get_height()) or 14
   local sf = get_symbol_font(sz)
   local ef = get_emoji_font(sz)
   if not sf and not ef then
-    return renderer.draw_text(font, text, tx, ty, col)
+    if col then
+      return renderer.draw_text(font, text, tx, ty, col)
+    end
+    return tx + font:get_width(text)
   end
   local i = 1
   local seg_start = 1
@@ -378,7 +392,11 @@ local function draw_text_emoji(font, text, tx, ty, col)
       -- Strip any rogue variation selectors or ZWJs
       chunk = chunk:gsub("\239\184[\128-\143]", ""):gsub("\226\128[\140-\141]", "")
       if chunk ~= "" then
-        cur_x = renderer.draw_text(font, chunk, cur_x, ty, col)
+        if col then
+          cur_x = renderer.draw_text(font, chunk, cur_x, ty, col)
+        else
+          cur_x = cur_x + font:get_width(chunk)
+        end
       end
     end
   end
@@ -391,7 +409,11 @@ local function draw_text_emoji(font, text, tx, ty, col)
       local clean_sym = sym_text:gsub("\239\184[\128-\143]", ""):gsub("\226\128[\140-\141]", "")
       if clean_sym ~= "" then
         local target_f = (kind == "symbol") and (sf or ef) or (ef or sf)
-        cur_x = renderer.draw_text(target_f, clean_sym, cur_x, ty, col)
+        if col then
+          cur_x = renderer.draw_text(target_f, clean_sym, cur_x, ty, col)
+        else
+          cur_x = cur_x + target_f:get_width(clean_sym)
+        end
       end
       seg_start = next_i
       i = next_i
@@ -401,6 +423,14 @@ local function draw_text_emoji(font, text, tx, ty, col)
   end
   flush_normal(#text + 1)
   return cur_x
+end
+
+local function draw_text_emoji(font, text, tx, ty, col)
+  return walk_text_emoji(font, text, tx, ty, col)
+end
+
+local function measure_text_emoji(font, text)
+  return walk_text_emoji(font, text, 0, 0, nil)
 end
 
 local function utf8_prev(text, i)
@@ -3566,9 +3596,13 @@ command.add(is_resume_picker, {
       local base_dir = (os.getenv("USERPROFILE") or os.getenv("HOME"))
       local brain_path = base_dir .. PATHSEP .. ".gemini/antigravity-cli/brain/" .. item.cid
       if PLATFORM == "Windows" then
-        os.execute('rmdir /S /Q "' .. brain_path:gsub("/", "\\") .. '"')
+        process.start({ "cmd.exe", "/c", "rmdir", "/S", "/Q", brain_path:gsub("/", "\\") }, {
+          stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+        })
       else
-        os.execute('rm -rf "' .. brain_path .. '"')
+        process.start({ "rm", "-rf", brain_path }, {
+          stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+        })
       end
         core.log("Deleted conversation: " .. item.text)
         if instance then
@@ -4070,7 +4104,7 @@ function AGView:update()
     local clamped = math.max(0, math.min(max_v or math.huge, target_val))
     local next_v, moved = ui_s.lerp(cur_val or 0, clamped, dt_u, 20)
     if moved then animating_scroll = true end
-    return next_v, clamped
+    return next_v, moved and clamped or nil
   end
   local st_cur = self:state()
   if st_cur then
@@ -4968,7 +5002,7 @@ function AGView:reload_tools_and_skills(quiet, on_all_tested)
   return { tools_count = tools_count, skills_count = skills_count }
 end
 
-function AGView:fetch_marketplace()
+function AGView:fetch_marketplace(force_refresh)
   if self._is_fetching then return end
   self._is_fetching = true
   self.marketplace_skills = "loading"
@@ -4997,6 +5031,9 @@ function AGView:fetch_marketplace()
          if self.market_source and self.market_source ~= "" then
            table.insert(cmd, "--source")
            table.insert(cmd, self.market_source)
+         end
+         if force_refresh then
+           table.insert(cmd, "--refresh")
          end
       end
       
@@ -5058,16 +5095,120 @@ function AGView:fetch_marketplace()
     end)
   end
 
+local function canon_repo_guard_key(raw)
+  local s = (raw or ""):match("^%s*(.-)%s*$"):lower()
+  s = s:gsub("^https?://github%.com/", ""):gsub("^git@github%.com:", ""):gsub("^github%.com/", ""):gsub("%.git$", "")
+  local owner, repo = s:match("^([^/]+)/([^/%?#]+)")
+  if owner and repo then return owner .. "/" .. repo end
+  return s
+end
+
 function AGView:add_custom_source_repo(repo_str)
-  if not repo_str or repo_str == "" then return end
+  if not repo_str then return end
+  local trimmed = repo_str:match("^%s*(.-)%s*$")
+  if trimmed == "" then return end
+
+  local is_remove = false
+  if trimmed:sub(1, 1) == "-" then
+    is_remove = true
+    trimmed = trimmed:sub(2):match("^%s*(.-)%s*$")
+  elseif trimmed:lower():sub(1, 7) == "remove:" then
+    is_remove = true
+    trimmed = trimmed:sub(8):match("^%s*(.-)%s*$")
+  end
+  if trimmed == "" then return end
+
+  local gkey = canon_repo_guard_key(trimmed)
+  self._repo_flipflop_guard = self._repo_flipflop_guard or {}
+  local now = system.get_time()
+  local prev = self._repo_flipflop_guard[gkey]
+  if prev and (prev.inflight or (now - (prev.ts or 0)) < 4.0) then
+    core.log("[Aether] Duplicate/flip-flop source action blocked for: " .. trimmed)
+    return
+  end
+  self._repo_flipflop_guard[gkey] = { inflight = true, ts = now, action = is_remove and "remove" or "add" }
+
   core.add_thread(function()
+    local ok_json, json = pcall(require, "plugins.lsp.json")
     local bridge = USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py"
-    local p = process.start({resolve_python_bin(), bridge, "--add-source-repo", repo_str})
+    local tmp_file = USERDIR .. PATHSEP .. "scripts/.src_tmp.json"
+    local flag = is_remove and "--remove-source-repo" or "--add-source-repo"
+    local p = process.start({resolve_python_bin(), bridge, flag, trimmed, "--out-file", tmp_file})
     if p then
       while p:running() do coroutine.yield(0.1) end
     end
-    core.log("[Aether] Added marketplace source: " .. repo_str)
-    self.market_source = "github"
+    self._repo_flipflop_guard[gkey] = { inflight = false, ts = system.get_time(), action = is_remove and "remove" or "add" }
+
+    local res = nil
+    local f = io.open(tmp_file, "r")
+    if f then
+      local raw = f:read("*a"); f:close()
+      if ok_json and raw and raw ~= "" then
+        local ok, d = pcall(json.decode, raw)
+        if ok and type(d) == "table" then res = d end
+      end
+    end
+
+    if res and res.success == false then
+      core.warn("%s", "[Aether] " .. tostring(res.error or res.message or "Failed updating marketplace source"))
+    else
+      core.log("[Aether] " .. tostring((res and res.message) or ("Updated marketplace source: " .. trimmed)))
+      if not is_remove then
+        self.market_source = "github"
+      end
+      self.market_page = 1
+      self.market_scroll_y = 0
+      self:fetch_marketplace()
+    end
+    core.redraw = true
+  end)
+end
+
+function AGView:resolve_github_skill_input(url)
+  if not url or url == "" then return end
+  local gkey = "skill:" .. canon_repo_guard_key(url)
+  self._repo_flipflop_guard = self._repo_flipflop_guard or {}
+  local now = system.get_time()
+  local prev = self._repo_flipflop_guard[gkey]
+  if prev and (prev.inflight or (now - (prev.ts or 0)) < 4.0) then
+    core.log("[Aether] Duplicate/flip-flop skill import blocked for: " .. url)
+    return
+  end
+  self._repo_flipflop_guard[gkey] = { inflight = true, ts = now, action = "add" }
+
+  core.log("[Aether] Inspecting GitHub repository for skills: " .. url)
+  core.add_thread(function()
+    local ok_json, json = pcall(require, "plugins.lsp.json")
+    local bridge = USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py"
+    local tmp_file = USERDIR .. PATHSEP .. "scripts/.gh_skill_tmp.json"
+    local p = process.start({resolve_python_bin(), bridge, "--resolve-github-skill", url, "--out-file", tmp_file})
+    if p then
+      while p:running() do coroutine.yield(0.1) end
+    end
+    self._repo_flipflop_guard[gkey] = { inflight = false, ts = system.get_time(), action = "add" }
+
+    local res = nil
+    local f = io.open(tmp_file, "r")
+    if f then
+      local raw = f:read("*a"); f:close()
+      if ok_json and raw and raw ~= "" then
+        local ok, d = pcall(json.decode, raw)
+        if ok and type(d) == "table" then res = d end
+      end
+    end
+
+    if not res or res.success == false then
+      core.warn("%s", "[Aether] " .. tostring((res and (res.message or res.error)) or ("Failed to fetch skills from " .. url)))
+      core.redraw = true
+      return
+    end
+
+    self:reload_tools_and_skills(true)
+    core.log("[Aether] " .. tostring(res.message or "GitHub skill import complete"))
+    if res.multi then
+      self.show_installed_skills = false
+      self.market_source = "github"
+    end
     self.market_page = 1
     self.market_scroll_y = 0
     self:fetch_marketplace()
@@ -5225,37 +5366,103 @@ function AGView:install_skill(skill_input)
       end
     end
   end
-  if not skill_obj then return end
+  if not skill_obj or not skill_obj.id then return end
+
+  local gkey = (self.show_tools_tab and "mcp:" or "skill:") .. tostring(skill_obj.id):lower()
+  self._repo_flipflop_guard = self._repo_flipflop_guard or {}
+  local now = system.get_time()
+  local prev = self._repo_flipflop_guard[gkey]
+  if prev and (prev.inflight or (now - (prev.ts or 0)) < 3.5) then
+    core.log("[Aether] Duplicate import skipped for: " .. tostring(skill_obj.id))
+    return
+  end
+  self._repo_flipflop_guard[gkey] = { inflight = true, ts = now, action = "install" }
+
+  local ok_json, json = pcall(require, "plugins.lsp.json")
+  if not ok_json then
+    self._repo_flipflop_guard[gkey] = { inflight = false, ts = now, action = "install" }
+    return
+  end
 
   if self.show_tools_tab then
-    -- For MCP tools: immediately register and open the Pre-Flight Configuration Wizard!
+    -- For MCP tools: pass full discovered object (command/args/env/known_keys or GitHub URL) cleanly
     core.add_thread(function()
       local bridge = USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py"
-      local p = process.start({resolve_python_bin(), bridge, "--install-tool", skill_obj.id})
-      if p then
-        while p:running() do coroutine.yield(0.1) end
-      end
-      self:reload_tools_and_skills(true)
-      core.log("[Aether] Registered " .. (skill_obj.title or skill_obj.id) .. " — launching Setup Wizard (no restart needed)...")
-      self:open_tool_config(skill_obj)
-      self:fetch_marketplace()
-      core.redraw = true
-    end)
-  else
-    local ok_json, json = pcall(require, "plugins.lsp.json")
-    if not ok_json then return end
-    core.add_thread(function()
-      local bridge = USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py"
-      local tmp_file = USERDIR .. PATHSEP .. "scripts/.tmp_skill.json"
+      local tmp_file = USERDIR .. PATHSEP .. "scripts/.tmp_tool.json"
+      local out_file = USERDIR .. PATHSEP .. "scripts/.tmp_tool_res.json"
       local f = io.open(tmp_file, "w")
       if f then
         f:write(json.encode(skill_obj))
         f:close()
       end
-      local p = process.start({resolve_python_bin(), bridge, "--install-skill", "FILE:" .. tmp_file})
-      while p:running() do coroutine.yield(0.1) end
+      local p = process.start({resolve_python_bin(), bridge, "--install-tool", "FILE:" .. tmp_file, "--out-file", out_file})
+      if p then
+        while p:running() do coroutine.yield(0.1) end
+      end
+      self._repo_flipflop_guard[gkey] = { inflight = false, ts = system.get_time(), action = "install" }
+
+      local res = nil
+      local rf = io.open(out_file, "r")
+      if rf then
+        local raw = rf:read("*a"); rf:close()
+        local ok_d, d = pcall(json.decode, raw)
+        if ok_d and type(d) == "table" then res = d end
+      end
+
+      if res and res.success == false then
+        core.warn("%s", "[Aether] " .. tostring(res.error or res.message or ("Failed installing MCP tool: " .. tostring(skill_obj.id))))
+        core.redraw = true
+        return
+      end
+
       self:reload_tools_and_skills(true)
-      core.log("Installed AI Skill: " .. (skill_obj.title or "Custom Skill") .. " — ready now via /" .. tostring(skill_obj.id or "") .. " (no restart needed).")
+      if res and res.multi then
+        core.log("[Aether] " .. tostring(res.message or ("Discovered multiple MCP servers in " .. tostring(res.repo))))
+        self.show_installed_skills = false
+        self.market_source = "github"
+        self.market_page = 1
+        self.market_scroll_y = 0
+        self:fetch_marketplace()
+      else
+        local resolved_obj = skill_obj
+        if res and res.id and res.id ~= skill_obj.id then
+          resolved_obj = { id = res.id, title = res.title or res.id, name = res.id }
+        end
+        core.log("[Aether] " .. tostring((res and res.message) or ("Registered " .. (resolved_obj.title or resolved_obj.id))) .. " — launching Setup Wizard...")
+        self:open_tool_config(resolved_obj)
+        self:fetch_marketplace()
+      end
+      core.redraw = true
+    end)
+  else
+    core.add_thread(function()
+      local bridge = USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py"
+      local tmp_file = USERDIR .. PATHSEP .. "scripts/.tmp_skill.json"
+      local out_file = USERDIR .. PATHSEP .. "scripts/.tmp_skill_res.json"
+      local f = io.open(tmp_file, "w")
+      if f then
+        f:write(json.encode(skill_obj))
+        f:close()
+      end
+      local p = process.start({resolve_python_bin(), bridge, "--install-skill", "FILE:" .. tmp_file, "--out-file", out_file})
+      if p then
+        while p:running() do coroutine.yield(0.1) end
+      end
+      self._repo_flipflop_guard[gkey] = { inflight = false, ts = system.get_time(), action = "install" }
+
+      local res = nil
+      local rf = io.open(out_file, "r")
+      if rf then
+        local raw = rf:read("*a"); rf:close()
+        local ok_d, d = pcall(json.decode, raw)
+        if ok_d and type(d) == "table" then res = d end
+      end
+
+      self:reload_tools_and_skills(true)
+      local final_id = (res and res.id) or skill_obj.id or ""
+      local files_n = (res and tonumber(res.files_count)) or 0
+      local bundle_note = files_n > 0 and string.format(" (%d files bundled)", files_n) or ""
+      core.log("Installed AI Skill: " .. ((res and res.title) or skill_obj.title or "Custom Skill") .. bundle_note .. " — ready now via /" .. tostring(final_id) .. " (no restart needed).")
       self:fetch_marketplace()
     end)
   end
@@ -5468,6 +5675,439 @@ function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, actio
   self._send_rect = { x = send_x, y = send_y, w = send_w, h = send_h }
 end
 
+function AGView:_is_shell_code_block(lang, code_text)
+  local l = (lang or ""):lower():match("^%s*(.-)%s*$")
+  local shell_langs = {
+    bash = true, sh = true, zsh = true, fish = true, shell = true,
+    console = true, terminal = true, powershell = true, ps1 = true,
+    pwsh = true, cmd = true, bat = true, dos = true,
+  }
+  if shell_langs[l] then return true end
+  if l ~= "" and l ~= "txt" and l ~= "text" and l ~= "plaintext" then
+    return false
+  end
+  if not code_text or code_text == "" then return false end
+  local checked = 0
+  for line in (code_text:gsub("\r\n", "\n") .. "\n"):gmatch("([^\n]*)\n") do
+    local s = line:match("^%s*(.-)%s*$")
+    if s ~= "" and not s:match("^#") and not s:match("^REM%s") then
+      checked = checked + 1
+      local is_cmd = s:match("^%$%s+") or s:match("^PS>%s+") or s:match("^>%s+")
+        or s:match("^(uv|pip|pip3|npm|npx|pnpm|yarn|bun|python|python3|pytest|git|docker|podman|terraform|cd|mkdir|curl|uvicorn|fastapi|django%-admin|alembic|cargo|go|ls|dir|cp|mv|rm|cat|echo|export|set)%s+")
+        or s:match("^(uv|pytest|git|docker|npm|npx|clear|cls)$")
+      if not is_cmd then return false end
+      if checked >= 12 then break end
+    end
+  end
+  return checked > 0
+end
+
+function AGView:_execute_code_in_terminal(cmd_text)
+  local norm = (cmd_text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  -- Join backslash / backtick line continuations
+  norm = norm:gsub("\\\n%s*", " "):gsub("`\n%s*", " ")
+  local cmds = {}
+  for line in (norm .. "\n"):gmatch("([^\n]*)\n") do
+    local s = line:match("^%s*(.-)%s*$")
+    s = s:gsub("^%$%s+", ""):gsub("^PS>%s+", ""):gsub("^>%s+", "")
+    if s ~= "" and not s:match("^#") and not s:match("^REM%s") then
+      table.insert(cmds, s)
+    end
+  end
+  if #cmds == 0 then
+    system.set_clipboard(cmd_text or "")
+    core.warn("%s", "[Aether] No executable shell commands found — copied block to clipboard.")
+    return false
+  end
+
+  command.perform("terminal:focus")
+  local ok_t, term_mod = pcall(require, "plugins.toggle_terminal")
+  local tv = ok_t and term_mod and term_mod.get_instance and term_mod.get_instance()
+  if not tv then
+    system.set_clipboard(table.concat(cmds, "\n"))
+    core.warn("%s", "[Aether] Integrated terminal unavailable — commands copied to clipboard.")
+    return false
+  end
+
+  core.add_thread(function()
+    -- Wait briefly if terminal shell process is spinning up
+    local tries = 0
+    local s = tv:state()
+    while tries < 10 and (not s or not s.proc or not s.proc:running()) do
+      coroutine.yield(0.06)
+      tries = tries + 1
+      s = tv:state()
+    end
+    if not s or not s.proc or not s.proc:running() then
+      if #cmds == 1 and tv.run then
+        tv:run(cmds[1])
+      else
+        system.set_clipboard(table.concat(cmds, "\n"))
+        core.warn("%s", "[Aether] Terminal shell process not running — commands copied to clipboard.")
+        return
+      end
+    else
+      for idx, c in ipairs(cmds) do
+        if tv._push then tv:_push("cmd", c) end
+        pcall(function() s.proc:write(c .. "\r") end)
+        if idx < #cmds then coroutine.yield(0.05) end
+      end
+    end
+    if tv.scroll_to_end then tv:scroll_to_end(s) end
+    core.redraw = true
+  end)
+
+  core.log("[Aether] Executing in Terminal: " .. cmds[1] .. (#cmds > 1 and string.format(" (+%d more)", #cmds - 1) or ""))
+  return true
+end
+
+function AGView:_apply_code_fix_to_file(raw_code, lang, sess_text, blk_idx)
+  local hint_file, hint_line = nil, nil
+
+  -- Slice preceding markdown context up to this code block to detect file:line references
+  if type(sess_text) == "string" and sess_text ~= "" then
+    local norm_s = sess_text:gsub("\r\n", "\n")
+    local needle = (raw_code or ""):gsub("\r\n", "\n"):match("^%s*(.-)%s*$")
+    local pre_ctx = norm_s
+    local match_pos = (needle ~= "" and norm_s:find(needle, 1, true)) or nil
+    if match_pos then
+      pre_ctx = norm_s:sub(math.max(1, match_pos - 600), math.max(1, match_pos - 1))
+    else
+      pre_ctx = norm_s:sub(math.max(1, #norm_s - 600))
+    end
+
+    for f, ln in pre_ctx:gmatch('File "([^"]+)", line (%d+)') do
+      hint_file, hint_line = f, tonumber(ln)
+    end
+    if not hint_file then
+      for f, ln in pre_ctx:gmatch("([%w%._/%\\:-]+%.%w+):(%d+)") do
+        if not f:match("^https?$") then
+          hint_file, hint_line = f, tonumber(ln)
+        end
+      end
+    end
+    if not hint_file then
+      for f in pre_ctx:gmatch("`([%w%._/%\\-]+%.%w+)`") do
+        hint_file = f
+      end
+    end
+  end
+
+  if not hint_file and type(raw_code) == "string" then
+    local first_line = raw_code:match("^([^\r\n]+)")
+    if first_line then
+      local cf, cln = first_line:match("^[#/;-]+%s*([%w%._/%\\-]+%.%w+):(%d+)")
+      if cf then
+        hint_file, hint_line = cf, tonumber(cln)
+      else
+        local cf2 = first_line:match("^[#/;-]+%s*([%w%._/%\\-]+%.%w+)%s*$")
+        if cf2 then hint_file = cf2 end
+      end
+    end
+  end
+
+  local function collect_doc_views(n, out)
+    if not n then return end
+    if n.type == "leaf" and n.views then
+      for _, v in ipairs(n.views) do
+        if v.doc and v ~= self and not (v.sessions and v.scroll_to_end) then
+          table.insert(out, v)
+        end
+      end
+    end
+    if n.a then collect_doc_views(n.a, out) end
+    if n.b then collect_doc_views(n.b, out) end
+  end
+
+  local doc_views = {}
+  if core.root_view and core.root_view.root_node then
+    collect_doc_views(core.root_view.root_node, doc_views)
+  end
+
+  local doc = nil
+  if hint_file then
+    local norm_hint = hint_file:gsub("\\", "/"):lower()
+    local base_hint = norm_hint:match("([^/]+)$") or norm_hint
+    for _, v in ipairs(doc_views) do
+      local df = (v.doc.abs_filename or v.doc.filename or ""):gsub("\\", "/"):lower()
+      if df:sub(-#norm_hint) == norm_hint or (df:match("([^/]+)$") or "") == base_hint then
+        doc = v.doc
+        break
+      end
+    end
+    if not doc then
+      local cand = hint_file
+      if not system.get_file_info(cand) and core.project_dir then
+        cand = core.project_dir .. PATHSEP .. hint_file:gsub("/", PATHSEP)
+      end
+      if cand and system.get_file_info(cand) then
+        local ok_open, opened = pcall(core.open_doc, cand)
+        if ok_open and opened then
+          core.root_view:open_doc(opened)
+          doc = opened
+        end
+      end
+    end
+  end
+
+  if not doc then
+    if core.active_view and core.active_view.doc then
+      doc = core.active_view.doc
+    elseif core.root_view and core.root_view.get_primary_node then
+      local pnode = core.root_view:get_primary_node()
+      if pnode and pnode.active_view and pnode.active_view.doc then
+        doc = pnode.active_view.doc
+      end
+    end
+    if not doc and #doc_views > 0 then
+      doc = doc_views[1].doc
+    end
+  end
+
+  if not doc then
+    system.set_clipboard(raw_code or "")
+    core.log("[Aether] No open file matched — snippet copied to clipboard.")
+    return false
+  end
+
+  local l_low = (lang or ""):lower()
+  if (l_low == "diff" or l_low == "patch") and type(raw_code) == "string" then
+    -- Apply contiguous -/+ block cleanly if context matches
+    local old_lines, new_lines = {}, {}
+    local start_hint = tonumber(raw_code:match("@@%s*%-(%d+)")) or 1
+    for line in (raw_code:gsub("\r\n", "\n") .. "\n"):gmatch("([^\n]*)\n") do
+      local pfx = line:sub(1, 1)
+      if pfx == "-" and line:sub(1, 3) ~= "---" then
+        table.insert(old_lines, line:sub(2))
+      elseif pfx == "+" and line:sub(1, 3) ~= "+++" then
+        table.insert(new_lines, line:sub(2))
+      elseif pfx == " " then
+        table.insert(old_lines, line:sub(2))
+        table.insert(new_lines, line:sub(2))
+      end
+    end
+    if #old_lines > 0 then
+      local match_at = nil
+      local max_start = math.max(1, #doc.lines - #old_lines + 1)
+      local best_dist = math.huge
+      for i = 1, max_start do
+        local ok_m = true
+        for j = 1, #old_lines do
+          local dl = (doc.lines[i + j - 1] or ""):gsub("\r?\n$", "")
+          if dl ~= old_lines[j] then ok_m = false; break end
+        end
+        if ok_m and math.abs(i - start_hint) < best_dist then
+          best_dist = math.abs(i - start_hint)
+          match_at = i
+        end
+      end
+      if match_at then
+        local end_line = match_at + #old_lines - 1
+        local end_col = #(doc.lines[end_line] or "")
+        doc:remove(match_at, 1, end_line, end_col)
+        local rep = table.concat(new_lines, "\n") .. "\n"
+        doc:insert(match_at, 1, rep)
+        doc:set_selection(match_at, 1, match_at, 1)
+        core.log(string.format("[Aether] Applied diff patch into %s (line %d).", doc.filename or "file", match_at))
+        core.redraw = true
+        return true
+      end
+    end
+    system.set_clipboard(raw_code)
+    core.warn("%s", "[Aether] Diff context did not match active file — copied patch to clipboard.")
+    return false
+  end
+
+  local line1, col1, line2, col2 = doc:get_selection(true)
+  local has_sel = (line1 ~= line2) or (col1 ~= col2)
+  if not has_sel and hint_line and hint_line >= 1 and hint_line <= #doc.lines then
+    line1, col1, line2, col2 = hint_line, 1, hint_line, 1
+    doc:set_selection(line1, col1, line2, col2)
+  end
+
+  if line1 ~= line2 or col1 ~= col2 then
+    doc:remove(line1, col1, line2, col2)
+  end
+  local text_to_ins = (raw_code or ""):gsub("\r\n", "\n")
+  doc:insert(line1, col1, text_to_ins)
+
+  -- Advance cursor to end of inserted text
+  local end_l, end_c = line1, col1
+  local nl_count = 0
+  local last_nl_pos = 0
+  for pos in text_to_ins:gmatch("()\n") do
+    nl_count = nl_count + 1
+    last_nl_pos = pos
+  end
+  if nl_count == 0 then
+    end_c = col1 + #text_to_ins
+  else
+    end_l = line1 + nl_count
+    end_c = (#text_to_ins - last_nl_pos) + 1
+  end
+  doc:set_selection(end_l, end_c, end_l, end_c)
+
+  local fname = (doc.filename or "document"):match("([^\\/]+)$") or "document"
+  core.log(string.format("[Aether] Applied fix into %s (line %d).", fname, line1))
+  core.redraw = true
+  return true
+end
+
+-- Draw the adaptive 1-or-2-row sidebar header and return updated cur_y.
+function AGView:_draw_header(x, cur_y, w, P)
+  local sf   = style.font
+  local fh2  = sf:get_height()   -- text height used for pills, badge, and status
+  local accent_w = 3 * SCALE
+  local ipad = accent_w + 9 * SCALE  -- left inner padding
+
+  if not config.ai_sidebar.detected_list then
+    config.ai_sidebar.detected_list = AI_TOOLS.get_detected(config.ai_sidebar.detected)
+  end
+  local det_list = config.ai_sidebar.detected_list or {}
+  local active_id = config.ai_sidebar.active_tool or "agy"
+  self._tool_picker_rects = {}
+
+  -- Measure status & guardrail badge widths BEFORE sizing the tool pills
+  local cur_elapsed = system.get_time() - (self:state()._chat_start_time or system.get_time())
+  local status_str = self:state().status == "running"
+    and string.format("%.1fs...", cur_elapsed)
+    or  self:state().status == "error" and "error"
+    or  "ready"
+  local acol = self:state().status == "running" and _COLOR_CACHE_19
+            or self:state().status == "error"   and _COLOR_CACHE_1
+            or _COLOR_CACHE_16
+  local scol = self:state().status == "running" and { acol[1], acol[2], acol[3], 210 }
+            or self:state().status == "error"   and P.dot_err
+            or P.fg_muted
+  local status_tw = sf:get_width(status_str)
+  local status_draw_x = x + w - status_tw - 8 * SCALE
+
+  local g_status = "🛡️ Safe"
+  local g_col = P.fg_muted
+  if core.guardrails then
+    if core.guardrails.circuit_tripped then
+      g_status = "⚠️ Tripped"
+      g_col = P.dot_err
+    elseif config.guardrails and config.guardrails.plugin_dev_mode then
+      g_status = "🛡️ Dev"
+      g_col = P.fg_accent
+    end
+  end
+  local g_w = measure_text_emoji(sf, g_status)
+  local g_gap = 10 * SCALE
+  local g_x = status_draw_x - g_w - g_gap
+
+  local seg_x = x + ipad
+  local seg_h = math.max(22 * SCALE, fh2 + 8 * SCALE)
+  local add_w = math.max(22 * SCALE, sf:get_width("+") + 14 * SCALE)
+  local add_gap = 5 * SCALE
+  local badge_clear_gap = 10 * SCALE
+
+  local max_visible_tools = 4
+  local num_segs = math.min(#det_list, max_visible_tools)
+  if num_segs == 0 then num_segs = 1 end
+
+  local min_seg_w = 34 * SCALE
+  local single_row_pills_avail = (g_x - badge_clear_gap) - seg_x - add_gap - add_w
+  local two_rows = (single_row_pills_avail < num_segs * min_seg_w)
+
+  local top_pad = 6 * SCALE
+  local row_gap = 6 * SCALE
+  local right_h_two = math.max(18 * SCALE, fh2 + 4 * SCALE)
+  local hdr_h = two_rows
+    and (top_pad + seg_h + row_gap + right_h_two + top_pad)
+    or  math.max(36 * SCALE, seg_h + 14 * SCALE)
+
+  renderer.draw_rect(x, cur_y, w, hdr_h, P.bg_darker)
+  renderer.draw_rect(x, cur_y + hdr_h - 1, w, 1, P.border)
+
+  -- Left status-colored accent strip
+  renderer.draw_rect(x, cur_y, accent_w, hdr_h, acol)
+
+  local row1_y = two_rows and (cur_y + top_pad) or (cur_y + math.floor((hdr_h - seg_h) / 2))
+  local row2_y = row1_y + seg_h + row_gap
+  local right_y = two_rows and row2_y or row1_y
+  local right_h = two_rows and right_h_two or seg_h
+
+  local pills_avail_w = two_rows
+    and math.max(40 * SCALE, (x + w - 8 * SCALE) - seg_x - add_gap - add_w)
+    or  single_row_pills_avail
+  local seg_w = math.max(26 * SCALE, math.min(58 * SCALE, math.floor(pills_avail_w / num_segs)))
+  local total_pill_w = num_segs * seg_w
+
+  local seg_y = row1_y
+  local max_pills_right = two_rows and (x + w - 8 * SCALE) or (g_x - badge_clear_gap)
+  local max_pills_w = math.max(10 * SCALE, max_pills_right - seg_x)
+
+  core.push_clip_rect(seg_x, seg_y, max_pills_w, seg_h + 2 * SCALE)
+  renderer.draw_rect(seg_x, seg_y, total_pill_w, seg_h, P.bg_input)
+  draw_rect_outline(seg_x, seg_y, total_pill_w, seg_h, P.border)
+
+  -- Draw segments (clamped strictly inside max_pills_right so pills/+ never overlap badge/status)
+  local clip_right = seg_x + max_pills_w
+  for i=1, num_segs do
+    local t = det_list[i] or { id="agy", name="Aether", short="AET" }
+    local sx = seg_x + (i-1) * seg_w
+    local is_sel = (t.id == active_id)
+    local is_hov = (self.hover_tool_idx == i)
+
+    if is_sel then
+      renderer.draw_rect(sx, seg_y, seg_w, seg_h, P.bg_btn_hl)
+      renderer.draw_rect(sx, seg_y, seg_w, 1 * SCALE, P.fg_accent)
+    elseif is_hov then
+      renderer.draw_rect(sx, seg_y, seg_w, seg_h, P.bg_btn)
+    end
+
+    if i < num_segs then
+      renderer.draw_rect(sx + seg_w - 1, seg_y, 1, seg_h, P.border)
+    end
+
+    local lbl = t.short or t.id
+    local lbl_col = is_sel and P.fg_accent or P.fg_muted
+    local lbl_w = sf:get_width(lbl)
+    if lbl_w > seg_w - 4 * SCALE then
+      lbl = lbl:sub(1, 1) .. ".."
+      lbl_w = sf:get_width(lbl)
+    end
+
+    renderer.draw_text(sf, lbl, sx + math.floor((seg_w - lbl_w)/2), seg_y + math.floor((seg_h - fh2)/2), lbl_col)
+
+    local rw_clipped = math.min(sx + seg_w, clip_right) - sx
+    if rw_clipped > 0 then
+      table.insert(self._tool_picker_rects, { x=sx, y=seg_y, w=rw_clipped, h=seg_h, idx=i })
+    end
+  end
+
+  -- Draw "+" add custom tool button
+  local add_x = seg_x + total_pill_w + add_gap
+  local add_hov = (self.hover_tool_idx == #det_list + 1)
+  local add_col = add_hov and P.fg_accent or P.fg_muted
+  local add_bg  = add_hov and P.bg_btn_hl or P.bg_input
+  local add_w_clipped = math.min(add_x + add_w, clip_right) - add_x
+  if add_w_clipped > 0 then
+    renderer.draw_rect(add_x, seg_y, add_w_clipped, seg_h, add_bg)
+    draw_rect_outline(add_x, seg_y, add_w_clipped, seg_h, add_hov and P.fg_accent or P.border)
+    local plus_w = sf:get_width("+")
+    renderer.draw_text(sf, "+", add_x + math.floor((add_w - plus_w) / 2), seg_y + math.floor((seg_h - fh2)/2), add_col)
+    table.insert(self._tool_picker_rects, { x=add_x, y=seg_y, w=add_w_clipped, h=seg_h, idx=#det_list + 1, is_add=true })
+  end
+  core.pop_clip_rect()
+
+  -- ── Right HUD: guardrail badge + status text ─────────────────────────
+  local text_y = right_y + math.floor((right_h - fh2) / 2)
+  renderer.draw_rect(status_draw_x - 4 * SCALE, right_y, status_tw + 12 * SCALE, right_h, P.bg_darker)
+  renderer.draw_text(sf, status_str, status_draw_x, text_y, scol)
+
+  if g_x >= seg_x + 4 * SCALE then
+    draw_text_emoji(sf, g_status, g_x, text_y, g_col)
+    self._guardrail_badge_rect = { x = g_x - 4 * SCALE, y = right_y, w = g_w + 8 * SCALE, h = right_h }
+  else
+    self._guardrail_badge_rect = nil
+  end
+
+  return cur_y + hdr_h
+end
+
 function AGView:draw()
   if self.size.x < 4 then return end
 
@@ -5493,166 +6133,7 @@ function AGView:draw()
   -- Left border (panel is on the right side)
   renderer.draw_rect(x, y, 1, h, P.border)
 
-  -- ═══════════════════════════════════════════════════════════════════
-  -- HEADER  — accent-bar design, two rows, fully bounds-safe
-  -- ═══════════════════════════════════════════════════════════════════
-  local hdr_h    = 52 * SCALE
-  local accent_w = 3 * SCALE
-
-  renderer.draw_rect(x, cur_y, w, hdr_h, P.bg_darker)
-  renderer.draw_rect(x, cur_y + hdr_h - 1, w, 1, P.border)
-
-  -- Left status-colored accent strip
-  local acol = self:state().status == "running" and _COLOR_CACHE_19
-            or self:state().status == "error"   and _COLOR_CACHE_1
-            or _COLOR_CACHE_16
-  renderer.draw_rect(x, cur_y, accent_w, hdr_h, acol)
-
-  local sf   = style.font
-  local bf   = style.big_font or style.font
-  local fh1  = bf:get_height()   -- row1 text height
-  local fh2  = sf:get_height()   -- row2 text height
-  local ipad = accent_w + 9 * SCALE  -- left inner padding
-
-  -- Compute rows with fixed margins: row1 at top, row2 at bottom
-  -- Total content height = fh1 + 4 + fh2; center it in hdr_h
-  local total_ch = fh1 + 4 * SCALE + fh2
-  local top_margin = math.max(5 * SCALE, math.floor((hdr_h - total_ch) / 2))
-  local row1_y = cur_y + top_margin
-  local row2_y = cur_y + hdr_h - top_margin - fh2
-
-  -- Clamp rows to strictly inside the header
-  row1_y = math.max(cur_y + 4 * SCALE, math.min(row1_y, cur_y + hdr_h - fh1 - fh2 - 4 * SCALE))
-  row2_y = math.max(cur_y + fh1 + 6 * SCALE, math.min(row2_y, cur_y + hdr_h - fh2 - 3 * SCALE))
-
-  -- ── ROW 1 left: Segmented Pill Control for Tools ──────────────
-  if not config.ai_sidebar.detected_list then
-    config.ai_sidebar.detected_list = AI_TOOLS.get_detected(config.ai_sidebar.detected)
-  end
-  local det_list = config.ai_sidebar.detected_list or {}
-  local active_id = config.ai_sidebar.active_tool or "agy"
-  
-  self._tool_picker_rects = {}
-  
-  local seg_x = x + ipad
-  local seg_y = row1_y
-  local seg_h = fh1 + 2 * SCALE
-  
-  -- Status text width
-  local cur_elapsed = system.get_time() - (self:state()._chat_start_time or system.get_time())
-  local status_str = self:state().status == "running"
-    and string.format("%.1fs...", cur_elapsed)
-    or  self:state().status == "error" and "error"
-    or  "ready"
-  local status_w = sf:get_width(status_str) + 8 * SCALE
-  
-  -- Add custom tool button width
-  local add_w = sf:get_width("+") + 16 * SCALE
-  
-  -- Calculate width per segment (equal width)
-  local max_visible_tools = 4
-  local num_segs = math.min(#det_list, max_visible_tools)
-  if num_segs == 0 then num_segs = 1 end
-  local avail_w = w - (seg_x - x) - status_w - add_w - 12 * SCALE
-  local seg_w = math.max(40 * SCALE, math.floor(avail_w / num_segs))
-  local total_pill_w = num_segs * seg_w
-  
-  -- Draw pill container background
-  local max_pills_w = math.max(10 * SCALE, (x + w - status_w - 12 * SCALE) - seg_x)
-  core.push_clip_rect(seg_x, seg_y, max_pills_w, seg_h + 4 * SCALE)
-  renderer.draw_rect(seg_x, seg_y, total_pill_w, seg_h, P.bg_input)
-  draw_rect_outline(seg_x, seg_y, total_pill_w, seg_h, P.border)
-  
-  -- Draw segments (clamped inside max_pills_w so clipped segments never collide with guardrail badge)
-  local clip_right = seg_x + max_pills_w
-  for i=1, num_segs do
-    local t = det_list[i] or { id="agy", name="Aether", short="AET" }
-    local sx = seg_x + (i-1) * seg_w
-    local is_sel = (t.id == active_id)
-    local is_hov = (self.hover_tool_idx == i)
-    
-    if is_sel then
-      -- Highlight active segment
-      renderer.draw_rect(sx, seg_y, seg_w, seg_h, P.bg_btn_hl)
-      -- Draw glowing top border for selected segment
-      renderer.draw_rect(sx, seg_y, seg_w, 1 * SCALE, P.fg_accent)
-    elseif is_hov then
-      renderer.draw_rect(sx, seg_y, seg_w, seg_h, P.bg_btn)
-    end
-    
-    -- Separator line between segments
-    if i < num_segs then
-      renderer.draw_rect(sx + seg_w - 1, seg_y, 1, seg_h, P.border)
-    end
-    
-    -- Segment label (short name)
-    local lbl = t.short or t.id
-    local lbl_col = is_sel and P.fg_accent or P.fg_muted
-    local lbl_w = sf:get_width(lbl)
-    
-    -- Truncate if too long
-    if lbl_w > seg_w - 4 * SCALE then
-      lbl = lbl:sub(1, 1) .. ".."
-      lbl_w = sf:get_width(lbl)
-    end
-    
-    renderer.draw_text(sf, lbl, sx + math.floor((seg_w - lbl_w)/2), seg_y + math.floor((seg_h - fh2)/2), lbl_col)
-    
-    local rw_clipped = math.min(sx + seg_w, clip_right) - sx
-    if rw_clipped > 0 then
-      table.insert(self._tool_picker_rects, { x=sx, y=seg_y, w=rw_clipped, h=seg_h, idx=i })
-    end
-  end
-  
-  -- Draw "+" add custom tool button
-  local add_x = seg_x + total_pill_w + 4 * SCALE
-  local add_hov = (self.hover_tool_idx == #det_list + 1)
-  local add_col = add_hov and P.fg_accent or P.fg_muted
-  renderer.draw_text(sf, "+", add_x + 8 * SCALE, seg_y + math.floor((seg_h - fh2)/2), add_col)
-  local add_w_clipped = math.min(add_x + add_w, clip_right) - add_x
-  if add_w_clipped > 0 then
-    table.insert(self._tool_picker_rects, { x=add_x, y=seg_y, w=add_w_clipped, h=seg_h, idx=#det_list + 1, is_add=true })
-  end
-  core.pop_clip_rect()
-
-  -- ── ROW 1 right: status text ─────────────────────────────────────────
-  local status_str = self:state().status == "running"
-    and string.format("%.1fs...", cur_elapsed)
-    or  self:state().status == "error" and "error"
-    or  "ready"
-  local scol = self:state().status == "running" and { acol[1], acol[2], acol[3], 210 }
-            or self:state().status == "error"   and P.dot_err
-            or P.fg_muted
-  local status_draw_x = x + w - sf:get_width(status_str) - 8 * SCALE
-  renderer.draw_rect(status_draw_x - 4 * SCALE, row1_y, sf:get_width(status_str) + 12 * SCALE, fh1, P.bg_darker)
-  renderer.draw_text(sf, status_str,
-    status_draw_x,
-    row1_y + math.floor((fh1 - fh2) / 2),
-    scol)
-
-  -- ── ROW 1 Guardrail Status Badge ─────────────────────────────────────
-  local g_status = "🛡️ Safe"
-  local g_col = P.fg_muted
-  if core.guardrails then
-    if core.guardrails.circuit_tripped then
-      g_status = "⚠️ Tripped"
-      g_col = P.dot_err
-    elseif config.guardrails and config.guardrails.plugin_dev_mode then
-      g_status = "🛡️ Dev"
-      g_col = P.fg_accent
-    end
-  end
-  local g_w = sf:get_width(g_status)
-  local g_x = status_draw_x - g_w - 10 * SCALE
-  if g_x > seg_x + 100 * SCALE then
-    renderer.draw_text(sf, g_status, g_x, row1_y + math.floor((fh1 - fh2) / 2), g_col)
-    self._guardrail_badge_rect = { x = g_x - 4 * SCALE, y = row1_y, w = g_w + 8 * SCALE, h = fh1 }
-  else
-    self._guardrail_badge_rect = nil
-  end
-
-  -- Model label moved to input area
-  cur_y = cur_y + hdr_h
+  cur_y = self:_draw_header(x, cur_y, w, P)
 
   -- ═══════════════════════════════════════════════════════════════════
   -- QUICK ACTION PILLS (Sleek Borderless Chips)
@@ -5911,20 +6392,21 @@ function AGView:draw()
         local is_img = is_image_file_path(cd.item.path)
         local is_hov = (self.hover_attach_chip_idx == cd.idx)
         local is_del_hov = (self.hover_attach_chip_del_idx == cd.idx)
-        local c_bg = is_hov and P.bg_btn_hl or (is_dir and { 40, 62, 52, 235 } or (is_img and { 38, 56, 74, 235 } or P.bg_btn))
-        local c_bd = (is_hov or is_dir or is_img) and (is_img and { 110, 210, 255, 255 } or P.fg_accent) or P.border
+        local c_bg = is_hov and P.bg_btn_hl or (is_dir and _C_CHIP_DIR_BG or (is_img and _C_CHIP_IMG_BG or P.bg_btn))
+        local c_bd = (is_hov or is_dir or is_img) and (is_img and _C_CHIP_IMG_BD or P.fg_accent) or P.border
         renderer.draw_rect(cx_chip, cy_chip, cd.w, chip_h, c_bg)
         draw_rect_outline(cx_chip, cy_chip, cd.w, chip_h, c_bd)
-        draw_text_emoji(chip_font, cd.label, cx_chip + chip_pad_x, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_dir and P.fg_accent or (is_img and { 150, 225, 255, 255 } or P.fg))
+        draw_text_emoji(chip_font, cd.label, cx_chip + chip_pad_x, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_dir and P.fg_accent or (is_img and _C_CHIP_IMG_FG or P.fg))
         local del_x = cx_chip + cd.w - chip_del_w - 3 * SCALE
-        renderer.draw_text(chip_font, "×", del_x + 2 * SCALE, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_del_hov and { common.color "#FB4934" } or P.fg_muted)
+        renderer.draw_text(chip_font, "×", del_x + 2 * SCALE, cy_chip + math.floor((chip_h - chip_font:get_height()) / 2), is_del_hov and _C_CHIP_DEL_HV or P.fg_muted)
         table.insert(self._attach_chip_rects, { idx = cd.idx, item = cd.item, x = cx_chip, y = cy_chip, w = cd.w - chip_del_w - 4 * SCALE, h = chip_h })
         table.insert(self._attach_chip_del_rects, { idx = cd.idx, x = del_x, y = cy_chip, w = chip_del_w + 3 * SCALE, h = chip_h })
         cx_chip = cx_chip + cd.w + chip_gap_x
       end
       cy_chip = cy_chip + chip_h + chip_gap_y
     end
-    renderer.draw_rect(inp_x + c_pad, inp_y + chips_h - 3 * SCALE, inp_w - 2 * c_pad, 1, { P.border[1], P.border[2], P.border[3], 120 })
+    _C_BORDER_DIV[1], _C_BORDER_DIV[2], _C_BORDER_DIV[3] = P.border[1] or 128, P.border[2] or 128, P.border[3] or 128
+    renderer.draw_rect(inp_x + c_pad, inp_y + chips_h - 3 * SCALE, inp_w - 2 * c_pad, 1, _C_BORDER_DIV)
   end
 
   local text_box_y = inp_y + chips_h
@@ -5946,7 +6428,7 @@ function AGView:draw()
 
   if #raw_input == 0 then
     local placeholder = self.voice_active and (self.voice_speaking and "🎙️ Hearing you... (Speak normally)" or "🎙️ Listening... (Speak normally, auto-submits on silence)") or (is_running and "Queue next message (Enter to queue)..." or (#att_list > 0 and "Add instructions for attached items (Enter to send)..." or "Ask anything... (Drop files/folders/tabs or @)"))
-    renderer.draw_text(font, placeholder, inp_x + c_pad, text_y_start, self.voice_active and { common.color "#E06C75" } or P.fg_muted)
+    renderer.draw_text(font, placeholder, inp_x + c_pad, text_y_start, self.voice_active and _C_VOICE_PH or P.fg_muted)
     if core.active_view == self and math.floor(self.tick / 30) % 2 == 0 then
       renderer.draw_rect(inp_x + c_pad, text_y_start, 2 * SCALE, font:get_height(), P.fg_accent)
     end
@@ -6053,6 +6535,7 @@ function AGView:draw()
   -- Inject Tools and Skills to the left of the timeline button
   local active_id = config.ai_sidebar.active_tool or "agy"
   if active_id == "cloud_api" then
+    local sf = style.font
     -- Draw separator
     local sep_x = h_btn_x - 4 * SCALE
     renderer.draw_rect(sep_x, h_btn_y + 6 * SCALE, 1, 18 * SCALE, P.border)
@@ -6125,13 +6608,14 @@ function AGView:draw()
     
     -- Draw active pill and underline
     if is_active then
-      renderer.draw_rect(cur_x, cur_y + 2 * SCALE, tw, tab_h - 4 * SCALE, { P.fg_accent[1], P.fg_accent[2], P.fg_accent[3], 35 })
+      _C_TAB_PILL_BG[1], _C_TAB_PILL_BG[2], _C_TAB_PILL_BG[3] = P.fg_accent[1] or 142, P.fg_accent[2] or 186, P.fg_accent[3] or 43
+      renderer.draw_rect(cur_x, cur_y + 2 * SCALE, tw, tab_h - 4 * SCALE, _C_TAB_PILL_BG)
       renderer.draw_rect(cur_x, cur_y + tab_h - 2 * SCALE, tw, 2 * SCALE, P.fg_accent)
     end
     
     if c.status == "running" then
       local sx = cur_x + tw - stop_w
-      renderer.draw_text(style.font, " [x]", sx, cur_y + math.floor((tab_h - style.font:get_height())/2), { common.color "#D94C4C" })
+      renderer.draw_text(style.font, " [x]", sx, cur_y + math.floor((tab_h - style.font:get_height())/2), _C_SEND_STOP_ID)
       table.insert(self.tab_stop_rects, { x = sx, y = cur_y, w = stop_w, h = tab_h, idx = i })
     end
     
@@ -6157,7 +6641,7 @@ function AGView:draw()
       cur_y = cur_y + tab_h + 4 * SCALE
     end
     renderer.draw_rect(cur_x, cur_y, xw, tab_h, P.bg)
-    renderer.draw_text(style.font, "x", cur_x + 8 * SCALE, cur_y + math.floor((tab_h - style.font:get_height())/2), { common.color "#FB4934" })
+    renderer.draw_text(style.font, "x", cur_x + 8 * SCALE, cur_y + math.floor((tab_h - style.font:get_height())/2), _C_CHIP_DEL_HV)
     self.close_btn_rect = { x = cur_x, y = cur_y, w = xw, h = tab_h }
   else
     self.close_btn_rect = nil
@@ -6414,27 +6898,31 @@ function AGView:draw()
               })
             end
 
-            -- Apply / Insert button directly into open editor
+            -- Run (for shell/command blocks) or Apply (for code/file fixes)
             local ins_id = tostring(_) .. "_ins_" .. tostring(_b)
+            local is_shell_blk = self:_is_shell_code_block(lang, raw_code)
             local is_inserted = (self.copy_flash_idx == ins_id)
-            local iw = is_inserted and (style.font:get_width("Applied!") + 10 * SCALE) or (style.font:get_width("Apply") + 10 * SCALE)
+            local act_lbl = is_shell_blk and "Run" or "Apply"
+            local flash_lbl = is_shell_blk and "Running!" or "Applied!"
+            local iw = is_inserted and (style.font:get_width(flash_lbl) + 10 * SCALE) or (style.font:get_width(act_lbl) + 10 * SCALE)
             local i_x = c_x - iw - 8 * SCALE
 
             if is_inserted then
-              renderer.draw_text(style.font, "Applied!", i_x, line_y + math.floor((hdr_h - style.font:get_height())/2), P.fg_accent)
+              renderer.draw_text(style.font, flash_lbl, i_x, line_y + math.floor((hdr_h - style.font:get_height())/2), P.fg_accent)
             else
               local is_hov_ins = (self.hover_insert_idx == ins_id)
               if is_hov_ins then
                 renderer.draw_rect(i_x - 2 * SCALE, line_y + 2 * SCALE, iw, hdr_h - 4 * SCALE, P.bg_btn_hl)
                 draw_rect_outline(i_x - 2 * SCALE, line_y + 2 * SCALE, iw, hdr_h - 4 * SCALE, P.border)
               end
-              renderer.draw_text(style.font, "Apply", i_x + 3 * SCALE, line_y + math.floor((hdr_h - style.font:get_height())/2), is_hov_ins and P.fg_accent or P.fg_muted)
+              renderer.draw_text(style.font, act_lbl, i_x + 3 * SCALE, line_y + math.floor((hdr_h - style.font:get_height())/2), is_hov_ins and P.fg_accent or P.fg_muted)
             end
 
             if hdr_bot > hdr_top then
               table.insert(self._insert_rects, {
                 x = i_x - 4 * SCALE, y = hdr_top, w = iw + 8 * SCALE, h = hdr_bot - hdr_top,
-                text = raw_code, idx = ins_id
+                text = raw_code, idx = ins_id, kind = is_shell_blk and "run" or "apply",
+                lang = lang, sess_text = sess.text, blk_idx = _b
               })
             end
           end
@@ -7871,6 +8359,49 @@ function AGView:on_key_pressed(key, ...)
     end
   end
 
+  if self.show_skills_modal and self.active_skill_preview then
+    local page_step = math.max(120 * SCALE, ((self._preview_body_rect and self._preview_body_rect.h) or 300 * SCALE) * 0.8)
+    local line_step = 60 * SCALE
+    local max_s = self.preview_max_scroll or 0
+    if key == "escape" then
+      self.active_skill_preview = nil
+      self.preview_scroll_y = 0
+      self.preview_target_scroll_y = nil
+      self.preview_max_scroll = 0
+      self._preview_sb_dragging = false
+      core.redraw = true
+      return true
+    elseif key == "down" or key == "j" then
+      local cur_t = self.preview_target_scroll_y or self.preview_scroll_y or 0
+      self.preview_target_scroll_y = math.max(0, math.min(max_s, cur_t + line_step))
+      core.redraw = true
+      return true
+    elseif key == "up" or key == "k" then
+      local cur_t = self.preview_target_scroll_y or self.preview_scroll_y or 0
+      self.preview_target_scroll_y = math.max(0, math.min(max_s, cur_t - line_step))
+      core.redraw = true
+      return true
+    elseif key == "pagedown" or key == "space" then
+      local cur_t = self.preview_target_scroll_y or self.preview_scroll_y or 0
+      self.preview_target_scroll_y = math.max(0, math.min(max_s, cur_t + page_step))
+      core.redraw = true
+      return true
+    elseif key == "pageup" then
+      local cur_t = self.preview_target_scroll_y or self.preview_scroll_y or 0
+      self.preview_target_scroll_y = math.max(0, math.min(max_s, cur_t - page_step))
+      core.redraw = true
+      return true
+    elseif key == "home" then
+      self.preview_target_scroll_y = 0
+      core.redraw = true
+      return true
+    elseif key == "end" then
+      self.preview_target_scroll_y = max_s
+      core.redraw = true
+      return true
+    end
+  end
+
   if key == "escape" then
     if self.voice_active then
       self:stop_voice()
@@ -8297,6 +8828,7 @@ function AGView:on_mouse_moved(mx, my, ...)
     self.hover_preview_install = nil
     self.hover_preview_uninstall = nil
     self.hover_preview_repo = nil
+    self.hover_preview_sb = nil
 
     local is_hand = false
 
@@ -8355,6 +8887,16 @@ function AGView:on_mouse_moved(mx, my, ...)
     end
 
     if self.active_skill_preview then
+      if self._preview_sb_dragging and self._preview_sb_metrics and (self.preview_max_scroll or 0) > 0 then
+        local m = self._preview_sb_metrics
+        local avail = math.max(1, m.track_h - m.thumb_h)
+        local rel_y = math.max(0, math.min(avail, my - m.track_y - (self._preview_sb_drag_off or math.floor(m.thumb_h / 2))))
+        self.preview_scroll_y = (rel_y / avail) * self.preview_max_scroll
+        self.preview_target_scroll_y = nil
+        core.request_cursor("hand")
+        core.redraw = true
+        return
+      end
       local function check_btn(btn)
         return ag_point_in(btn, mx, my)
       end
@@ -8364,6 +8906,7 @@ function AGView:on_mouse_moved(mx, my, ...)
       elseif check_btn(self._preview_install_btn) then self.hover_preview_install = true; is_hand = true
       elseif check_btn(self._preview_uninstall_btn) then self.hover_preview_uninstall = true; is_hand = true
       elseif check_btn(self._preview_repo_btn) then self.hover_preview_repo = true; is_hand = true
+      elseif check_btn(self._preview_sb_rect) then self.hover_preview_sb = true; is_hand = true
       end
     else
       local function check_btn(btn)
@@ -8432,7 +8975,7 @@ function AGView:on_mouse_moved(mx, my, ...)
     core.request_cursor(is_hand and "hand" or "arrow")
     local sig = "mkt:" .. tostring(self.hover_preview_close) .. ":" .. tostring(self.hover_preview_cancel)
                 .. ":" .. tostring(self.hover_preview_config) .. ":" .. tostring(self.hover_preview_install)
-                .. ":" .. tostring(self.hover_preview_uninstall) .. ":" .. tostring(self.hover_preview_repo)
+                .. ":" .. tostring(self.hover_preview_uninstall) .. ":" .. tostring(self.hover_preview_repo) .. ":" .. tostring(self.hover_preview_sb)
                 .. ":" .. tostring(self.hover_market_close) .. ":" .. tostring(self.hover_market_tab)
                 .. ":" .. tostring(self.hover_market_view) .. ":" .. tostring(self.hover_market_ref)
                 .. ":" .. tostring(self.hover_market_add) .. ":" .. tostring(self.hover_market_search_clear)
@@ -10142,6 +10685,17 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
 
   -- 3. Full isolation for Skills Modal (must precede _form_rects and block all mouse buttons)
   if self.show_skills_modal then
+    if button == "right" and not self.active_tool_config and not self.active_skill_preview and self._market_add_repo_btn then
+      local btn = self._market_add_repo_btn
+      if mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h then
+        core.command_view:enter("Remove GitHub Repository Source (e.g. owner/repo)", {
+          submit = function(repo)
+            self:add_custom_source_repo("-" .. repo)
+          end
+        })
+        return true
+      end
+    end
     if button ~= "left" then return true end
       -- 0. Active Tool Configuration Sheet clicks
       if self.active_tool_config then
@@ -10247,27 +10801,50 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
         local function check_btn(btn)
           return btn and (mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h)
         end
-        if check_btn(self._preview_close_btn) or check_btn(self._preview_cancel_btn) then
+        local function close_preview_state()
           self.active_skill_preview = nil
           self.preview_scroll_y = 0
+          self.preview_target_scroll_y = nil
+          self.preview_max_scroll = 0
+          self._preview_sb_dragging = false
+        end
+        if check_btn(self._preview_sb_rect) and self._preview_sb_metrics and (self.preview_max_scroll or 0) > 0 then
+          local m = self._preview_sb_metrics
+          self._preview_sb_dragging = true
+          if my >= m.thumb_y and my <= m.thumb_y + m.thumb_h then
+            self._preview_sb_drag_off = my - m.thumb_y
+          else
+            self._preview_sb_drag_off = math.floor(m.thumb_h / 2)
+            local avail = math.max(1, m.track_h - m.thumb_h)
+            local rel_y = math.max(0, math.min(avail, my - m.track_y - self._preview_sb_drag_off))
+            self.preview_scroll_y = (rel_y / avail) * self.preview_max_scroll
+            self.preview_target_scroll_y = nil
+          end
+          core.redraw = true
+          return true
+        end
+        if check_btn(self._preview_close_btn) or check_btn(self._preview_cancel_btn) then
+          close_preview_state()
           core.redraw = true
           return true
         end
         if check_btn(self._preview_config_btn) then
           local item = self.active_skill_preview
-          self.active_skill_preview = nil
+          close_preview_state()
           self:open_tool_config(item)
           return true
         end
         if check_btn(self._preview_install_btn) then
-          self:install_skill(self.active_skill_preview)
-          self.active_skill_preview = nil
+          local item = self.active_skill_preview
+          close_preview_state()
+          self:install_skill(item)
           core.redraw = true
           return true
         end
         if check_btn(self._preview_uninstall_btn) then
-          self:uninstall_skill(self.active_skill_preview.id)
-          self.active_skill_preview = nil
+          local item = self.active_skill_preview
+          close_preview_state()
+          self:uninstall_skill(item.id)
           core.redraw = true
           return true
         end
@@ -10282,8 +10859,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
         if self._preview_modal_rect then
           local pr = self._preview_modal_rect
           if mx < pr.x or mx > pr.x + pr.w or my < pr.y or my > pr.y + pr.h then
-            self.active_skill_preview = nil
-            self.preview_scroll_y = 0
+            close_preview_state()
             core.redraw = true
             return true
           end
@@ -10362,7 +10938,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
       if self._market_refresh_btn then
         local btn = self._market_refresh_btn
         if mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h then
-          self:fetch_marketplace()
+          self:fetch_marketplace(true)
           return true
         end
       end
@@ -10419,15 +10995,23 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
         end
       end
 
-      -- Add Custom GitHub Repo Source Button
+      -- Add / Remove Custom GitHub Repo Source Button (left-click adds, right-click or '-' prefix removes)
       if self._market_add_repo_btn then
         local btn = self._market_add_repo_btn
         if mx >= btn.x and mx <= btn.x + btn.w and my >= btn.y and my <= btn.y + btn.h then
-          core.command_view:enter("Add GitHub Repository as Source (e.g. NVIDIA/skills or username/repo)", {
-            submit = function(repo)
-              self:add_custom_source_repo(repo)
-            end
-          })
+          if button == "right" then
+            core.command_view:enter("Remove GitHub Repository Source (e.g. owner/repo)", {
+              submit = function(repo)
+                self:add_custom_source_repo("-" .. repo)
+              end
+            })
+          else
+            core.command_view:enter("Add GitHub Repo Source (e.g. cloudflare/skills; prefix '-' to remove)", {
+              submit = function(repo)
+                self:add_custom_source_repo(repo)
+              end
+            })
+          end
           return true
         end
       end
@@ -10469,18 +11053,25 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
           else
             core.command_view:enter("Paste GitHub Repo, npm Package, or MCP Server ID", {
               submit = function(url)
+                local trimmed = (url or ""):match("^%s*(.-)%s*$")
+                if trimmed == "" then return end
                 if self.show_tools_tab then
-                  self:install_skill({id = url, title = url, name = url, description = "Installed from URL/ID"})
+                  self:install_skill({id = trimmed, title = trimmed, name = trimmed, description = "Installed from URL/ID"})
                 else
-                  local skill = {
-                    id = "custom_" .. tostring(os.time()),
-                    title = url:match("([^/]+)$") or url,
-                    repo_url = url,
-                    description = "Custom skill from " .. url,
-                    domain = "Custom",
-                    author = "Community"
-                  }
-                  self:install_skill(skill)
+                  local is_gh = trimmed:lower():find("github%.com/") or (not trimmed:match("^@") and trimmed:match("^[A-Za-z0-9_%.%-]+/[A-Za-z0-9_%.%-]+"))
+                  if is_gh then
+                    self:resolve_github_skill_input(trimmed)
+                  else
+                    local skill = {
+                      id = "custom_" .. tostring(os.time()),
+                      title = trimmed:match("([^/]+)$") or trimmed,
+                      repo_url = trimmed,
+                      description = "Custom skill from " .. trimmed,
+                      domain = "Custom",
+                      author = "Community"
+                    }
+                    self:install_skill(skill)
+                  end
                 end
               end
             })
@@ -10693,6 +11284,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
         core.redraw = true
       elseif r.id == "skill" then
         self.show_skills_modal = true
+        core.set_active_view(self)
         self:fetch_marketplace()
         core.redraw = true
       elseif r.id == "team" then
@@ -11047,37 +11639,24 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
       end
     end
 
-    -- Apply / Insert button clicks on code blocks
+    -- Run / Apply button clicks on code blocks
     if self._insert_rects then
       for _, r in ipairs(self._insert_rects) do
         if ag_point_in(r, mx, my) then
-          local doc = nil
-          if core.active_view and core.active_view.doc then
-            doc = core.active_view.doc
-          elseif core.root_view and core.root_view.root_node then
-            local function find_doc(n)
-              if not n then return nil end
-              if n.type == "leaf" and n.active_view and n.active_view.doc then
-                return n.active_view.doc
-              end
-              if n.a then local d = find_doc(n.a); if d then return d end end
-              if n.b then local d = find_doc(n.b); if d then return d end end
-              return nil
-            end
-            doc = find_doc(core.root_view.root_node)
-          end
-
-          if doc then
-            doc:insert(doc:get_selection(), r.text)
-            self.copy_flash_idx = r.idx
-            core.log("Applied code snippet directly into editor document.")
-            core.redraw = true
+          local ok_act = false
+          if r.kind == "run" or (r.kind ~= "apply" and self:_is_shell_code_block(r.lang, r.text)) then
+            ok_act = self:_execute_code_in_terminal(r.text)
           else
-            system.set_clipboard(r.text)
-            self.copy_flash_idx = r.idx
-            core.log("No open document found — snippet copied to clipboard.")
-            core.redraw = true
+            ok_act = self:_apply_code_fix_to_file(r.text, r.lang, r.sess_text, r.blk_idx)
           end
+          if ok_act then
+            self.copy_flash_idx = r.idx
+            core.add_thread(function()
+              coroutine.yield(1.5)
+              if self.copy_flash_idx == r.idx then self.copy_flash_idx = nil; core.redraw = true end
+            end)
+          end
+          core.redraw = true
           return true
         end
       end
@@ -11130,6 +11709,7 @@ end
 
 function AGView:on_mouse_released(button, mx, my)
   AGView.super.on_mouse_released(self, button, mx, my)
+  self._preview_sb_dragging = false
 
   if self.show_history_tree or self.show_api_view or self.show_usage_view or self.show_skills_modal then
     return true
@@ -11152,8 +11732,9 @@ function AGView:on_mouse_wheel(dy)
     if self.active_tool_config then
       return true
     elseif self.active_skill_preview then
+      if not dy or dy == 0 then return true end
       local cur_t = self.preview_target_scroll_y or self.preview_scroll_y or 0
-      self.preview_target_scroll_y = math.max(0, math.min(self.preview_max_scroll or 0, cur_t - dy * 45 * SCALE))
+      self.preview_target_scroll_y = math.max(0, math.min(self.preview_max_scroll or 0, cur_t - dy * 60 * SCALE))
     else
       local cur_t = self.market_target_scroll_y or self.market_scroll_y or 0
       self.market_target_scroll_y = math.max(0, math.min(self.market_max_scroll or 0, cur_t - dy * 45 * SCALE))
@@ -11452,6 +12033,10 @@ command.add(nil, {
       instance.show_history_tree = false
       instance.show_model_picker = false
       instance.active_skill_preview = nil
+      instance.preview_scroll_y = 0
+      instance.preview_target_scroll_y = nil
+      instance.preview_max_scroll = 0
+      instance._preview_sb_dragging = false
       instance.active_tool_config = nil
       instance._dragging_input = false
       if instance:state() then
@@ -11565,27 +12150,29 @@ command.add(nil, {
       local localappdata = os.getenv("LOCALAPPDATA") or ""
       local wt_alias = localappdata .. "\\Microsoft\\WindowsApps\\wt.exe"
       
-      -- Priority 1: Launch modern Windows Terminal (wt.exe) in a new window
-      local launched = false
-      local wt_cmd = string.format('start "" "%s" -w new --title "%s" cmd.exe /k "%s"', wt_alias, wt_title, banner)
-      local ret = os.execute(wt_cmd)
-      if ret == 0 then
-        launched = true
+      -- Priority 1: Launch modern Windows Terminal (wt.exe) asynchronously without freezing UI
+      local wt_proc = nil
+      if system.get_file_info(wt_alias) then
+        wt_proc = process.start({ wt_alias, "-w", "new", "--title", wt_title, "cmd.exe", "/k", banner }, {
+          stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+        })
       else
-        local ret2 = os.execute(string.format('start "" wt.exe -w new --title "%s" cmd.exe /k "%s"', wt_title, banner))
-        if ret2 == 0 then launched = true end
+        wt_proc = process.start({ "wt.exe", "-w", "new", "--title", wt_title, "cmd.exe", "/k", banner }, {
+          stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+        })
       end
 
-      -- Priority 2: Fallback to Python bridge launcher
-      if not launched then
+      -- Priority 2: Fallback to Python bridge launcher or cmd.exe asynchronously
+      if not wt_proc then
         local ok = pcall(function()
           process.start({ "python", bridge, "--open-cli-terminal", auth_cmd_str }, {
-            stdin = process.REDIRECT_DISCARD,
+            stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
           })
         end)
         if not ok then
-          -- Priority 3: Fallback to standard cmd.exe window
-          os.execute(string.format('start "%s" cmd.exe /k "%s"', wt_title, banner))
+          process.start({ "cmd.exe", "/c", "start", wt_title, "cmd.exe", "/k", banner }, {
+            stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+          })
         end
       end
     elseif PLATFORM == "Mac OS X" then
@@ -11692,6 +12279,8 @@ command.add(
     ["antigravity:backspace"]   = function() local s = get_active_sidebar(); if s then s:on_key_pressed("backspace") end end,
     ["antigravity:scroll-up"]   = function() local s = get_active_sidebar(); if s then s:on_key_pressed("up") end end,
     ["antigravity:scroll-down"] = function() local s = get_active_sidebar(); if s then s:on_key_pressed("down") end end,
+    ["antigravity:page-up"]     = function() local s = get_active_sidebar(); if s then s:on_key_pressed("pageup") end end,
+    ["antigravity:page-down"]   = function() local s = get_active_sidebar(); if s then s:on_key_pressed("pagedown") end end,
     ["antigravity:escape"]      = function() local s = get_active_sidebar(); if s then s:on_key_pressed("escape") end end,
     ["antigravity:paste"]       = function()
       local s = get_active_sidebar()
@@ -11732,6 +12321,8 @@ keymap.add {
   ["backspace"]    = "antigravity:backspace",
   ["up"]           = "antigravity:scroll-up",
   ["down"]         = "antigravity:scroll-down",
+  ["pageup"]       = "antigravity:page-up",
+  ["pagedown"]     = "antigravity:page-down",
   ["escape"]       = "antigravity:escape",
   ["ctrl+z"]       = "antigravity:undo",
   ["cmd+z"]        = "antigravity:undo",
@@ -11940,6 +12531,10 @@ end
     if not skill_obj then return end
     self.active_skill_preview = skill_obj
     self.preview_scroll_y = 0
+    self.preview_target_scroll_y = nil
+    self.preview_max_scroll = 0
+    self._preview_sb_dragging = false
+    if core.active_view ~= self then pcall(core.set_active_view, self) end
     self.active_skill_preview._preview_md = "# " .. (skill_obj.title or skill_obj.name or skill_obj.id) .. "\nLoading documentation from repository...\n(Fetching manifest and details...)"
     core.redraw = true
     
@@ -11959,13 +12554,28 @@ end
           while true do
             local chunk = p:read_stdout()
             if not chunk or chunk == "" then
-              if not p:running() then break end
+              if not p:running() then
+                local tail = p:read_stdout()
+                if tail and tail ~= "" then table.insert(out, tail) end
+                break
+              end
               coroutine.yield(0.1)
             else
               table.insert(out, chunk)
             end
           end
-          skill_obj._preview_md = table.concat(out)
+          local md_out = table.concat(out):gsub("\r\n", "\n"):gsub("\r", "\n")
+          if md_out:match("%S") then
+            skill_obj._preview_md = md_out
+          elseif skill_obj.system_prompt and skill_obj.system_prompt ~= "" then
+            skill_obj._preview_md = "# " .. (skill_obj.title or skill_obj.name or skill_obj.id) .. "\n\n" .. skill_obj.system_prompt
+          else
+            skill_obj._preview_md = "# " .. (skill_obj.title or skill_obj.name or skill_obj.id) .. "\n\n" .. (skill_obj.description or "No preview available.")
+          end
+          if self.active_skill_preview == skill_obj then
+            self.preview_scroll_y = 0
+            self.preview_target_scroll_y = nil
+          end
           core.redraw = true
         end
       end)
@@ -12270,6 +12880,9 @@ end
     self._market_next_btn = nil
     self._market_search_clear_btn = nil
     self._preview_modal_rect = nil
+    self._preview_body_rect = nil
+    self._preview_sb_rect = nil
+    self._preview_sb_metrics = nil
     self._preview_close_btn = nil
     self._preview_cancel_btn = nil
     self._preview_config_btn = nil
@@ -12878,77 +13491,111 @@ end
       local mb_h = py + ph - ftr_h - mb_y
       
       if mb_h > 0 then
+        self._preview_body_rect = { x = px + 16 * SCALE, y = mb_y, w = pw - 32 * SCALE, h = mb_h }
         draw_market_box(px + 16 * SCALE, mb_y, pw - 32 * SCALE, mb_h, P.bg_darker, P.border)
-        core.push_clip_rect(px + 24 * SCALE, mb_y + 8 * SCALE, pw - 48 * SCALE, mb_h - 16 * SCALE)
-        
+        core.push_clip_rect(px + 24 * SCALE, mb_y + 8 * SCALE, pw - 52 * SCALE, mb_h - 16 * SCALE)
+
         self.preview_scroll_y = self.preview_scroll_y or 0
         local ldy = mb_y + 12 * SCALE - self.preview_scroll_y
-        local md_text = skill._preview_md or (skill.description or "No preview available.")
-        
+        local md_text = (skill._preview_md or (skill.description or "No preview available.")):gsub("\r\n", "\n"):gsub("\r", "\n")
+        local max_w = math.max(80 * SCALE, pw - 72 * SCALE)
+
+        local function draw_wrapped_preview_line(txt_line, color)
+          local cur = ""
+          for word in txt_line:gmatch("%S+") do
+            if style.font:get_width(word) > max_w then
+              if cur ~= "" then
+                if ldy > mb_y - 24 * SCALE and ldy < mb_y + mb_h then
+                  renderer.draw_text(style.font, cur, px + 24 * SCALE, ldy, color)
+                end
+                ldy = ldy + style.font:get_height() + 3 * SCALE
+                cur = ""
+              end
+              -- Break long unspaced URL/path cleanly
+              local chunk = ""
+              for ch in word:gmatch(".") do
+                if style.font:get_width(chunk .. ch) > max_w and chunk ~= "" then
+                  if ldy > mb_y - 24 * SCALE and ldy < mb_y + mb_h then
+                    renderer.draw_text(style.font, chunk, px + 24 * SCALE, ldy, color)
+                  end
+                  ldy = ldy + style.font:get_height() + 3 * SCALE
+                  chunk = ch
+                else
+                  chunk = chunk .. ch
+                end
+              end
+              cur = chunk
+            elseif cur ~= "" and style.font:get_width(cur .. " " .. word) > max_w then
+              if ldy > mb_y - 24 * SCALE and ldy < mb_y + mb_h then
+                renderer.draw_text(style.font, cur, px + 24 * SCALE, ldy, color)
+              end
+              ldy = ldy + style.font:get_height() + 3 * SCALE
+              cur = word
+            else
+              cur = cur == "" and word or (cur .. " " .. word)
+            end
+          end
+          if cur ~= "" then
+            if ldy > mb_y - 24 * SCALE and ldy < mb_y + mb_h then
+              renderer.draw_text(style.font, cur, px + 24 * SCALE, ldy, color)
+            end
+            ldy = ldy + style.font:get_height() + 3 * SCALE
+          end
+        end
+
         for line in (md_text .. "\n"):gmatch("([^\n]*)\n") do
+          line = line:gsub("\r$", "")
           if line:match("^#%s+") then
-            -- H1
             local heading = line:gsub("^#%s+", "")
-            if ldy > mb_y - 20 * SCALE and ldy < mb_y + mb_h then
+            if ldy > mb_y - 24 * SCALE and ldy < mb_y + mb_h then
               renderer.draw_text(style.big_font or style.font, heading, px + 24 * SCALE, ldy, P.fg)
             end
             ldy = ldy + (style.big_font or style.font):get_height() + 8 * SCALE
+          elseif line:match("^###%s+") then
+            local heading = line:gsub("^###%s+", "")
+            draw_wrapped_preview_line(heading, P.fg_accent)
           elseif line:match("^##%s+") then
-            -- H2
             local heading = line:gsub("^##%s+", "")
-            if ldy > mb_y - 20 * SCALE and ldy < mb_y + mb_h then
+            if ldy > mb_y - 24 * SCALE and ldy < mb_y + mb_h then
               renderer.draw_text(style.font, heading, px + 24 * SCALE, ldy, P.fg_accent)
-              renderer.draw_rect(px + 24 * SCALE, ldy + style.font:get_height() + 2 * SCALE, pw - 64 * SCALE, 1, P.border)
+              renderer.draw_rect(px + 24 * SCALE, ldy + style.font:get_height() + 2 * SCALE, pw - 68 * SCALE, 1, P.border)
             end
             ldy = ldy + style.font:get_height() + 10 * SCALE
           elseif line:match("^```") then
-            -- Code block fence
-            if ldy > mb_y - 20 * SCALE and ldy < mb_y + mb_h then
-              renderer.draw_rect(px + 24 * SCALE, ldy, pw - 64 * SCALE, 1 * SCALE, P.border)
+            if ldy > mb_y - 24 * SCALE and ldy < mb_y + mb_h then
+              renderer.draw_rect(px + 24 * SCALE, ldy, pw - 68 * SCALE, 1 * SCALE, P.border)
             end
             ldy = ldy + 6 * SCALE
-          elseif line == "" then
+          elseif line:match("^%s*$") then
             ldy = ldy + math.floor(style.font:get_height() / 2)
           else
-            -- Word wrap normal line
-            local max_w = pw - 64 * SCALE
-            local cur = ""
-            for word in line:gmatch("%S+") do
-              if style.font:get_width(cur .. " " .. word) > max_w then
-                if cur ~= "" then
-                  if ldy > mb_y - 20 * SCALE and ldy < mb_y + mb_h then
-                    renderer.draw_text(style.font, cur, px + 24 * SCALE, ldy, P.fg)
-                  end
-                  ldy = ldy + style.font:get_height() + 3 * SCALE
-                end
-                cur = word
-              else
-                cur = cur == "" and word or (cur .. " " .. word)
-              end
-            end
-            if cur ~= "" then
-              if ldy > mb_y - 20 * SCALE and ldy < mb_y + mb_h then
-                renderer.draw_text(style.font, cur, px + 24 * SCALE, ldy, P.fg)
-              end
-              ldy = ldy + style.font:get_height() + 3 * SCALE
-            end
+            draw_wrapped_preview_line(line, P.fg)
           end
         end
-        
+
         core.pop_clip_rect()
-        
+
         local total_md_h = (ldy + self.preview_scroll_y) - (mb_y + 12 * SCALE)
-        self.preview_max_scroll = math.max(0, total_md_h - mb_h + 30 * SCALE)
-        
-        -- Preview scrollbar indicator
+        self.preview_max_scroll = math.max(0, total_md_h - mb_h + 24 * SCALE)
+        if self.preview_scroll_y > self.preview_max_scroll then
+          self.preview_scroll_y = self.preview_max_scroll
+        elseif self.preview_scroll_y < 0 then
+          self.preview_scroll_y = 0
+        end
+
+        -- Interactive preview scrollbar (click track or drag thumb)
         if self.preview_max_scroll > 0 then
-          local p_sb_w = 4 * SCALE
-          local p_sb_x = px + pw - 22 * SCALE
-          local p_sb_h = math.max(20 * SCALE, math.floor(mb_h * (mb_h / (total_md_h + mb_h))))
+          local track_y = mb_y + 6 * SCALE
+          local track_h = math.max(24 * SCALE, mb_h - 12 * SCALE)
+          local p_sb_w = 6 * SCALE
+          local p_sb_x = px + pw - 26 * SCALE
+          local p_sb_h = math.max(24 * SCALE, math.floor(track_h * (mb_h / math.max(mb_h + 1, total_md_h))))
           local p_pct = (self.preview_scroll_y or 0) / self.preview_max_scroll
-          local p_sb_y = mb_y + math.floor(p_pct * (mb_h - p_sb_h))
-          renderer.draw_rect(p_sb_x, mb_y, p_sb_w, mb_h, P.bg_darker)
-          renderer.draw_rect(p_sb_x, p_sb_y, p_sb_w, p_sb_h, P.fg_muted)
+          local p_sb_y = track_y + math.floor(p_pct * (track_h - p_sb_h))
+          self._preview_sb_rect = { x = p_sb_x - 6 * SCALE, y = track_y, w = p_sb_w + 10 * SCALE, h = track_h }
+          self._preview_sb_metrics = { track_y = track_y, track_h = track_h, thumb_y = p_sb_y, thumb_h = p_sb_h }
+          renderer.draw_rect(p_sb_x, track_y, p_sb_w, track_h, P.bg_btn)
+          renderer.draw_rect(p_sb_x, p_sb_y, p_sb_w, p_sb_h, (self.hover_preview_sb or self._preview_sb_dragging) and P.fg_accent or P.fg_muted)
         end
       end
       
@@ -13188,7 +13835,7 @@ end
 local RootView = require "core.rootview"
 
 local function active_ag_modal_at(x, y)
-  local ag = rawget(_G, "AG_INSTANCE")
+  local ag = rawget(_G, "AG_INSTANCE") or rawget(_G, "_ag_instance") or instance
   if not ag or not ag.visible or not ag.size or ag.size.x <= 24 * SCALE then return nil end
   if not (ag.show_skills_modal or ag.show_api_view or ag.show_usage_view) then return nil end
   if core.active_view == core.command_view then return nil end

@@ -210,11 +210,12 @@ function TreeView:draw()
     style.text = style.mossy.sidebar_text or style.text
     style.dim = style.mossy.sidebar_muted or style.dim
   end
-  orig_draw(self)
+  local ok_d, err_d = pcall(orig_draw, self)
   style.background2 = old_bg2
   style.background3 = old_bg3
   style.text = old_text
   style.dim = old_dim
+  if not ok_d then error(err_d) end
 
   -- "EXPLORER" header band (tree rows offset cleanly below via get_content_offset)
   core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
@@ -247,7 +248,6 @@ function TreeView:draw()
 
   if hovered then
     renderer.draw_rect(btn_x, self.position.y + 2 * SCALE, btn_w, hdr_h - 4 * SCALE, (style.mossy and style.mossy.hover_row) or style.line_highlight)
-    core.request_cursor("hand")
   end
 
   local iw = ifont:get_width(icon)
@@ -316,6 +316,16 @@ function TreeView:on_mouse_moved(x, y, dx, dy)
     self.dnd_item = nil
     self.is_dragging = false
     return
+  end
+  local hdr_h = HDR_H_BASE * SCALE
+  if y >= self.position.y and y <= self.position.y + hdr_h then
+    local btn_w = 24 * SCALE
+    local btn_x = self.position.x + self.size.x - btn_w - 4 * SCALE
+    if x >= btn_x and x <= btn_x + btn_w then
+      core.request_cursor("hand")
+    else
+      core.request_cursor("arrow")
+    end
   end
   local res = orig_on_mouse_moved and orig_on_mouse_moved(self, x, y, dx, dy)
   

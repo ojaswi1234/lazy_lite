@@ -25,15 +25,17 @@ function common.fuzzy_match(haystack, needle, files)
   return orig_fuzzy_match(haystack, needle, files)
 end
 
--- [ULTRA-LIGHTWEIGHT AUTOSTART]
--- We auto-start servers for seamless UX (autocomplete, hovers), but
--- completely neuter their background indexing to save RAM and CPU.
-config.plugins.lsp.autostart_server = true
-config.plugins.lsp.is_enabled = true
+-- [ULTRA-LIGHTWEIGHT ON-DEMAND LSP]
+-- Respect init.lua's disabled autostart unless explicitly turned on; toggle anytime via Alt+L / Ctrl+Alt+L.
+if config.plugins.lsp.autostart_server == nil then
+  config.plugins.lsp.autostart_server = false
+end
+if config.plugins.lsp.is_enabled == nil then
+  config.plugins.lsp.is_enabled = config.plugins.lsp.autostart_server
+end
 
--- Troubleshooting & Logging for Language Servers
--- Enables verbose stderr logging (fixes silent crashes on Windows due to cmd.exe wrapper)
-config.plugins.lsp.log_server_stderr = true
+-- Keep server verbosity quiet by default to save disk I/O and RAM
+config.plugins.lsp.log_server_stderr = false
 
 -- Enhanced Autocomplete & Inline Diagnostics Configuration
 config.plugins.autocomplete.min_len = 1        -- Trigger suggestions instantly on 1st character (like VS Code)
@@ -49,7 +51,10 @@ config.plugins.lsp.stop_unneeded_servers = true  -- Instantly kill servers when 
 config.plugins.lsp.more_yielding = true          -- Prevents editor freezing during heavy background parsing
 config.plugins.lsp.force_verbosity_off = true    -- Disables heavy server logging to save disk I/O and RAM
 
-if lspconfig then
+local _lsp_servers_configured = false
+local function ensure_lsp_servers_configured()
+  if _lsp_servers_configured or not lspconfig then return end
+  _lsp_servers_configured = true
   --------------------------------------------------------------------------------
   -- RESOURCE OPTIMIZED LANGUAGE SERVERS WITH PRE-FLIGHT EXISTENCE CHECKS
   --------------------------------------------------------------------------------
@@ -160,11 +165,19 @@ if lspconfig then
   end
 end
 
+if config.plugins.lsp.autostart_server then
+  core.add_thread(function()
+    coroutine.yield()
+    ensure_lsp_servers_configured()
+  end)
+end
+
 -- Command for toggling LSP on demand
 command.add(nil, {
   ["lsp:toggle-servers"] = function()
     config.plugins.lsp.is_enabled = not config.plugins.lsp.is_enabled
     if config.plugins.lsp.is_enabled then
+      ensure_lsp_servers_configured()
       lsp.start_servers()
       core.log("[LSP] Enabled — Language Servers started")
     else
@@ -194,6 +207,5 @@ keymap.add {
   
   -- Custom Quality of Life additions
   ["ctrl+alt+l"]  = "lsp:toggle-servers",
-  ["alt+l"]       = "lsp:toggle-servers",
   ["ctrl+space"]  = "autocomplete:trigger"
 }

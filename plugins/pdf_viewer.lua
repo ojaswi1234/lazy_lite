@@ -643,7 +643,7 @@ function PdfView:update()
 
   local dt = core.frame_delta or (1 / (config.fps or 60))
   if self.zoom_to and math.abs(self.zoom_to - (self.zoom or 1.0)) > 0.002 then
-    local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, 18, dt)
+    local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, dt, 18, 0.002)
     if math.abs(self.zoom_to - next_z) <= 0.002 then next_z = self.zoom_to end
     self:_apply_zoom(next_z, self._zoom_anchor_x, self._zoom_anchor_y)
   elseif self.zoom_to and self.zoom ~= self.zoom_to then
@@ -652,13 +652,13 @@ function PdfView:update()
 
   local pan_moving = false
   if self.pan_to_x and math.abs(self.pan_to_x - (self.pan_x or 0)) > 0.25 then
-    self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, 16, dt)
+    self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, dt, 16)
     pan_moving = true
   else
     self.pan_x = self.pan_to_x or self.pan_x or 0
   end
   if self.pan_to_y and math.abs(self.pan_to_y - (self.pan_y or 0)) > 0.25 then
-    self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, 16, dt)
+    self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, dt, 16)
     pan_moving = true
   else
     self.pan_y = self.pan_to_y or self.pan_y or 0
@@ -1887,7 +1887,6 @@ keymap.add {
   ["ctrl+insert"]    = "pdf:copy",
   ["ctrl+a"]         = "pdf:select-all",
   ["alt+p"]          = "pdf:open-file",
-  ["ctrl+alt+p"]     = "pdf:open-file",
 }
 
 return PdfView

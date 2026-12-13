@@ -18,10 +18,24 @@ end
 local command = require "core.command"
 local keymap = require "core.keymap"
 local View = require "core.view"
+local DocView = require "core.docview"
 local style = require "core.style"
 local common = require "core.common"
 
 local MarkdownView = View:extend()
+
+local function is_markdown_doc(doc)
+  if not doc then return false end
+  local name = (doc.filename or doc.name or ""):lower()
+  if name:match("%.md$") or name:match("%.markdown$") or name:match("%.mdx$") then
+    return true
+  end
+  return doc.syntax and doc.syntax.name == "Markdown" or false
+end
+
+local function point_in_rect(x, y, r)
+  return r and x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h
+end
 
 local ok_math_renderer, math_renderer = pcall(require, "libraries.math_renderer")
 if not ok_math_renderer then math_renderer = nil end
@@ -160,12 +174,17 @@ function MarkdownView:new(doc)
   self._content_h = 0
   self.links = {}
   self.buttons = {}
+  self.floating_buttons = {}
   self.hovered_btn_id = nil
   self.hovered_link_url = nil
   self.anchors = {}
   self.image_cache = {}
   self.image_scales = {}
   self._image_version = 0
+  self._ui_version = 0
+  self.details_open = {}
+  self.collapsed_headings = {}
+  self.table_sorts = {}
   self.zoom_timer = {}
   self.copy_flash_id = nil
   self.copy_flash_until = 0
@@ -207,8 +226,10 @@ function MarkdownView:set_target_size(axis, value)
   return false
 end
 
+MarkdownView.try_close = DocView.try_close
+
 function MarkdownView:get_name()
-  local cur_name = self.doc and (self.doc.filename or self.doc.name) or "Untitled"
+  local cur_name = self.doc and (self.doc.get_name and self.doc:get_name() or self.doc.filename or self.doc.name) or "Untitled"
   return "Preview: " .. cur_name
 end
 
@@ -701,14 +722,14 @@ local function layout_md_table(blk, fonts, max_w)
   blk.h = blk.hdr_h + cur_y + math.floor(12 * sc)
 end
 
-local function build_md_table(raw_lines, fonts, max_w)
+local function build_md_table(raw_lines, fonts, max_w, sort_spec, start_line)
   local all_rows = {}
   for _, l in ipairs(raw_lines) do
     table.insert(all_rows, split_table_row(l))
   end
   if #all_rows == 0 then return nil end
 
-  local headers = all_rows[1]
+  local headers = { table.unpack(all_rows[1]) }
   local num_cols = #headers
   if num_cols == 0 then return nil end
 
@@ -723,6 +744,32 @@ local function build_md_table(raw_lines, fonts, max_w)
   end
   for c = 1, num_cols do
     if not aligns[c] then aligns[c] = "left" end
+  end
+
+  local data_rows = {}
+  for i = data_start, #all_rows do
+    table.insert(data_rows, { row = all_rows[i], orig_idx = i })
+  end
+  local sort_col = sort_spec and sort_spec.col
+  local sort_dir = sort_spec and sort_spec.dir
+  if sort_col and (sort_dir == "asc" or sort_dir == "desc") and sort_col >= 1 and sort_col <= num_cols then
+    table.sort(data_rows, function(a, b)
+      local va = tostring((a.row and a.row[sort_col]) or "")
+      local vb = tostring((b.row and b.row[sort_col]) or "")
+      local na, nb = tonumber(va), tonumber(vb)
+      if na and nb then
+        if na ~= nb then
+          return (sort_dir == "asc") and (na < nb) or (na > nb)
+        end
+      else
+        local la, lb = va:lower(), vb:lower()
+        if la ~= lb then
+          return (sort_dir == "asc") and (la < lb) or (la > lb)
+        end
+      end
+      return a.orig_idx < b.orig_idx
+    end)
+    headers[sort_col] = headers[sort_col] .. (sort_dir == "asc" and " ▲" or " ▼")
   end
 
   local function measure_segs(segs, default_f)
@@ -752,8 +799,8 @@ local function build_md_table(raw_lines, fonts, max_w)
   end
 
   local parsed_rows = {}
-  for i = data_start, #all_rows do
-    local r = all_rows[i]
+  for _, dr in ipairs(data_rows) do
+    local r = dr.row
     local r_segs = {}
     for c = 1, num_cols do
       local segs = parse_inline_segments(r[c] or "")
@@ -768,6 +815,9 @@ local function build_md_table(raw_lines, fonts, max_w)
 
   local blk = {
     type = "table",
+    source_line = start_line,
+    sort_col = sort_col,
+    sort_dir = sort_dir,
     headers = headers,
     parsed_headers = parsed_headers,
     parsed_rows = parsed_rows,
@@ -787,48 +837,9 @@ local function is_hr_line(s)
   return compact:match("^%-%-%-+$") or compact:match("^%*%*%*+$") or compact:match("^___+$")
 end
 
-function MarkdownView:_compile_document(max_w)
-  local doc = self.doc
-  local change_id = doc and doc.get_change_id and doc:get_change_id() or 0
-  local cw = math.max(120, math.floor(max_w))
-  local img_ver = self._image_version or 0
-  if self._compiled and self._compiled.change_id == change_id and self._compiled.max_w == cw and self._compiled.img_ver == img_ver then
-    return self._compiled
-  end
-
-  local fonts = self.fonts
+function MarkdownView:_parse_blocks_range(lines, i_start, i_end, fonts, cw, blocks, indent_lvl)
   local sc = SCALE or 1
-  local lines = {}
-  for _, raw in ipairs((doc and doc.lines) or {}) do
-    table.insert(lines, (raw:gsub("[\r\n]", "")))
-  end
-
-  local blocks = {}
-  local i = 1
-  local n = #lines
-
-  -- 1. Optional YAML frontmatter at top of file
-  if n >= 3 and lines[1]:match("^%-%-%-%s*$") then
-    local fm_end = nil
-    for j = 2, math.min(n, 40) do
-      if lines[j]:match("^%-%-%-%s*$") or lines[j]:match("^%.%.%.%s*$") then
-        fm_end = j
-        break
-      end
-    end
-    if fm_end then
-      local fm_items = {}
-      for k = 2, fm_end - 1 do
-        local l = lines[k]:match("^%s*(.-)%s*$")
-        if l ~= "" then table.insert(fm_items, l) end
-      end
-      if #fm_items > 0 then
-        table.insert(blocks, { type = "frontmatter", lines = fm_items })
-      end
-      i = fm_end + 1
-    end
-  end
-
+  local i = i_start
   local in_html_comment = false
   local para_buf = {}
 
@@ -844,15 +855,14 @@ function MarkdownView:_compile_document(max_w)
     end
     local ptext = table.concat(joined):gsub("<[bB][rR]%s*/?>", "\n"):gsub("%s+$", "")
     if ptext ~= "" then
-      table.insert(blocks, { type = "paragraph", text = ptext })
+      table.insert(blocks, { type = "paragraph", text = ptext, details_indent = indent_lvl or 0 })
     end
     para_buf = {}
   end
 
-  while i <= n do
+  while i <= i_end do
     local line = lines[i]
 
-    -- Multi-line HTML comment skip
     if in_html_comment then
       local c_end = line:find("-->", 1, true)
       if c_end then
@@ -868,7 +878,6 @@ function MarkdownView:_compile_document(max_w)
       end
     end
 
-    -- Strip inline HTML comments (<!-- ... -->) or open multi-line comment
     if line:find("<!--", 1, true) then
       line = line:gsub("<!%-%-.-%-%->", "")
       local open_pos = line:find("<!--", 1, true)
@@ -883,10 +892,97 @@ function MarkdownView:_compile_document(max_w)
       end
     end
 
+    -- Collapsible HTML <details> / <summary> accordion
+    local det_attrs, det_rest = line:match("^%s*<[dD][eE][tT][aA][iI][lL][sS]([^>]*)>(.*)$")
+    if det_attrs then
+      flush_paragraph()
+      local start_ln = i
+      local default_open = det_attrs:lower():find("%f[%a]open%f[%A]") ~= nil
+      local summary_text = det_rest:match("<[sS][uU][mM][mM][aA][rR][yY][^>]*>(.-)</[sS][uU][mM][mM][aA][rR][yY]>")
+      local inner_start = i + 1
+      local inner_end = i_end
+      local close_ln = nil
+
+      if det_rest:find("</[dD][eE][tT][aA][iI][lL][sS]>", 1, false) then
+        close_ln = i
+        inner_end = i - 1
+      else
+        local depth = 1
+        local scan_fence = nil
+        local j = i + 1
+        while j <= i_end do
+          local sl = lines[j]
+          local _, fc, fl = sl:match("^(%s*)([`~])([`~]*)")
+          if fc and (1 + #fl) >= 3 then
+            if scan_fence == fc then scan_fence = nil elseif not scan_fence then scan_fence = fc end
+          elseif not scan_fence then
+            if sl:match("^%s*<[dD][eE][tT][aA][iI][lL][sS][^>]*>") then
+              depth = depth + 1
+            elseif sl:match("</[dD][eE][tT][aA][iI][lL][sS]>") then
+              depth = depth - 1
+              if depth == 0 then
+                close_ln = j
+                inner_end = j - 1
+                break
+              end
+            end
+          end
+          j = j + 1
+        end
+      end
+
+      if not summary_text and inner_start <= inner_end then
+        local sl1 = lines[inner_start]
+        local inline_sum = sl1:match("<[sS][uU][mM][mM][aA][rR][yY][^>]*>(.-)</[sS][uU][mM][mM][aA][rR][yY]>")
+        if inline_sum then
+          summary_text = inline_sum
+          inner_start = inner_start + 1
+        elseif sl1:match("<[sS][uU][mM][mM][aA][rR][yY][^>]*>") then
+          local sum_parts = { (sl1:gsub("^.*<[sS][uU][mM][mM][aA][rR][yY][^>]*>", "")) }
+          local k = inner_start + 1
+          while k <= inner_end do
+            local skl = lines[k]
+            if skl:find("</[sS][uU][mM][mM][aA][rR][yY]>", 1, false) then
+              table.insert(sum_parts, (skl:gsub("</[sS][uU][mM][mM][aA][rR][yY]>.*$", "")))
+              inner_start = k + 1
+              break
+            end
+            table.insert(sum_parts, skl:match("^%s*(.-)%s*$"))
+            k = k + 1
+          end
+          summary_text = table.concat(sum_parts, " ")
+        end
+      end
+
+      summary_text = (summary_text or "Details"):gsub("<[^>]+>", ""):match("^%s*(.-)%s*$")
+      if summary_text == "" then summary_text = "Details" end
+
+      local det_key = "details_" .. tostring(start_ln) .. "_" .. summary_text
+      if self.details_open[det_key] == nil then
+        self.details_open[det_key] = default_open
+      end
+      local is_open = self.details_open[det_key] == true
+
+      table.insert(blocks, {
+        type = "details_header",
+        key = det_key,
+        open = is_open,
+        summary = summary_text,
+        source_line = start_ln,
+        details_indent = indent_lvl or 0,
+      })
+      if is_open and inner_start <= inner_end then
+        local inner_cw = math.max(80 * sc, cw - math.floor(14 * sc))
+        self:_parse_blocks_range(lines, inner_start, inner_end, fonts, inner_cw, blocks, (indent_lvl or 0) + 1)
+      end
+      i = close_ln and (close_ln + 1) or (i_end + 1)
+      goto next_line
+    end
+
     -- Blank line
     if line:match("^%s*$") then
       flush_paragraph()
-      table.insert(blocks, { type = "spacer", h = math.floor(fonts.normal:get_height() * 0.45) })
+      table.insert(blocks, { type = "spacer", h = math.floor(fonts.normal:get_height() * 0.45), details_indent = indent_lvl or 0 })
       i = i + 1
       goto next_line
     end
@@ -904,7 +1000,7 @@ function MarkdownView:_compile_document(max_w)
         local lang = (lang_tag:match("^%s*([%w_%-%+%.#]+)") or "")
         local code_lines = {}
         i = i + 1
-        while i <= n do
+        while i <= i_end do
           local cl = lines[i]
           local close_m = cl:match("^%s*(" .. fence_ch:rep(full_fence_len) .. "+)%s*$")
           if close_m then
@@ -919,6 +1015,7 @@ function MarkdownView:_compile_document(max_w)
           lang = lang,
           lines = code_lines,
           raw_text = table.concat(code_lines, "\n"),
+          details_indent = indent_lvl or 0,
         })
         goto next_line
       end
@@ -933,22 +1030,22 @@ function MarkdownView:_compile_document(max_w)
     if img_raw then
       flush_paragraph()
       local img_url = (img_raw:match('^%s*<([^>]+)>') or img_raw:match('^%s*([^%s"]+)') or img_raw):match("^%s*(.-)%s*$")
-      table.insert(blocks, { type = "image", alt = img_alt or "Image", url = img_url })
+      table.insert(blocks, { type = "image", alt = img_alt or "Image", url = img_url, details_indent = indent_lvl or 0 })
       i = i + 1
       goto next_line
     end
 
     -- Setext Heading lookahead (line followed by === or ---)
-    if i < n and not line:match("^%s*[#>*%-%d|]") then
+    if i < i_end and not line:match("^%s*[#>*%-%d|]") then
       local nxt = lines[i + 1]
       if nxt:match("^%s*===+%s*$") then
         flush_paragraph()
-        table.insert(blocks, { type = "heading", level = 1, text = line:match("^%s*(.-)%s*$") })
+        table.insert(blocks, { type = "heading", level = 1, text = line:match("^%s*(.-)%s*$"), source_line = i, details_indent = indent_lvl or 0 })
         i = i + 2
         goto next_line
       elseif nxt:match("^%s*%-%-%-+%s*$") then
         flush_paragraph()
-        table.insert(blocks, { type = "heading", level = 2, text = line:match("^%s*(.-)%s*$") })
+        table.insert(blocks, { type = "heading", level = 2, text = line:match("^%s*(.-)%s*$"), source_line = i, details_indent = indent_lvl or 0 })
         i = i + 2
         goto next_line
       end
@@ -959,7 +1056,7 @@ function MarkdownView:_compile_document(max_w)
     if hashes and #hashes <= 6 then
       flush_paragraph()
       h_text = (h_text:gsub("%s+#+%s*$", ""))
-      table.insert(blocks, { type = "heading", level = #hashes, text = h_text })
+      table.insert(blocks, { type = "heading", level = #hashes, text = h_text, source_line = i, details_indent = indent_lvl or 0 })
       i = i + 1
       goto next_line
     end
@@ -967,25 +1064,28 @@ function MarkdownView:_compile_document(max_w)
     -- Horizontal Rule (---, ***, ___)
     if is_hr_line(line) then
       flush_paragraph()
-      table.insert(blocks, { type = "hr" })
+      table.insert(blocks, { type = "hr", details_indent = indent_lvl or 0 })
       i = i + 1
       goto next_line
     end
 
     -- GFM Pipe Table (require header + divider row, OR >= 2 pipe rows)
-    if line:find("|", 1, true) and i < n and lines[i + 1]:find("|", 1, true) then
+    if line:find("|", 1, true) and i < i_end and lines[i + 1]:find("|", 1, true) then
       local row2_cells = split_table_row(lines[i + 1])
       local is_sep = is_table_separator_row(row2_cells)
       local looks_like_table = is_sep or (line:match("^%s*|") and lines[i + 1]:match("^%s*|"))
       if looks_like_table then
         flush_paragraph()
+        local tbl_start_line = i
         local tbl_lines = {}
-        while i <= n and lines[i]:find("|", 1, true) and not lines[i]:match("^%s*$") do
+        while i <= i_end and lines[i]:find("|", 1, true) and not lines[i]:match("^%s*$") do
           table.insert(tbl_lines, lines[i])
           i = i + 1
         end
-        local tbl_blk = build_md_table(tbl_lines, fonts, cw)
+        local sort_spec = self.table_sorts and self.table_sorts["tbl_" .. tostring(tbl_start_line)]
+        local tbl_blk = build_md_table(tbl_lines, fonts, cw, sort_spec, tbl_start_line)
         if tbl_blk then
+          tbl_blk.details_indent = indent_lvl or 0
           table.insert(blocks, tbl_blk)
           goto next_line
         end
@@ -997,7 +1097,7 @@ function MarkdownView:_compile_document(max_w)
       flush_paragraph()
       local q_lines = {}
       local max_depth = 1
-      while i <= n and lines[i]:match("^%s*>") do
+      while i <= i_end and lines[i]:match("^%s*>") do
         local depth = 0
         local rest = lines[i]:match("^%s*(.*)$")
         while rest:sub(1, 1) == ">" do
@@ -1025,13 +1125,40 @@ function MarkdownView:_compile_document(max_w)
         depth = math.min(max_depth, 3),
         callout = callout_kind,
         text = q_text,
+        details_indent = indent_lvl or 0,
       })
       goto next_line
     end
 
-    -- Lists: Task (- [ ] / - [x]), Unordered (- / * / +), Ordered (1. / 1))
-    local l_ind, task_mark, l_body = line:match("^(%s*)[%-%*%+]%s+%[([ xX])%]%s+(.*)$")
+    -- Standalone HTML <input type="checkbox"> line
+    local html_pre_ind, html_cb_tag, html_cb_body = line:match("^(%s*)(<input[^>]*type=[\"']?checkbox[\"']?[^>]*>)%s*(.*)$")
+    if html_cb_tag then
+      flush_paragraph()
+      local src_line = i
+      local level = math.min(4, math.floor(#(html_pre_ind or "") / 2))
+      local is_checked = html_cb_tag:lower():find("%f[%a]checked%f[%A]") ~= nil
+      table.insert(blocks, {
+        type = "list_item",
+        kind = "task",
+        html_checkbox = true,
+        checked = is_checked,
+        source_line = src_line,
+        level = level,
+        text = (html_cb_body or ""):gsub("<[^>]+>", ""):gsub("<[bB][rR]%s*/?>", "\n"),
+        details_indent = indent_lvl or 0,
+      })
+      i = i + 1
+      goto next_line
+    end
+
+    -- Lists: Task (- [ ] / * [x] / 1. [ ]), Unordered (- / * / +), Ordered (1. / 1))
+    local list_src_line = i
+    local l_ind, task_mark, l_body = line:match("^(%s*)[%-%*%+]%s+%[([ xX])%]%s*(.*)$")
     local list_kind, list_marker = "task", nil
+    if not l_body then
+      l_ind, list_marker, task_mark, l_body = line:match("^(%s*)(%d+[%.%)])%s+%[([ xX])%]%s*(.*)$")
+      list_kind = "task"
+    end
     if not l_body then
       l_ind, l_body = line:match("^(%s*)[%-%*%+]%s+(.*)$")
       list_kind = "bullet"
@@ -1044,11 +1171,12 @@ function MarkdownView:_compile_document(max_w)
       flush_paragraph()
       local level = math.min(4, math.floor(#(l_ind or "") / 2))
       local item_parts = { l_body }
-      -- Collect soft-indented continuation lines belonging to this list item
-      while i + 1 <= n do
+      while i + 1 <= i_end do
         local nxt = lines[i + 1]
         if nxt:match("^%s*$") or nxt:match("^%s*```") or nxt:match("^%s*~~~") or nxt:match("^%s*#+%s")
            or nxt:match("^%s*>") or nxt:match("^%s*|") or is_hr_line(nxt)
+           or nxt:match("^%s*<[dD][eE][tT][aA][iI][lL][sS]") or nxt:match("^%s*</[dD][eE][tT][aA][iI][lL][sS]>")
+           or nxt:match("^%s*<input[^>]*type=[\"']?checkbox")
            or nxt:match("^%s*[%-%*%+]%s+") or nxt:match("^%s*%d+[%.%)]%s+") then
           break
         end
@@ -1059,9 +1187,11 @@ function MarkdownView:_compile_document(max_w)
         type = "list_item",
         kind = list_kind,
         checked = (task_mark == "x" or task_mark == "X"),
+        source_line = list_src_line,
         marker = list_marker,
         level = level,
         text = table.concat(item_parts, " "):gsub("<[bB][rR]%s*/?>", "\n"),
+        details_indent = indent_lvl or 0,
       })
       i = i + 1
       goto next_line
@@ -1070,7 +1200,7 @@ function MarkdownView:_compile_document(max_w)
     -- GitHub/Chat timestamps (preserve legacy chat header indicator cleanly)
     if (line:match("ago%s*$") or line:match("edited.*$")) and #line < 60 then
       flush_paragraph()
-      table.insert(blocks, { type = "chat_header", text = line })
+      table.insert(blocks, { type = "chat_header", text = line, details_indent = indent_lvl or 0 })
       i = i + 1
       goto next_line
     end
@@ -1080,112 +1210,209 @@ function MarkdownView:_compile_document(max_w)
     ::next_line::
   end
   flush_paragraph()
+end
 
-  -- Precompute layout coordinates (y_rel, h, wrapped lines) for deterministic scrolling
+function MarkdownView:_compile_document(max_w)
+  local doc = self.doc
+  local change_id = doc and doc.get_change_id and doc:get_change_id() or 0
+  local cw = math.max(120, math.floor(max_w))
+  local img_ver = self._image_version or 0
+  local ui_ver = self._ui_version or 0
+  if self._compiled and self._compiled.change_id == change_id and self._compiled.max_w == cw
+     and self._compiled.img_ver == img_ver and self._compiled.ui_ver == ui_ver then
+    return self._compiled
+  end
+
+  local fonts = self.fonts
+  local sc = SCALE or 1
+  local lines = {}
+  for idx, raw in ipairs((doc and doc.lines) or {}) do
+    local cleaned = raw:gsub("[\r\n]", "")
+    if idx == 1 then cleaned = cleaned:gsub("^\239\187\191", "") end
+    table.insert(lines, cleaned)
+  end
+
+  local blocks = {}
+  local i = 1
+  local n = #lines
+
+  -- 1. Optional YAML frontmatter at top of file
+  if n >= 3 and lines[1]:match("^%-%-%-%s*$") then
+    local fm_end = nil
+    for j = 2, math.min(n, 40) do
+      if lines[j]:match("^%-%-%-%s*$") or lines[j]:match("^%.%.%.%s*$") then
+        fm_end = j
+        break
+      end
+    end
+    if fm_end then
+      local fm_items = {}
+      for k = 2, fm_end - 1 do
+        local l = lines[k]:match("^%s*(.-)%s*$")
+        if l ~= "" then table.insert(fm_items, l) end
+      end
+      if #fm_items > 0 then
+        table.insert(blocks, { type = "frontmatter", lines = fm_items, details_indent = 0 })
+      end
+      i = fm_end + 1
+    end
+  end
+
+  self:_parse_blocks_range(lines, i, n, fonts, cw, blocks, 0)
+
+  -- Precompute layout coordinates (y_rel, h, wrapped lines), heading folds, & task stats
   local cur_y = 0
   local max_content_w = cw
   local anchors = {}
+  local fold_level = nil
+  local fold_indent = 0
+  local task_total, task_done = 0, 0
+  local first_unchecked_y = nil
 
   for _, blk in ipairs(blocks) do
-    blk.y_rel = cur_y
-    if blk.type == "spacer" then
-      cur_y = cur_y + (blk.h or 8)
-    elseif blk.type == "frontmatter" then
-      local fh = fonts.small:get_height() + math.floor(4 * sc)
-      blk.line_h = fh
-      blk.h = math.floor(12 * sc) + #blk.lines * fh + math.floor(8 * sc)
-      cur_y = cur_y + blk.h
-    elseif blk.type == "hr" then
-      blk.h = math.floor(fonts.normal:get_height() + 8 * sc)
-      cur_y = cur_y + blk.h
-    elseif blk.type == "heading" then
-      local hf = fonts["h" .. tostring(blk.level)] or fonts.h1
-      local segs = parse_inline_segments(blk.text)
-      blk.font = hf
-      blk.wrapped = wrap_styled_segments(segs, fonts, hf, cw, "heading")
-      blk.line_h = math.floor(hf:get_height() + 4 * sc)
-      local pad_top = (blk.level <= 2) and math.floor(10 * sc) or math.floor(6 * sc)
-      local pad_bot = (blk.level <= 2) and math.floor(8 * sc) or math.floor(4 * sc)
-      blk.pad_top = pad_top
-      blk.h = pad_top + #blk.wrapped * blk.line_h + pad_bot
-      local slug = slugify_heading(blk.text)
-      if slug ~= "" and not anchors[slug] then
-        blk.slug = slug
-        anchors[slug] = cur_y
+    local d_ind = blk.details_indent or 0
+    local blk_w = math.max(80 * sc, cw - d_ind * math.floor(14 * sc))
+
+    if fold_level then
+      if blk.type == "details_header" and d_ind < fold_indent then
+        fold_level = nil
+      elseif blk.type == "heading" and blk.level <= fold_level and d_ind <= fold_indent then
+        fold_level = nil
       end
-      cur_y = cur_y + blk.h
-    elseif blk.type == "paragraph" then
-      local segs = parse_inline_segments(blk.text)
-      blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, cw)
-      blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
-      blk.h = #blk.wrapped * blk.line_h + math.floor(4 * sc)
-      cur_y = cur_y + blk.h
-    elseif blk.type == "chat_header" then
-      local segs = parse_inline_segments(blk.text)
-      blk.wrapped = wrap_styled_segments(segs, fonts, fonts.bold, cw)
-      blk.line_h = math.floor(fonts.bold:get_height() + 4 * sc)
-      blk.h = math.floor(12 * sc) + #blk.wrapped * blk.line_h
-      cur_y = cur_y + blk.h
-    elseif blk.type == "list_item" then
-      local indent_w = math.floor((blk.level or 0) * 18 * sc)
-      local mark_str = "• "
-      if blk.kind == "task" then
-        mark_str = blk.checked and "[x] " or "[ ] "
-      elseif blk.kind == "ordered" then
-        mark_str = (blk.marker or "1.") .. " "
-      elseif blk.level == 1 then
-        mark_str = "◦ "
-      elseif blk.level >= 2 then
-        mark_str = "▪ "
+    end
+
+    if fold_level then
+      blk.hidden_by_fold = true
+      blk.h = 0
+      blk.y_rel = cur_y
+    else
+      blk.hidden_by_fold = false
+      blk.y_rel = cur_y
+      if blk.type == "spacer" then
+        cur_y = cur_y + (blk.h or 8)
+      elseif blk.type == "details_header" then
+        local segs = parse_inline_segments(blk.summary or "Details")
+        blk.wrapped = wrap_styled_segments(segs, fonts, fonts.bold, math.max(40 * sc, blk_w - math.floor(24 * sc)))
+        blk.line_h = math.floor(fonts.bold:get_height() + 4 * sc)
+        blk.pad_v = math.floor(5 * sc)
+        blk.h = blk.pad_v * 2 + #blk.wrapped * blk.line_h + math.floor(4 * sc)
+        cur_y = cur_y + blk.h
+      elseif blk.type == "frontmatter" then
+        local fh = fonts.small:get_height() + math.floor(4 * sc)
+        blk.line_h = fh
+        blk.h = math.floor(12 * sc) + #blk.lines * fh + math.floor(8 * sc)
+        cur_y = cur_y + blk.h
+      elseif blk.type == "hr" then
+        blk.h = math.floor(fonts.normal:get_height() + 8 * sc)
+        cur_y = cur_y + blk.h
+      elseif blk.type == "heading" then
+        local hf = fonts["h" .. tostring(blk.level)] or fonts.h1
+        local h_key = "h_" .. tostring(blk.source_line or 0) .. "_" .. tostring(blk.text or "")
+        blk.fold_key = h_key
+        blk.collapsed = (self.collapsed_headings and self.collapsed_headings[h_key] == true)
+        local segs = parse_inline_segments(blk.text)
+        blk.font = hf
+        blk.wrapped = wrap_styled_segments(segs, fonts, hf, math.max(60 * sc, blk_w - math.floor(24 * sc)), "heading")
+        blk.line_h = math.floor(hf:get_height() + 4 * sc)
+        local pad_top = (blk.level <= 2) and math.floor(10 * sc) or math.floor(6 * sc)
+        local pad_bot = (blk.level <= 2) and math.floor(8 * sc) or math.floor(4 * sc)
+        blk.pad_top = pad_top
+        blk.h = pad_top + #blk.wrapped * blk.line_h + pad_bot
+        local slug = slugify_heading(blk.text)
+        if slug ~= "" and not anchors[slug] then
+          blk.slug = slug
+          anchors[slug] = cur_y
+        end
+        cur_y = cur_y + blk.h
+        if blk.collapsed then
+          fold_level = blk.level
+          fold_indent = d_ind
+        end
+      elseif blk.type == "paragraph" then
+        local segs = parse_inline_segments(blk.text)
+        blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, blk_w)
+        blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
+        blk.h = #blk.wrapped * blk.line_h + math.floor(4 * sc)
+        cur_y = cur_y + blk.h
+      elseif blk.type == "chat_header" then
+        local segs = parse_inline_segments(blk.text)
+        blk.wrapped = wrap_styled_segments(segs, fonts, fonts.bold, blk_w)
+        blk.line_h = math.floor(fonts.bold:get_height() + 4 * sc)
+        blk.h = math.floor(12 * sc) + #blk.wrapped * blk.line_h
+        cur_y = cur_y + blk.h
+      elseif blk.type == "list_item" then
+        local indent_w = math.floor((blk.level or 0) * 18 * sc)
+        local mark_str = "• "
+        if blk.kind == "task" then
+          task_total = task_total + 1
+          if blk.checked then
+            task_done = task_done + 1
+          elseif not first_unchecked_y then
+            first_unchecked_y = cur_y
+          end
+          mark_str = "   "
+          local box_sz = math.max(math.floor(12 * sc), math.floor(fonts.normal:get_height() * 0.72))
+          blk.box_size = box_sz
+          blk.mark_w = box_sz + math.floor(8 * sc)
+        elseif blk.kind == "ordered" then
+          mark_str = (blk.marker or "1.") .. " "
+          blk.mark_w = math.floor(fonts.normal:get_width(mark_str) + 4 * sc)
+        else
+          if blk.level == 1 then
+            mark_str = "◦ "
+          elseif blk.level >= 2 then
+            mark_str = "▪ "
+          end
+          blk.mark_w = math.floor(fonts.normal:get_width(mark_str) + 4 * sc)
+        end
+        blk.indent_w = indent_w
+        blk.mark_str = mark_str
+        local segs = parse_inline_segments(blk.text)
+        local avail = math.max(40 * sc, blk_w - indent_w - blk.mark_w)
+        blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, avail)
+        blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
+        blk.h = math.max(1, #blk.wrapped) * blk.line_h + math.floor(2 * sc)
+        cur_y = cur_y + blk.h
+      elseif blk.type == "blockquote" then
+        local bar_off = math.floor((blk.depth or 1) * 8 * sc + 10 * sc)
+        local avail = math.max(40 * sc, blk_w - bar_off - math.floor(10 * sc))
+        local segs = parse_inline_segments(blk.text)
+        blk.bar_off = bar_off
+        blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, avail)
+        blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
+        blk.callout_h = blk.callout and (fonts.bold:get_height() + math.floor(6 * sc)) or 0
+        blk.h = math.floor(8 * sc) + blk.callout_h + #blk.wrapped * blk.line_h + math.floor(6 * sc)
+        cur_y = cur_y + blk.h
+      elseif blk.type == "code" then
+        local code_lh = math.floor(fonts.code:get_height() + 4 * sc)
+        local hdr_h = math.floor(fonts.small:get_height() + 8 * sc)
+        local max_lw = 0
+        for _, cl in ipairs(blk.lines) do
+          local w = fonts.code:get_width(cl) + math.floor(24 * sc)
+          if w > max_lw then max_lw = w end
+        end
+        if max_lw > max_content_w then max_content_w = max_lw end
+        blk.code_w = math.max(blk_w, max_lw)
+        blk.hdr_h = hdr_h
+        blk.line_h = code_lh
+        blk.pad_v = math.floor(8 * sc)
+        blk.h = math.floor(6 * sc) + hdr_h + math.max(1, #blk.lines) * code_lh + blk.pad_v * 2 + math.floor(6 * sc)
+        cur_y = cur_y + blk.h
+      elseif blk.type == "table" then
+        cur_y = cur_y + (blk.h or 0)
+      elseif blk.type == "image" then
+        local img_data = self:get_image_data(blk.url)
+        if type(img_data) == "table" and img_data.rects then
+          local scale = (self.image_scales and self.image_scales[blk.url]) or 1.5
+          local img_w = math.floor(img_data.w * scale)
+          local img_h = math.floor(img_data.h * scale)
+          if img_w > max_content_w then max_content_w = img_w end
+          blk.h = img_h + math.floor(fonts.normal:get_height() + 18 * sc)
+        else
+          blk.h = fonts.normal:get_height() + math.floor(10 * sc)
+        end
+        cur_y = cur_y + blk.h
       end
-      blk.indent_w = indent_w
-      blk.mark_str = mark_str
-      blk.mark_w = math.floor(fonts.normal:get_width(mark_str) + 4 * sc)
-      local segs = parse_inline_segments(blk.text)
-      local avail = math.max(40 * sc, cw - indent_w - blk.mark_w)
-      blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, avail)
-      blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
-      blk.h = #blk.wrapped * blk.line_h + math.floor(2 * sc)
-      cur_y = cur_y + blk.h
-    elseif blk.type == "blockquote" then
-      local bar_off = math.floor((blk.depth or 1) * 8 * sc + 10 * sc)
-      local avail = math.max(40 * sc, cw - bar_off - math.floor(10 * sc))
-      local segs = parse_inline_segments(blk.text)
-      blk.bar_off = bar_off
-      blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, avail)
-      blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
-      blk.callout_h = blk.callout and (fonts.bold:get_height() + math.floor(6 * sc)) or 0
-      blk.h = math.floor(8 * sc) + blk.callout_h + #blk.wrapped * blk.line_h + math.floor(6 * sc)
-      cur_y = cur_y + blk.h
-    elseif blk.type == "code" then
-      local code_lh = math.floor(fonts.code:get_height() + 4 * sc)
-      local hdr_h = math.floor(fonts.small:get_height() + 8 * sc)
-      local max_lw = 0
-      for _, cl in ipairs(blk.lines) do
-        local w = fonts.code:get_width(cl) + math.floor(24 * sc)
-        if w > max_lw then max_lw = w end
-      end
-      if max_lw > max_content_w then max_content_w = max_lw end
-      blk.code_w = math.max(cw, max_lw)
-      blk.hdr_h = hdr_h
-      blk.line_h = code_lh
-      blk.pad_v = math.floor(8 * sc)
-      blk.h = math.floor(6 * sc) + hdr_h + math.max(1, #blk.lines) * code_lh + blk.pad_v * 2 + math.floor(6 * sc)
-      cur_y = cur_y + blk.h
-    elseif blk.type == "table" then
-      cur_y = cur_y + (blk.h or 0)
-    elseif blk.type == "image" then
-      local img_data = self:get_image_data(blk.url)
-      if type(img_data) == "table" and img_data.rects then
-        local scale = (self.image_scales and self.image_scales[blk.url]) or 1.5
-        local img_w = math.floor(img_data.w * scale)
-        local img_h = math.floor(img_data.h * scale)
-        if img_w > max_content_w then max_content_w = img_w end
-        blk.h = img_h + math.floor(fonts.normal:get_height() + 18 * sc)
-      else
-        blk.h = fonts.normal:get_height() + math.floor(10 * sc)
-      end
-      cur_y = cur_y + blk.h
     end
   end
 
@@ -1193,15 +1420,55 @@ function MarkdownView:_compile_document(max_w)
     change_id = change_id,
     max_w = cw,
     img_ver = img_ver,
+    ui_ver = ui_ver,
     blocks = blocks,
     anchors = anchors,
     total_h = cur_y,
     base_content_w = max_content_w,
     max_content_w = max_content_w,
+    task_total = task_total,
+    task_done = task_done,
+    first_unchecked_y = first_unchecked_y,
   }
   self.anchors = anchors
   self._content_h = cur_y
   return self._compiled
+end
+
+function MarkdownView:_toggle_task(blk)
+  local doc = self.doc
+  if not doc or not blk or not blk.source_line then return false end
+  local ln = blk.source_line
+  local raw = doc.lines and doc.lines[ln]
+  if not raw then return false end
+
+  if blk.html_checkbox then
+    local tag_s, tag_e = raw:find("<input[^>]*type=[\"']?checkbox[\"']?[^>]*>")
+    if not tag_s then return false end
+    local tag = raw:sub(tag_s, tag_e)
+    local has_checked = tag:lower():find("%f[%a]checked%f[%A]") ~= nil
+    local new_tag
+    if has_checked then
+      new_tag = tag:gsub("%s*[cC][hH][eE][cC][kK][eE][dD]%s*=%s*[\"'][^\"']*[\"']", "")
+                   :gsub("%s*[cC][hH][eE][cC][kK][eE][dD]([%s/>])", "%1")
+    else
+      new_tag = tag:gsub("(/?>)$", " checked%1")
+    end
+    doc:remove(ln, tag_s, ln, tag_e + 1)
+    doc:insert(ln, tag_s, new_tag)
+  else
+    local prefix = raw:match("^(%s*[%-%*%+]%s+%[)[ xX]%]")
+      or raw:match("^(%s*%d+[%.%)]%s+%[)[ xX]%]")
+    if not prefix then return false end
+    local col = #prefix + 1
+    local cur_ch = raw:sub(col, col)
+    local new_ch = (cur_ch == "x" or cur_ch == "X") and " " or "x"
+    doc:remove(ln, col, ln, col + 1)
+    doc:insert(ln, col, new_ch)
+  end
+  self._compiled = nil
+  core.redraw = true
+  return true
 end
 
 function MarkdownView:_reflow_images()
@@ -1215,25 +1482,29 @@ function MarkdownView:_reflow_images()
 
   for _, blk in ipairs(compiled.blocks) do
     blk.y_rel = cur_y
-    if blk.slug and not anchors[blk.slug] then
-      anchors[blk.slug] = cur_y
-    end
-    if blk.type == "image" then
-      local img_data = self.image_cache and self.image_cache[blk.url]
-      if type(img_data) == "table" and img_data.rects then
-        local scale = (self.image_scales and self.image_scales[blk.url]) or 1.5
-        local img_w = math.floor(img_data.w * scale)
-        local img_h = math.floor(img_data.h * scale)
-        if img_w > max_content_w then max_content_w = img_w end
-        blk.h = img_h + math.floor(fonts.normal:get_height() + 18 * sc)
-      else
-        blk.h = fonts.normal:get_height() + math.floor(10 * sc)
-      end
-      cur_y = cur_y + blk.h
-    elseif blk.type == "spacer" then
-      cur_y = cur_y + (blk.h or 8)
+    if blk.hidden_by_fold then
+      -- folded content takes 0 height
     else
-      cur_y = cur_y + (blk.h or 0)
+      if blk.slug and not anchors[blk.slug] then
+        anchors[blk.slug] = cur_y
+      end
+      if blk.type == "image" then
+        local img_data = self.image_cache and self.image_cache[blk.url]
+        if type(img_data) == "table" and img_data.rects then
+          local scale = (self.image_scales and self.image_scales[blk.url]) or 1.5
+          local img_w = math.floor(img_data.w * scale)
+          local img_h = math.floor(img_data.h * scale)
+          if img_w > max_content_w then max_content_w = img_w end
+          blk.h = img_h + math.floor(fonts.normal:get_height() + 18 * sc)
+        else
+          blk.h = fonts.normal:get_height() + math.floor(10 * sc)
+        end
+        cur_y = cur_y + blk.h
+      elseif blk.type == "spacer" then
+        cur_y = cur_y + (blk.h or 8)
+      else
+        cur_y = cur_y + (blk.h or 0)
+      end
     end
   end
 
@@ -1262,17 +1533,31 @@ end
 function MarkdownView:_resolve_asset_path(raw_url)
   if not raw_url or raw_url == "" then return raw_url end
   if raw_url:match("^https?://") then return raw_url end
-  if common.is_absolute_path(raw_url) and system.get_file_info(raw_url) then
-    return raw_url
+  local normalized = raw_url:gsub("^[%./\\]+", function(prefix)
+    if prefix:match("^%.[/\\]") then return "" end
+    return prefix
+  end)
+  local function probe(p)
+    if not p or p == "" then return nil end
+    local clean = p:gsub("[/\\]+$", "")
+    if clean == "" then clean = p end
+    if system.get_file_info(clean) then return clean end
+    if clean ~= p and system.get_file_info(p) then return p end
+    return nil
   end
+  if common.is_absolute_path(normalized) then
+    local found = probe(normalized:gsub("[/\\]", PATHSEP))
+    if found then return found end
+  end
+  local rel = normalized:gsub("[/\\]", PATHSEP)
   local doc_dir = self.doc and self.doc.abs_filename and common.dirname(self.doc.abs_filename)
   if doc_dir then
-    local cand = doc_dir .. PATHSEP .. raw_url:gsub("[/\\]", PATHSEP)
-    if system.get_file_info(cand) then return cand end
+    local found = probe(doc_dir .. PATHSEP .. rel)
+    if found then return found end
   end
   if core.project_dir then
-    local cand = core.project_dir .. PATHSEP .. raw_url:gsub("[/\\]", PATHSEP)
-    if system.get_file_info(cand) then return cand end
+    local found = probe(core.project_dir .. PATHSEP .. rel)
+    if found then return found end
   end
   return raw_url
 end
@@ -1395,11 +1680,71 @@ function MarkdownView:_draw_wrapped_lines(wlines, x_start, y_start, lh, base_col
   end
 end
 
+-- Helper: toggle in-place between raw Markdown DocView and rendered MarkdownView in the same tab
+local function toggle_markdown_view(target_view)
+  if not target_view or not target_view.doc then return false end
+  local doc = target_view.doc
+  local root = core.root_view and core.root_view.root_node
+  local node = root and root:get_node_for_view(target_view)
+  if not node or node.type ~= "leaf" then return false end
+  local idx = node:get_view_idx(target_view)
+  if not idx then return false end
+
+  local next_view
+  if target_view.is_markdown_view then
+    doc._md_preview_scroll_y = (target_view.scroll and target_view.scroll.y) or 0
+    next_view = DocView(doc)
+    if doc._md_editor_cursor then
+      local lc = doc._md_editor_cursor
+      pcall(function() doc:set_selection(lc[1], lc[2], lc[3], lc[4]) end)
+    end
+    if doc._md_editor_scroll_y and next_view.scroll then
+      next_view.scroll.y = doc._md_editor_scroll_y
+      next_view.scroll.to.y = doc._md_editor_scroll_y
+    end
+  else
+    if not is_markdown_doc(doc) then return false end
+    local l1, c1, l2, c2 = doc:get_selection()
+    doc._md_editor_cursor = { l1, c1, l2, c2 }
+    doc._md_editor_scroll_y = (target_view.scroll and target_view.scroll.y) or 0
+    next_view = MarkdownView(doc)
+    if doc._md_preview_scroll_y and next_view.scroll then
+      next_view.scroll.y = doc._md_preview_scroll_y
+      next_view.scroll.to.y = doc._md_preview_scroll_y
+    end
+  end
+
+  next_view.position.x, next_view.position.y = target_view.position.x, target_view.position.y
+  next_view.size.x, next_view.size.y = target_view.size.x, target_view.size.y
+  node.views[idx] = next_view
+  node:set_active_view(next_view)
+  core.last_active_view = nil
+  core.redraw = true
+  return true, next_view
+end
+
+local function draw_toggle_pill(font, label, rx, ry, is_hovered, accent, extra_col)
+  local sc = SCALE or 1
+  local pad_x = math.floor(10 * sc)
+  local ph = math.max(math.floor(24 * sc), font:get_height() + math.floor(8 * sc))
+  local pw = font:get_width(label) + pad_x * 2
+  local bg = is_hovered and (style.line_highlight or style.background3 or style.background2)
+    or (style.background2 or style.background3 or style.background)
+  local border_col = is_hovered and accent or (style.divider or style.dim)
+  renderer.draw_rect(rx, ry, pw, ph, bg)
+  draw_outline(rx, ry, pw, ph, border_col)
+  local tx = rx + pad_x
+  local ty = ry + math.floor((ph - font:get_height()) / 2)
+  renderer.draw_text(font, label, tx, ty, extra_col or (is_hovered and accent or style.text))
+  return { x = rx, y = ry, w = pw, h = ph }
+end
+
 -- ── Main Render Loop ────────────────────────────────────────────────────────
 function MarkdownView:draw()
   self:draw_background(style.background)
   self.links = {}
   self.buttons = {}
+  self.floating_buttons = {}
   self.image_scales = self.image_scales or {}
 
   local vx1, vy1 = self.position.x, self.position.y
@@ -1421,36 +1766,123 @@ function MarkdownView:draw()
 
   for bi, blk in ipairs(compiled.blocks) do
     local by = base_y + blk.y_rel
-    if by + (blk.h or 0) >= vy1 and by <= vy2 then
-      if blk.type == "frontmatter" then
-        renderer.draw_rect(base_x, by, max_w, blk.h - math.floor(6 * sc), style.background2 or style.line_highlight)
-        draw_outline(base_x, by, max_w, blk.h - math.floor(6 * sc), style.divider or style.dim)
+    if not blk.hidden_by_fold and by + (blk.h or 0) >= vy1 and by <= vy2 then
+      local d_ind = blk.details_indent or 0
+      local ind_px = d_ind * math.floor(14 * sc)
+      local bx = base_x + ind_px
+      local bw = math.max(80 * sc, max_w - ind_px)
+      if d_ind > 0 and (blk.h or 0) > 0 then
+        renderer.draw_rect(bx - math.floor(9 * sc), by, math.max(1, math.floor(2 * sc)), blk.h, style.divider or style.dim)
+      end
+
+      if blk.type == "details_header" then
+        local det_id = blk.key or ("det_" .. tostring(bi))
+        local is_det_hov = (self.hovered_btn_id == det_id)
+        local box_h = blk.h - math.floor(4 * sc)
+        local bg_col = is_det_hov and (style.line_highlight or style.background3 or style.background2)
+          or (style.background2 or style.line_highlight)
+        renderer.draw_rect(bx, by, bw, box_h, bg_col)
+        draw_outline(bx, by, bw, box_h, is_det_hov and accent or (style.divider or style.dim))
+        local chev = blk.open and "▾" or "▸"
+        local ch_y = by + (blk.pad_v or math.floor(5 * sc)) + math.floor((blk.line_h - self.fonts.bold:get_height()) / 2)
+        renderer.draw_text(self.fonts.bold, chev, bx + math.floor(8 * sc), ch_y, accent)
+        self:_draw_wrapped_lines(blk.wrapped, bx + math.floor(22 * sc), by + (blk.pad_v or math.floor(5 * sc)), blk.line_h, is_det_hov and accent or style.text, vx1, vy1, vx2, vy2)
+        local lx1, ly1 = math.max(vx1, bx), math.max(vy1, by)
+        local lx2, ly2 = math.min(vx2, bx + bw), math.min(vy2, by + box_h)
+        if lx2 > lx1 and ly2 > ly1 then
+          table.insert(self.buttons, {
+            id = det_id, x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1,
+            action = function()
+              self.details_open[blk.key] = not blk.open
+              self._ui_version = (self._ui_version or 0) + 1
+            end
+          })
+        end
+      elseif blk.type == "frontmatter" then
+        renderer.draw_rect(bx, by, bw, blk.h - math.floor(6 * sc), style.background2 or style.line_highlight)
+        draw_outline(bx, by, bw, blk.h - math.floor(6 * sc), style.divider or style.dim)
         local fy = by + math.floor(6 * sc)
         for _, fl in ipairs(blk.lines) do
-          renderer.draw_text(self.fonts.small, fl, base_x + math.floor(10 * sc), fy, style.dim)
+          renderer.draw_text(self.fonts.small, fl, bx + math.floor(10 * sc), fy, style.dim)
           fy = fy + blk.line_h
         end
       elseif blk.type == "hr" then
         local hry = by + math.floor((blk.h or 16) / 2)
-        renderer.draw_rect(base_x, hry, max_w, math.max(1, math.floor(2 * sc)), style.divider or style.dim)
+        renderer.draw_rect(bx, hry, bw, math.max(1, math.floor(2 * sc)), style.divider or style.dim)
       elseif blk.type == "heading" then
         local hcol = (blk.level <= 2) and (syn.keyword or accent or style.text) or (syn.string or accent or style.text)
         local ty = by + (blk.pad_top or 0)
-        self:_draw_wrapped_lines(blk.wrapped, base_x, ty, blk.line_h, hcol, vx1, vy1, vx2, vy2)
+        local fold_id = blk.fold_key or ("fold_" .. tostring(bi))
+        local is_fold_hov = (self.hovered_btn_id == fold_id)
+        local chev_w = math.floor(18 * sc)
+        local chev = blk.collapsed and "▸" or "▾"
+        local chev_col = (blk.collapsed or is_fold_hov) and accent or style.dim
+        local cy = ty + math.max(0, math.floor((blk.line_h - self.fonts.normal:get_height()) / 2))
+        renderer.draw_text(self.fonts.normal, chev, bx + math.floor(2 * sc), cy, chev_col)
+        local fx1, fy1 = math.max(vx1, bx), math.max(vy1, ty)
+        local fx2, fy2 = math.min(vx2, bx + chev_w + math.floor(4 * sc)), math.min(vy2, ty + blk.line_h)
+        if fx2 > fx1 and fy2 > fy1 then
+          table.insert(self.buttons, {
+            id = fold_id, x = fx1, y = fy1, w = fx2 - fx1, h = fy2 - fy1,
+            action = function()
+              self.collapsed_headings[fold_id] = not blk.collapsed
+              self._ui_version = (self._ui_version or 0) + 1
+            end
+          })
+        end
+        self:_draw_wrapped_lines(blk.wrapped, bx + chev_w, ty, blk.line_h, hcol, vx1, vy1, vx2, vy2)
+        if blk.collapsed then
+          local tag = "collapsed"
+          local tw = self.fonts.small:get_width(tag) + math.floor(10 * sc)
+          local tx = bx + bw - tw
+          if tx > bx + chev_w + math.floor(60 * sc) then
+            local th = self.fonts.small:get_height() + math.floor(4 * sc)
+            local tby = ty + math.max(0, math.floor((blk.line_h - th) / 2))
+            renderer.draw_rect(tx, tby, tw, th, style.background2 or style.line_highlight)
+            draw_outline(tx, tby, tw, th, style.divider or style.dim)
+            renderer.draw_text(self.fonts.small, tag, tx + math.floor(5 * sc), tby + math.floor(2 * sc), style.dim)
+          end
+        end
         if blk.level <= 2 then
           local ul_y = by + blk.h - math.floor(4 * sc)
-          renderer.draw_rect(base_x, ul_y, max_w, 1, style.divider or style.dim)
+          renderer.draw_rect(bx, ul_y, bw, 1, style.divider or style.dim)
         end
       elseif blk.type == "paragraph" then
-        self:_draw_wrapped_lines(blk.wrapped, base_x, by, blk.line_h, style.text, vx1, vy1, vx2, vy2)
+        self:_draw_wrapped_lines(blk.wrapped, bx, by, blk.line_h, style.text, vx1, vy1, vx2, vy2)
       elseif blk.type == "chat_header" then
-        renderer.draw_rect(base_x, by + math.floor(2 * sc), max_w, 1, style.dim)
-        self:_draw_wrapped_lines(blk.wrapped, base_x, by + math.floor(6 * sc), blk.line_h, accent, vx1, vy1, vx2, vy2)
+        renderer.draw_rect(bx, by + math.floor(2 * sc), bw, 1, style.dim)
+        self:_draw_wrapped_lines(blk.wrapped, bx, by + math.floor(6 * sc), blk.line_h, accent, vx1, vy1, vx2, vy2)
       elseif blk.type == "list_item" then
-        local ix = base_x + (blk.indent_w or 0)
+        local ix = bx + (blk.indent_w or 0)
         if blk.kind == "task" then
-          local bcol = blk.checked and accent or style.dim
-          renderer.draw_text(self.fonts.bold, blk.checked and "☑ " or "☐ ", ix, by + math.floor(2 * sc), bcol)
+          local box_sz = blk.box_size or math.max(math.floor(12 * sc), math.floor(self.fonts.normal:get_height() * 0.72))
+          local cb_id = "task_" .. tostring(blk.source_line or bi)
+          local is_cb_hov = (self.hovered_btn_id == cb_id)
+          local cb_x = ix + math.floor(1 * sc)
+          local cb_y = by + math.max(1, math.floor((blk.line_h - box_sz) / 2))
+          if blk.checked then
+            local fill_col = is_cb_hov and (syn.keyword or accent) or accent
+            renderer.draw_rect(cb_x, cb_y, box_sz, box_sz, fill_col)
+            local tick = "✓"
+            local tick_w = self.fonts.bold:get_width(tick)
+            local tick_f = self.fonts.bold
+            if tick_w <= 0 then tick = "x"; tick_w = self.fonts.small:get_width(tick); tick_f = self.fonts.small end
+            renderer.draw_text(tick_f, tick, cb_x + math.floor((box_sz - tick_w) / 2), cb_y + math.floor((box_sz - tick_f:get_height()) / 2), style.background)
+          else
+            renderer.draw_rect(cb_x, cb_y, box_sz, box_sz, style.background2 or style.background)
+            draw_outline(cb_x, cb_y, box_sz, box_sz, is_cb_hov and accent or (style.dim or style.text))
+          end
+          local hit_pad = math.floor(4 * sc)
+          local lx1 = math.max(vx1, cb_x - hit_pad)
+          local ly1 = math.max(vy1, by)
+          local lx2 = math.min(vx2, cb_x + box_sz + hit_pad)
+          local ly2 = math.min(vy2, by + blk.line_h)
+          if lx2 > lx1 and ly2 > ly1 then
+            table.insert(self.buttons, {
+              id = cb_id, x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1,
+              action = function() self:_toggle_task(blk) end
+            })
+          end
         else
           renderer.draw_text(self.fonts.bold, blk.mark_str, ix, by + math.floor(2 * sc), accent)
         end
@@ -1459,7 +1891,7 @@ function MarkdownView:draw()
         self:_draw_wrapped_lines(blk.wrapped, tx, by, blk.line_h, tcol, vx1, vy1, vx2, vy2)
       elseif blk.type == "blockquote" then
         local box_h = blk.h - math.floor(6 * sc)
-        renderer.draw_rect(base_x, by, max_w, box_h, style.line_highlight or style.background2)
+        renderer.draw_rect(bx, by, bw, box_h, style.line_highlight or style.background2)
         local bar_col = accent
         local callout_label = nil
         if blk.callout == "WARNING" or blk.callout == "CAUTION" then
@@ -1475,38 +1907,39 @@ function MarkdownView:draw()
           callout_label = "ℹ " .. blk.callout
         end
         for d = 1, (blk.depth or 1) do
-          renderer.draw_rect(base_x + math.floor((d - 1) * 7 * sc), by, math.max(3, math.floor(3 * sc)), box_h, d == 1 and bar_col or style.dim)
+          renderer.draw_rect(bx + math.floor((d - 1) * 7 * sc), by, math.max(3, math.floor(3 * sc)), box_h, d == 1 and bar_col or style.dim)
         end
         local ty = by + math.floor(4 * sc)
         if callout_label then
-          renderer.draw_text(self.fonts.bold, callout_label, base_x + blk.bar_off, ty, bar_col)
+          renderer.draw_text(self.fonts.bold, callout_label, bx + blk.bar_off, ty, bar_col)
           ty = ty + blk.callout_h
         end
-        self:_draw_wrapped_lines(blk.wrapped, base_x + blk.bar_off, ty, blk.line_h, style.dim or style.text, vx1, vy1, vx2, vy2)
+        self:_draw_wrapped_lines(blk.wrapped, bx + blk.bar_off, ty, blk.line_h, style.dim or style.text, vx1, vy1, vx2, vy2)
       elseif blk.type == "code" then
         local box_y = by + math.floor(4 * sc)
         local box_h = blk.h - math.floor(10 * sc)
-        local box_w = math.max(max_w, blk.code_w or max_w)
-        renderer.draw_rect(base_x, box_y, box_w, box_h, style.background2 or style.line_highlight)
-        draw_outline(base_x, box_y, box_w, box_h, style.divider or style.dim)
+        local box_w = math.max(bw, blk.code_w or bw)
+        renderer.draw_rect(bx, box_y, box_w, box_h, style.background2 or style.line_highlight)
+        draw_outline(bx, box_y, box_w, box_h, style.divider or style.dim)
         -- Header strip with language pill & copy button
-        renderer.draw_rect(base_x, box_y, box_w, blk.hdr_h, style.background3 or style.line_highlight)
+        renderer.draw_rect(bx, box_y, box_w, blk.hdr_h, style.background3 or style.line_highlight)
         local lang_lbl = (blk.lang ~= "" and blk.lang or "code")
-        renderer.draw_text(self.fonts.small, lang_lbl, base_x + math.floor(10 * sc), box_y + math.floor((blk.hdr_h - self.fonts.small:get_height()) / 2), style.dim)
+        renderer.draw_text(self.fonts.small, lang_lbl, bx + math.floor(10 * sc), box_y + math.floor((blk.hdr_h - self.fonts.small:get_height()) / 2), style.dim)
 
         local c_id = "code_" .. tostring(bi)
         local is_copied = (self.copy_flash_id == c_id and system.get_time() <= self.copy_flash_until)
+        local is_c_hov = (self.hovered_btn_id == c_id)
         local copy_lbl = is_copied and "Copied!" or "Copy"
         local copy_w = self.fonts.small:get_width(copy_lbl) + math.floor(12 * sc)
-        local copy_x = math.min(base_x + box_w, vx1 + self.size.x - pad_x) - copy_w - math.floor(4 * sc)
-        if copy_x > base_x + math.floor(60 * sc) then
+        local copy_x = math.min(bx + box_w, vx1 + self.size.x - pad_x) - copy_w - math.floor(4 * sc)
+        if copy_x > bx + math.floor(60 * sc) then
           local ch_y = box_y + math.floor((blk.hdr_h - self.fonts.small:get_height()) / 2)
-          renderer.draw_text(self.fonts.small, copy_lbl, copy_x + math.floor(6 * sc), ch_y, is_copied and accent or style.text)
+          renderer.draw_text(self.fonts.small, copy_lbl, copy_x + math.floor(6 * sc), ch_y, (is_copied or is_c_hov) and accent or style.text)
           local lx1, ly1 = math.max(vx1, copy_x), math.max(vy1, box_y)
           local lx2, ly2 = math.min(vx2, copy_x + copy_w), math.min(vy2, box_y + blk.hdr_h)
           if lx2 > lx1 and ly2 > ly1 then
             table.insert(self.buttons, {
-              x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1,
+              id = c_id, x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1,
               action = function()
                 system.set_clipboard(blk.raw_text or "")
                 self.copy_flash_id = c_id
@@ -1521,31 +1954,69 @@ function MarkdownView:draw()
         local ccol = syn.string or style.text
         for _, cl in ipairs(blk.lines) do
           if code_y + blk.line_h >= vy1 and code_y <= vy2 then
-            renderer.draw_text(self.fonts.code, cl, base_x + math.floor(10 * sc), code_y, ccol)
+            renderer.draw_text(self.fonts.code, cl, bx + math.floor(10 * sc), code_y, ccol)
           end
           code_y = code_y + blk.line_h
         end
       elseif blk.type == "table" then
-        local tbl_x = base_x
+        local tbl_x = bx
         local tbl_y = by + math.floor(4 * sc)
         local tbl_w = blk.total_w
         local tbl_h = blk.h - math.floor(12 * sc)
         renderer.draw_rect(tbl_x, tbl_y, tbl_w, tbl_h, style.background)
         draw_outline(tbl_x, tbl_y, tbl_w, tbl_h, style.divider or style.dim)
 
-        -- Header row
+        -- Copy button geometry computed upfront so last column header hitbox doesn't collide
+        local t_id = "tbl_copy_" .. tostring(bi)
+        local is_t_copied = (self.copy_flash_id == t_id and system.get_time() <= self.copy_flash_until)
+        local is_t_hov = (self.hovered_btn_id == t_id)
+        local t_lbl = is_t_copied and "Copied!" or "Copy"
+        local t_bw = self.fonts.small:get_width(t_lbl) + math.floor(10 * sc)
+        local t_bx = tbl_x + tbl_w - t_bw - math.floor(4 * sc)
+        local t_by = tbl_y + math.floor(3 * sc)
+        local t_bh = self.fonts.small:get_height() + math.floor(4 * sc)
+        local show_copy_btn = t_bx > tbl_x + math.floor(40 * sc)
+
+        -- Header row (each column header is clickable to sort)
         renderer.draw_rect(tbl_x, tbl_y, tbl_w, blk.hdr_h, style.background2 or style.line_highlight)
         renderer.draw_rect(tbl_x, tbl_y + blk.hdr_h - 1, tbl_w, 1, style.divider or style.dim)
 
+        local tbl_sort_key = "tbl_" .. tostring(blk.source_line or bi)
         local cur_cx = tbl_x
         for c = 1, #blk.col_widths do
           local cw = blk.col_widths[c]
+          local col_id = tbl_sort_key .. "_col_" .. tostring(c)
+          local is_col_hov = (self.hovered_btn_id == col_id)
+          if is_col_hov or blk.sort_col == c then
+            renderer.draw_rect(cur_cx + 1, tbl_y + 1, math.max(0, cw - 2), math.max(0, blk.hdr_h - 2), style.line_highlight or style.background3 or style.background2)
+          end
           local wlines = blk.wrapped_headers[c]
           local block_h = #wlines * blk.hdr_lh
           local start_cy = tbl_y + math.max(blk.v_pad, math.floor((blk.hdr_h - block_h) / 2))
           core.push_clip_rect(math.max(vx1, cur_cx + math.floor(2 * sc)), math.max(vy1, tbl_y), math.max(0, cw - math.floor(4 * sc)), blk.hdr_h)
           self:_draw_wrapped_lines(wlines, cur_cx + blk.pad_x, start_cy, blk.hdr_lh, accent, vx1, vy1, vx2, vy2, blk.aligns[c], cw, blk.pad_x)
           core.pop_clip_rect()
+
+          local hdr_right = (c == #blk.col_widths and show_copy_btn) and (t_bx - math.floor(2 * sc)) or (cur_cx + cw)
+          local hx1, hy1 = math.max(vx1, cur_cx), math.max(vy1, tbl_y)
+          local hx2, hy2 = math.min(vx2, hdr_right), math.min(vy2, tbl_y + blk.hdr_h)
+          if hx2 > hx1 and hy2 > hy1 and blk.source_line then
+            table.insert(self.buttons, {
+              id = col_id, x = hx1, y = hy1, w = hx2 - hx1, h = hy2 - hy1,
+              action = function()
+                local cur = self.table_sorts[tbl_sort_key]
+                if not cur or cur.col ~= c then
+                  self.table_sorts[tbl_sort_key] = { col = c, dir = "asc" }
+                elseif cur.dir == "asc" then
+                  self.table_sorts[tbl_sort_key] = { col = c, dir = "desc" }
+                else
+                  self.table_sorts[tbl_sort_key] = nil
+                end
+                self._ui_version = (self._ui_version or 0) + 1
+              end
+            })
+          end
+
           if c < #blk.col_widths then
             renderer.draw_rect(cur_cx + cw - 1, tbl_y, 1, blk.hdr_h, style.divider or style.dim)
           end
@@ -1553,21 +2024,14 @@ function MarkdownView:draw()
         end
 
         -- Copy button on table header right
-        local t_id = "tbl_" .. tostring(bi)
-        local is_t_copied = (self.copy_flash_id == t_id and system.get_time() <= self.copy_flash_until)
-        local t_lbl = is_t_copied and "Copied!" or "Copy"
-        local t_bw = self.fonts.small:get_width(t_lbl) + math.floor(10 * sc)
-        local t_bx = tbl_x + tbl_w - t_bw - math.floor(4 * sc)
-        local t_by = tbl_y + math.floor(3 * sc)
-        local t_bh = self.fonts.small:get_height() + math.floor(4 * sc)
-        if t_bx > tbl_x + math.floor(40 * sc) then
+        if show_copy_btn then
           renderer.draw_rect(t_bx, t_by, t_bw, t_bh, style.background3 or style.background)
-          renderer.draw_text(self.fonts.small, t_lbl, t_bx + math.floor(5 * sc), t_by + math.floor(2 * sc), is_t_copied and accent or style.dim)
+          renderer.draw_text(self.fonts.small, t_lbl, t_bx + math.floor(5 * sc), t_by + math.floor(2 * sc), (is_t_copied or is_t_hov) and accent or style.dim)
           local lx1, ly1 = math.max(vx1, t_bx), math.max(vy1, t_by)
           local lx2, ly2 = math.min(vx2, t_bx + t_bw), math.min(vy2, t_by + t_bh)
           if lx2 > lx1 and ly2 > ly1 then
             table.insert(self.buttons, {
-              x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1,
+              id = t_id, x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1,
               action = function()
                 system.set_clipboard(blk.raw_text or "")
                 self.copy_flash_id = t_id
@@ -1611,13 +2075,13 @@ function MarkdownView:draw()
       elseif blk.type == "image" then
         local img_data = self:get_image_data(blk.url)
         if type(img_data) == "string" and img_data == "loading" then
-          renderer.draw_text(self.fonts.normal, "[...] Loading image: " .. (blk.alt ~= "" and blk.alt or blk.url), base_x, by, style.dim)
+          renderer.draw_text(self.fonts.normal, "[...] Loading image: " .. (blk.alt ~= "" and blk.alt or blk.url), bx, by, style.dim)
         elseif type(img_data) == "table" and img_data.rects then
           local scale = self.image_scales[blk.url] or 1.5
           local img_w = img_data.w * scale
           local img_h = img_data.h * scale
-          local lx1, ly1 = math.max(vx1, base_x), math.max(vy1, by)
-          local lx2, ly2 = math.min(vx2, base_x + img_w), math.min(vy2, by + img_h)
+          local lx1, ly1 = math.max(vx1, bx), math.max(vy1, by)
+          local lx2, ly2 = math.min(vx2, bx + img_w), math.min(vy2, by + img_h)
           if lx2 > lx1 and ly2 > ly1 then
             table.insert(self.links, { x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1, url = blk.url })
           end
@@ -1630,7 +2094,7 @@ function MarkdownView:draw()
                 rcol = { r[4], r[5], r[6], 255 }
                 r.color = rcol
               end
-              renderer.draw_rect(math.floor(base_x + r[1] * scale), ry_px, math.ceil(r[3] * scale), rh_px, rcol)
+              renderer.draw_rect(math.floor(bx + r[1] * scale), ry_px, math.ceil(r[3] * scale), rh_px, rcol)
             end
           end
           local ctrl_y = by + img_h + math.floor(4 * sc)
@@ -1649,7 +2113,7 @@ function MarkdownView:draw()
                 self:get_image_data(blk.url, 800, 800, true)
               end },
           }
-          local cx = base_x
+          local cx = bx
           local ch = self.fonts.normal:get_height()
           for _, ctrl in ipairs(controls) do
             local cw_btn = self.fonts.normal:get_width(ctrl.label)
@@ -1668,10 +2132,10 @@ function MarkdownView:draw()
           end
         elseif type(img_data) == "table" and img_data.error then
           local msg = "[Image: " .. (blk.alt ~= "" and blk.alt or blk.url) .. " — " .. tostring(img_data.error) .. "]"
-          renderer.draw_text(self.fonts.normal, msg, base_x, by, _COLOR_CACHE_0)
+          renderer.draw_text(self.fonts.normal, msg, bx, by, _COLOR_CACHE_0)
           local tw = self.fonts.normal:get_width(msg)
-          local lx1, ly1 = math.max(vx1, base_x), math.max(vy1, by)
-          local lx2, ly2 = math.min(vx2, base_x + tw), math.min(vy2, by + self.fonts.normal:get_height())
+          local lx1, ly1 = math.max(vx1, bx), math.max(vy1, by)
+          local lx2, ly2 = math.min(vx2, bx + tw), math.min(vy2, by + self.fonts.normal:get_height())
           if lx2 > lx1 and ly2 > ly1 then
             table.insert(self.links, { x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1, url = blk.url })
           end
@@ -1690,6 +2154,43 @@ function MarkdownView:draw()
   if self.scroll.x > self.max_scroll.x then self.scroll.x = self.max_scroll.x end
 
   self:draw_scrollbar()
+
+  -- Floating Top-Right Toolbar: Task Progress Pill + In-Place Edit Toggle
+  if self.size.x >= 140 * sc and self.size.y >= 40 * sc then
+    local ui_font = style.font or self.fonts.normal
+    local sb_w = style.scrollbar_size or math.floor(10 * sc)
+    local by = vy1 + math.floor(8 * sc)
+    local edit_lbl = "✎ Edit"
+    local edit_w = ui_font:get_width(edit_lbl) + math.floor(20 * sc)
+    local edit_x = vx1 + self.size.x - edit_w - sb_w - math.floor(10 * sc)
+    local edit_rect = draw_toggle_pill(
+      ui_font, edit_lbl, edit_x, by,
+      self.hovered_btn_id == "md_toggle_edit", accent
+    )
+    edit_rect.id = "md_toggle_edit"
+    edit_rect.action = function() toggle_markdown_view(self) end
+    table.insert(self.floating_buttons, edit_rect)
+
+    if (compiled.task_total or 0) > 0 then
+      local t_lbl = string.format("☑ %d/%d", compiled.task_done or 0, compiled.task_total)
+      local t_w = ui_font:get_width(t_lbl) + math.floor(20 * sc)
+      local t_x = edit_x - t_w - math.floor(6 * sc)
+      if t_x > vx1 + pad_x then
+        local all_done = (compiled.task_done == compiled.task_total)
+        local t_rect = draw_toggle_pill(
+          ui_font, t_lbl, t_x, by,
+          self.hovered_btn_id == "md_task_summary", accent,
+          all_done and accent or style.dim
+        )
+        t_rect.id = "md_task_summary"
+        t_rect.action = function()
+          local target = compiled.first_unchecked_y or 0
+          self.scroll.to.y = common.clamp(target, 0, self.max_scroll.y or target)
+        end
+        table.insert(self.floating_buttons, t_rect)
+      end
+    end
+  end
 end
 
 -- ── Input & Navigation ──────────────────────────────────────────────────────
@@ -1709,31 +2210,67 @@ function MarkdownView:_open_link(raw_url)
     system.exec("gh issue view --web " .. num)
     return
   end
-  if not raw_url:match("^https?://") then
-    local resolved = self:_resolve_asset_path(raw_url:gsub("#.*$", ""))
-    local info = system.get_file_info(resolved)
-    if info and info.type ~= "dir" then
-      local doc = core.open_doc(resolved)
-      if resolved:lower():match("%.md$") then
-        local view = MarkdownView(doc)
-        local node = core.root_view:get_node_for_view(self) or core.root_view:get_primary_node()
+  if raw_url:match("^[%a][%w%+%-%.]*://") or raw_url:match("^mailto:") then
+    local safe_url = raw_url:gsub('"', '\\"')
+    if PLATFORM == "Windows" then
+      system.exec('cmd.exe /c start "" "' .. safe_url .. '"')
+    elseif PLATFORM == "Mac OS X" then
+      system.exec('open "' .. safe_url .. '"')
+    else
+      system.exec('xdg-open "' .. safe_url .. '"')
+    end
+    return
+  end
+
+  local resolved = self:_resolve_asset_path(raw_url:gsub("#.*$", ""))
+  local clean_path = resolved:gsub("[/\\]+$", "")
+  if clean_path == "" then clean_path = resolved end
+  local info = system.get_file_info(clean_path) or system.get_file_info(resolved)
+
+  local function open_doc_in_editor(target_path)
+    local doc = core.open_doc(target_path)
+    if not doc then return end
+    if target_path:lower():match("%.md$") or target_path:lower():match("%.markdown$") then
+      local view = MarkdownView(doc)
+      local node = (core.root_view.root_node and core.root_view.root_node:get_node_for_view(self))
+        or core.root_view:get_primary_node()
+      if node then
         node:add_view(view)
         core.set_active_view(view)
-      else
-        core.root_view:open_doc(doc)
       end
-      core.redraw = true
-      return
+    else
+      core.root_view:open_doc(doc)
     end
+    core.redraw = true
   end
-  local safe_url = raw_url:gsub('"', '\\"')
-  if PLATFORM == "Windows" then
-    system.exec('cmd.exe /c start "" "' .. safe_url .. '"')
-  elseif PLATFORM == "Mac OS X" then
-    system.exec('open "' .. safe_url .. '"')
-  else
-    system.exec('xdg-open "' .. safe_url .. '"')
+
+  if info and info.type == "dir" then
+    for _, fname in ipairs({ "README.md", "readme.md", "index.md" }) do
+      local index_path = clean_path .. PATHSEP .. fname
+      local index_info = system.get_file_info(index_path)
+      if index_info and index_info.type ~= "dir" then
+        open_doc_in_editor(index_path)
+        return
+      end
+    end
+    if PLATFORM == "Windows" then
+      local win_dir = clean_path:gsub("/", "\\")
+      system.exec('explorer.exe "' .. win_dir:gsub('"', '\\"') .. '"')
+    elseif PLATFORM == "Mac OS X" then
+      system.exec('open "' .. clean_path:gsub('"', '\\"') .. '"')
+    else
+      system.exec('xdg-open "' .. clean_path:gsub('"', '\\"') .. '"')
+    end
+    core.log("[Markdown] Opened folder: %s", clean_path)
+    return
   end
+
+  if info and info.type ~= "dir" then
+    open_doc_in_editor(clean_path)
+    return
+  end
+
+  core.warn("[Markdown] Link target not found: %s", raw_url)
 end
 
 function MarkdownView:on_mouse_pressed(button, x, y, clicks)
@@ -1745,9 +2282,19 @@ function MarkdownView:on_mouse_pressed(button, x, y, clicks)
     return true
   end
 
+  if button == "left" and self.floating_buttons then
+    for _, btn in ipairs(self.floating_buttons) do
+      if point_in_rect(x, y, btn) then
+        btn.action()
+        core.redraw = true
+        return true
+      end
+    end
+  end
+
   if button == "left" and self.buttons then
     for _, btn in ipairs(self.buttons) do
-      if x >= btn.x and x < btn.x + btn.w and y >= btn.y and y < btn.y + btn.h then
+      if point_in_rect(x, y, btn) then
         btn.action()
         core.redraw = true
         return true
@@ -1809,9 +2356,18 @@ function MarkdownView:on_mouse_moved(x, y, dx, dy)
   self.hovered_btn_id = nil
   self.hovered_link_url = nil
   local hovering_link = false
-  if self.buttons then
+  if self.floating_buttons then
+    for i, btn in ipairs(self.floating_buttons) do
+      if point_in_rect(x, y, btn) then
+        hovering_link = true
+        self.hovered_btn_id = btn.id or ("fbtn_" .. i)
+        break
+      end
+    end
+  end
+  if not hovering_link and self.buttons then
     for i, btn in ipairs(self.buttons) do
-      if x >= btn.x and x < btn.x + btn.w and y >= btn.y and y < btn.y + btn.h then
+      if point_in_rect(x, y, btn) then
         hovering_link = true
         self.hovered_btn_id = btn.id or btn.label or ("btn_" .. i)
         break
@@ -1872,47 +2428,87 @@ function MarkdownView:update()
   end
 end
 
-command.add("core.docview", {
-  ["markdown:open-native-preview"] = function()
-    local doc = core.active_view.doc
-    if not doc then return end
-    local view = MarkdownView(doc)
-    local node = core.root_view:get_active_node()
-    if node.locked then
-      node = core.root_view:get_primary_node()
-    end
-    node:split("right", view)
-    core.redraw = true
+-- ── Floating In-Place Preview Toggle Button on Markdown DocViews ────────────
+local orig_docview_draw = DocView.draw
+function DocView:draw(...)
+  orig_docview_draw(self, ...)
+  if self ~= core.command_view and is_markdown_doc(self.doc) and self.size and self.size.x >= 140 * (SCALE or 1) and self.size.y >= 40 * (SCALE or 1) then
+    local sc = SCALE or 1
+    local ui_font = style.font
+    local accent = style.accent or _COLOR_CACHE_1
+    local lbl = "📖 Preview"
+    local pw = ui_font:get_width(lbl) + math.floor(20 * sc)
+    local sb_w = style.scrollbar_size or math.floor(10 * sc)
+    local bx = self.position.x + self.size.x - pw - sb_w - math.floor(10 * sc)
+    local by = self.position.y + math.floor(8 * sc)
+    self._md_toggle_rect = draw_toggle_pill(ui_font, lbl, bx, by, self._md_toggle_hover == true, accent)
+  else
+    self._md_toggle_rect = nil
+    self._md_toggle_hover = false
   end
-})
+end
 
-command.add(nil, {
-  ["markdown:preview"] = function()
-    local doc = nil
-    if core.active_view and core.active_view.doc then
-      doc = core.active_view.doc
-    else
-      local node = core.root_view:get_active_node_default()
-      if node and node.views then
-        for _, v in ipairs(node.views) do
-          if v.doc and v.doc.filename and v.doc.filename:match("%.md$") then
-            doc = v.doc
-            break
-          end
-        end
+local orig_docview_on_mouse_moved = DocView.on_mouse_moved
+function DocView:on_mouse_moved(x, y, dx, dy)
+  if self._md_toggle_rect and not self.mouse_selecting then
+    local inside = point_in_rect(x, y, self._md_toggle_rect)
+    if inside then
+      if not self._md_toggle_hover then
+        self._md_toggle_hover = true
+        core.redraw = true
       end
-    end
-    if doc then
-      local view = MarkdownView(doc)
-      local node = core.root_view:get_active_node_default()
-      if node.locked then node = core.root_view:get_primary_node() end
-      node:split("right", view)
-      core.set_active_view(view)
+      self.cursor = "hand"
+      core.request_cursor("hand")
+      return
+    elseif self._md_toggle_hover then
+      self._md_toggle_hover = false
+      self.cursor = "ibeam"
       core.redraw = true
     end
   end
+  return orig_docview_on_mouse_moved(self, x, y, dx, dy)
+end
+
+local orig_docview_on_mouse_pressed = DocView.on_mouse_pressed
+function DocView:on_mouse_pressed(button, x, y, clicks)
+  if self._md_toggle_rect and point_in_rect(x, y, self._md_toggle_rect) then
+    if button == "left" then
+      toggle_markdown_view(self)
+    end
+    return true
+  end
+  return orig_docview_on_mouse_pressed(self, button, x, y, clicks)
+end
+
+local function toggle_active_markdown()
+  local av = core.active_view
+  if av and (av.is_markdown_view or (av.doc and is_markdown_doc(av.doc))) then
+    return toggle_markdown_view(av)
+  end
+  local node = core.root_view and core.root_view:get_active_node_default()
+  if node and node.views then
+    for _, v in ipairs(node.views) do
+      if v.is_markdown_view or (v.doc and is_markdown_doc(v.doc)) then
+        node:set_active_view(v)
+        return toggle_markdown_view(v)
+      end
+    end
+  end
+  return false
+end
+
+command.add(function()
+  local av = core.active_view
+  return av ~= nil and (av.is_markdown_view or (av.doc ~= nil and is_markdown_doc(av.doc)))
+end, {
+  ["markdown:toggle"] = function() toggle_active_markdown() end,
+  ["markdown:open-native-preview"] = function() toggle_active_markdown() end,
 })
 
-keymap.add { ["ctrl+shift+m"] = "markdown:open-native-preview" }
+command.add(nil, {
+  ["markdown:preview"] = function() toggle_active_markdown() end,
+})
+
+keymap.add { ["ctrl+shift+m"] = "markdown:toggle" }
 
 return MarkdownView

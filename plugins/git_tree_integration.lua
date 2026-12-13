@@ -232,11 +232,17 @@ local process = require "process"
 
 local old_treeview_open = command.map["treeview:open"].perform
 command.map["treeview:open"].perform = function(...)
+  local args = table.pack(...)
   local item = treeview.selected_item
   if item and item.type == "file" and item.git_status and core.git_active_commit then
     core.add_thread(function()
-      local p_dir = core.git_project_dir or core.project_dir or ""
-      local file_path = item.abs_filename:sub(#p_dir + 2):gsub("\\", "/")
+      local p_dir = (core.git_project_dir or core.project_dir or ""):gsub("[/\\]+$", "")
+      local abs = item.abs_filename or ""
+      local file_path = abs
+      if p_dir ~= "" and abs:sub(1, #p_dir):lower() == p_dir:lower() then
+        file_path = abs:sub(#p_dir + 1):gsub("^[/\\]+", "")
+      end
+      file_path = file_path:gsub("\\", "/")
       
       local cmd_diff
       if core.git_active_commit == "UNCOMMITTED" then
@@ -276,7 +282,12 @@ command.map["treeview:open"].perform = function(...)
           local node = core.root_view:get_primary_node()
           node:add_view(view)
           core.redraw = true
+          return
         end
+      end
+      -- Fallback for untracked / empty-diff ghost entries
+      if not item.is_ghost and old_treeview_open then
+        old_treeview_open(table.unpack(args, 1, args.n))
       end
     end)
     return

@@ -13,7 +13,7 @@ local DocView = require "core.docview"
 local function is_editor_node(node)
   if not node or node.type ~= "leaf" then return false end
   for _, v in ipairs(node.views) do
-    if v:is(DocView) then return true end
+    if v:is(DocView) or v.is_markdown_view then return true end
   end
   return false
 end
@@ -44,34 +44,45 @@ function Node:get_scroll_button_rect(index)
   return -1000, y, 0, h, 0
 end
 
+-- Helper to call a Node method safely with temporarily adjusted size.x
+local function with_adjusted_node_width(node, fn, ...)
+  local old_size_x = node.size.x
+  if is_editor_node(node) then node.size.x = old_size_x - get_tab_spacing(node) end
+  local ok, a, b, c, d = pcall(fn, node, ...)
+  node.size.x = old_size_x
+  if not ok then error(a) end
+  return a, b, c, d
+end
+
 -- 2. Hook get_tab_rect so tabs are naturally clamped to the reduced width
 local old_get_tab_rect = Node.get_tab_rect
 function Node:get_tab_rect(idx)
-  local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
-  local x, y, w, h = old_get_tab_rect(self, idx)
-  self.size.x = old_size_x
-  return x, y, w, h
+  return with_adjusted_node_width(self, old_get_tab_rect, idx)
 end
 
 -- 3. Hook target_tab_width so tab logic allocates the correct space
 local old_target_tab_width = Node.target_tab_width
 function Node:target_tab_width()
-  local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
-  local res = old_target_tab_width(self)
-  self.size.x = old_size_x
-  return res
+  return with_adjusted_node_width(self, old_target_tab_width)
 end
 
 -- 3.5. Hook get_max_tab_shift so we can scroll to the last tab fully
 local old_get_max_tab_shift = Node.get_max_tab_shift
 function Node:get_max_tab_shift()
-  local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
-  local res = old_get_max_tab_shift(self)
-  self.size.x = old_size_x
-  return res
+  return with_adjusted_node_width(self, old_get_max_tab_shift)
+end
+
+-- Exact tab bar height matching Node:get_tab_rect(1) / Node:update_layout()
+local function get_node_tab_height(node)
+  if node and node.get_tab_height then
+    local h = node:get_tab_height()
+    if h then return h end
+  end
+  if node and node.get_tab_rect then
+    local _, _, _, h = node:get_tab_rect(1)
+    if h and h > 0 then return h end
+  end
+  return (style and style.tab_height) or (style.font:get_height() + style.padding.y * 2)
 end
 
 -- 4. Hook draw_tabs to draw our beautiful close-all button at the end AND completely remove arrows!
@@ -79,31 +90,40 @@ local old_draw_tabs = Node.draw_tabs
 function Node:draw_tabs(...)
   local is_editor = is_editor_node(self)
   local total_bw = is_editor and get_tab_spacing(self) or 0
-  
+  local th = get_node_tab_height(self)
+
+  -- Fill full tab bar background & bottom hairline across entire node width BEFORE
+  -- clipping tabs to (size.x - total_bw), so no strip under tabs or behind buttons is ever unpainted.
+  if is_editor then
+    local bar_bg = (style.mossy and (style.tab_bar_background or style.mossy.activity_bg)) or style.background2
+    local ds = style.divider_size or 1
+    renderer.draw_rect(self.position.x, self.position.y, self.size.x, th, bar_bg)
+    renderer.draw_rect(self.position.x, self.position.y + th - ds, self.size.x, ds, style.divider)
+  end
+
   -- Push clip rect to prevent tabs from bleeding past the buttons
-  local th = (self.get_tab_height and self:get_tab_height()) or (style and style.tab_height) or 24
-  core.push_clip_rect(self.position.x, self.position.y, self.size.x - total_bw, th)
-  
+  core.push_clip_rect(self.position.x, self.position.y, math.max(0, self.size.x - total_bw), th)
+
   old_draw_tabs(self, ...)
-  
+
   core.pop_clip_rect()
-  
+
   if not is_editor or total_bw == 0 then return end
-  
+
   local xw = get_x_btn_width()
   local bx = self.position.x + self.size.x - total_bw
   local by = self.position.y
-  local bh = style.font:get_height() + style.padding.y * 2
-  
+  local bh = th
+
   local is_hover = (hovered_node == self)
-  
+
   -- Draw hover state matching mossy tab bar background
   local idle_bg = (style.mossy and (style.tab_bar_background or style.mossy.activity_bg)) or style.background2
   local hover_bg = (style.mossy and style.mossy.hover_row) or style.background3
   renderer.draw_rect(bx, by, xw, bh, is_hover and hover_bg or idle_bg)
-  local ds = style.divider_size
+  local ds = style.divider_size or 1
   renderer.draw_rect(bx, by + bh - ds, xw, ds, style.divider)
-  
+
   -- Draw 'X' icon
   local text_color = is_hover and style.accent or style.text
   common.draw_text(style.icon_font, text_color, "X", "center", bx, by, xw, bh)
@@ -114,21 +134,13 @@ end
 local old_node_on_mouse_pressed = Node.on_mouse_pressed
 if old_node_on_mouse_pressed then
   function Node:on_mouse_pressed(button, x, y, clicks)
-    local old_size_x = self.size.x
-    if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
-    local res = old_node_on_mouse_pressed(self, button, x, y, clicks)
-    self.size.x = old_size_x
-    return res
+    return with_adjusted_node_width(self, old_node_on_mouse_pressed, button, x, y, clicks)
   end
 end
 
 local old_node_on_mouse_moved = Node.on_mouse_moved
 function Node:on_mouse_moved(x, y, dx, dy)
-  local old_size_x = self.size.x
-  if is_editor_node(self) then self.size.x = self.size.x - get_tab_spacing(self) end
-  local res = old_node_on_mouse_moved(self, x, y, dx, dy)
-  self.size.x = old_size_x
-  return res
+  return with_adjusted_node_width(self, old_node_on_mouse_moved, x, y, dx, dy)
 end
 
 -- 5. Hook RootView for accurate hover states of the X button
@@ -139,7 +151,7 @@ function RootView:on_mouse_moved(x, y, dx, dy)
   local over_tab_bar = false
   if is_editor_node(node) and node:should_show_tabs() then
     local total_bw = get_tab_spacing(node)
-    local th = (node.get_tab_height and node:get_tab_height()) or (style and style.tab_height) or (style.font:get_height() + style.padding.y * 2)
+    local th = get_node_tab_height(node)
     if total_bw > 0 then
       local xw = get_x_btn_width()
       local bx = node.position.x + node.size.x - total_bw
@@ -160,7 +172,7 @@ function RootView:on_mouse_moved(x, y, dx, dy)
   end
 
   local res = old_on_mouse_moved_root(self, x, y, dx, dy)
-  if hnode or over_tab_bar then
+  if hnode or (over_tab_bar and not core.cursor_change_req) then
     core.request_cursor("arrow")
   end
   return res
@@ -172,7 +184,7 @@ function RootView:on_mouse_pressed(button, x, y, clicks)
   local node = self.root_node:get_child_overlapping_point(x, y)
   if is_editor_node(node) and node:should_show_tabs() then
     local total_bw = get_tab_spacing(node)
-    local th = (node.get_tab_height and node:get_tab_height()) or (style and style.tab_height) or (style.font:get_height() + style.padding.y * 2)
+    local th = get_node_tab_height(node)
     if total_bw > 0 then
       local xw = get_x_btn_width()
       local bx = node.position.x + node.size.x - total_bw
@@ -215,7 +227,7 @@ function RootView:on_mouse_wheel(y_delta, x_delta, ...)
   local x, y = self.mouse.x, self.mouse.y
   local node = self.root_node:get_child_overlapping_point(x, y)
   if node and is_editor_node(node) and node:should_show_tabs() then
-    local th = (node.get_tab_height and node:get_tab_height()) or (style and style.tab_height) or (style.font:get_height() + style.padding.y * 2)
+    local th = get_node_tab_height(node)
     if y >= node.position.y and y <= node.position.y + th and x >= node.position.x and x <= node.position.x + node.size.x then
       local delta = (y_delta and y_delta ~= 0) and y_delta or (x_delta and -x_delta or 0)
       if delta > 0 then

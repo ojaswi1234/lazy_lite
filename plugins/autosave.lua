@@ -79,23 +79,29 @@ core.add_thread(function()
   end
 end)
 
--- Save on tab switch or active view change
+-- Save on tab switch or active view change (skip transient CommandView/NagView prompts & avoid duplicate writes)
+local function is_transient_overlay(view)
+  return view == core.command_view or view == core.nag_view
+end
+
 local old_set_active_view = core.set_active_view
 function core.set_active_view(view)
   if config.plugins.autosave and config.plugins.autosave.enabled and config.plugins.autosave.save_on_focus_lost then
-    if core.active_view and core.active_view.doc then
-      save_doc_safe(core.active_view.doc)
+    local prev = core.active_view
+    if prev and prev ~= view and prev.doc and not is_transient_overlay(prev) and not is_transient_overlay(view) then
+      save_doc_safe(prev.doc)
     end
   end
   return old_set_active_view(view)
 end
 
--- Hook Node:set_active_view for split panes
+-- Hook Node:set_active_view for tab switches inside a pane
 local old_node_set_active_view = Node.set_active_view
 function Node:set_active_view(view)
   if config.plugins.autosave and config.plugins.autosave.enabled and config.plugins.autosave.save_on_focus_lost then
-    if self.active_view and self.active_view.doc then
-      save_doc_safe(self.active_view.doc)
+    local prev = self.active_view
+    if prev and prev ~= view and prev.doc and not is_transient_overlay(prev) and not is_transient_overlay(view) then
+      save_doc_safe(prev.doc)
     end
   end
   return old_node_set_active_view(self, view)

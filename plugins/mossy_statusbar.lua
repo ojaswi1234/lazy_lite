@@ -69,11 +69,12 @@ function core.status_view:update_active_items(...)
     style.icon_color = st
     style.accent     = st
   end
-  old_update_active(self, ...)
+  local ok_up, err_up = pcall(old_update_active, self, ...)
   style.text       = old_text
   style.dim        = old_dim
   style.icon_color = old_icon
   style.accent     = old_accent
+  if not ok_up then error(err_up) end
 end
 
 local function get_item_bg(self, item)
@@ -98,6 +99,7 @@ function core.status_view:draw(...)
     style.accent     = st
   end
 
+  local ok_sb, err_sb = pcall(function()
   draw_clean_status_bg(self)
 
   if self.message and (system.get_time() <= self.message_timeout or (self.scroll and self.scroll.y and self.scroll.y > 0.5)) then
@@ -250,11 +252,13 @@ function core.status_view:draw(...)
       end
     end
   end
+  end)
 
   style.text       = old_text
   style.dim        = old_dim
   style.icon_color = old_icon
   style.accent     = old_accent
+  if not ok_sb then error(err_sb) end
 end
 
 -- Synchronize hit testing with actual rendered coordinates so clicks & hover always hit accurately!

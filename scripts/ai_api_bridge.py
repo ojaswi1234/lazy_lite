@@ -16,6 +16,7 @@ from typing import Annotated, Literal, TypedDict, Optional, Any, Dict, List, Uni
 import sqlite3
 from langgraph.checkpoint.sqlite import SqliteSaver
 from ai_memory import MicroMemory
+import github_marketplace as gm
 from langchain_core.tools import tool
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -4630,6 +4631,9 @@ def main():
     parser.add_argument("--skill-state", type=str)
     parser.add_argument("--source", type=str, default="all", help="Marketplace source filter: all, npm, official, awesome, nvidia, github")
     parser.add_argument("--add-source-repo", type=str, help="Add custom GitHub repository as marketplace source")
+    parser.add_argument("--remove-source-repo", type=str, help="Remove custom GitHub repository from marketplace sources")
+    parser.add_argument("--resolve-github-skill", type=str, help="Inspect a GitHub repo for skills and install single skill or add as multi-skill source")
+    parser.add_argument("--refresh", action="store_true", help="Force refresh cached GitHub marketplace trees")
     parser.add_argument("--get-sources", action="store_true", help="List active marketplace sources")
     args = parser.parse_args()
 
@@ -5098,8 +5102,14 @@ def main():
         }
         if os.path.exists(src_file):
             try:
-                with open(src_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                with open(src_file, "r", encoding="utf-8-sig") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    cleaned_repos, removed = gm.dedupe_custom_repos(loaded.get("custom_repos", []))
+                    if removed > 0 or cleaned_repos != loaded.get("custom_repos", []):
+                        loaded["custom_repos"] = cleaned_repos
+                        save_sources_config(loaded)
+                    return loaded
             except Exception:
                 pass
         return default_cfg
@@ -5571,17 +5581,202 @@ def main():
         sys.exit(0)
 
     if args.add_source_repo:
-        repo = args.add_source_repo.strip()
-        repo = re.sub(r'^https?://github\.com/', '', repo).strip('/')
-        src_cfg = load_sources_config()
-        if "custom_repos" not in src_cfg:
-            src_cfg["custom_repos"] = []
-        if repo not in src_cfg["custom_repos"]:
-            src_cfg["custom_repos"].append(repo)
-            save_sources_config(src_cfg)
-            res = {"success": True, "message": f"Successfully registered GitHub repository source: {repo}", "repo": repo}
+        config_dir = os.path.dirname(os.path.abspath(__file__))
+        info, norm_err = gm.normalize_github_repo(args.add_source_repo)
+        if not info:
+            org_owner = gm.extract_github_owner(args.add_source_repo)
+            if org_owner:
+                org_repos, org_err = gm.resolve_github_org_repos(org_owner, config_dir, mode="all")
+                if not org_repos:
+                    res = {"success": False, "error": org_err or norm_err, "message": org_err or norm_err}
+                else:
+                    src_cfg = load_sources_config()
+                    cleaned_repos, _ = gm.dedupe_custom_repos(src_cfg.get("custom_repos", []))
+                    existing_canons = {gm.normalize_github_repo(cr)[0]["canon"] for cr in cleaned_repos if gm.normalize_github_repo(cr)[0]}
+                    added, skipped = [], []
+                    total_sk, total_tl = 0, 0
+                    for slug in org_repos:
+                        oi, _ = gm.normalize_github_repo(slug)
+                        if not oi:
+                            continue
+                        if oi["canon"] in existing_canons:
+                            skipped.append(oi["slug"])
+                            continue
+                        cleaned_repos.append(oi["slug"])
+                        existing_canons.add(oi["canon"])
+                        added.append(oi["slug"])
+                        snap, _ = gm.fetch_repo_snapshot(oi, config_dir, force_refresh=True)
+                        if snap:
+                            sk, _ = gm.discover_repo_skills(oi, config_dir, force_refresh=True, snapshot=snap)
+                            tl, _ = gm.discover_repo_mcp_tools(oi, config_dir, force_refresh=True, snapshot=snap)
+                            total_sk += len(sk)
+                            total_tl += len(tl)
+                    src_cfg["custom_repos"], _ = gm.dedupe_custom_repos(cleaned_repos)
+                    if added:
+                        save_sources_config(src_cfg)
+                    res = {
+                        "success": True,
+                        "already_exists": len(added) == 0 and len(skipped) > 0,
+                        "repo": ", ".join(added or skipped),
+                        "skills_found": total_sk,
+                        "tools_found": total_tl,
+                        "message": (
+                            f"Resolved org '{org_owner}' -> added {', '.join(added)} ({total_sk} skill(s), {total_tl} MCP tool(s))."
+                            if added else f"Org '{org_owner}' repos already registered ({', '.join(skipped)})."
+                        ),
+                    }
+            else:
+                res = {"success": False, "error": norm_err, "message": norm_err}
         else:
-            res = {"success": True, "message": f"Repository {repo} is already registered.", "repo": repo}
+            src_cfg = load_sources_config()
+            cleaned_repos, _ = gm.dedupe_custom_repos(src_cfg.get("custom_repos", []))
+            src_cfg["custom_repos"] = cleaned_repos
+            existing_canons = set()
+            for cr in cleaned_repos:
+                ci, _ = gm.normalize_github_repo(cr)
+                if ci:
+                    existing_canons.add(ci["canon"])
+
+            guard_msg = gm.check_and_record_flip_flop(config_dir, info["canon"], kind="source", action="add")
+            clean_entry = f"{info['slug']}/tree/{info['branch'] or 'main'}/{info['subpath']}" if info["subpath"] else info["slug"]
+
+            if info["canon"] in existing_canons:
+                res = {
+                    "success": True,
+                    "already_exists": True,
+                    "flip_flop_blocked": bool(guard_msg),
+                    "repo": info["slug"],
+                    "message": guard_msg or f"Repository {info['slug']} is already registered (duplicate import blocked).",
+                }
+            elif guard_msg:
+                res = {
+                    "success": False,
+                    "flip_flop_blocked": True,
+                    "repo": info["slug"],
+                    "message": guard_msg,
+                }
+            else:
+                src_cfg["custom_repos"].append(clean_entry)
+                src_cfg["custom_repos"], _ = gm.dedupe_custom_repos(src_cfg["custom_repos"])
+                save_sources_config(src_cfg)
+                snap, snap_err = gm.fetch_repo_snapshot(info, config_dir, force_refresh=True)
+                skills_found, tools_found = [], []
+                if snap:
+                    skills_found, _ = gm.discover_repo_skills(info, config_dir, force_refresh=True, snapshot=snap)
+                    tools_found, _ = gm.discover_repo_mcp_tools(info, config_dir, force_refresh=True, snapshot=snap)
+                res = {
+                    "success": True,
+                    "already_exists": False,
+                    "repo": clean_entry,
+                    "skills_found": len(skills_found),
+                    "tools_found": len(tools_found),
+                    "message": (
+                        f"Added {clean_entry}: found {len(skills_found)} skill(s) and {len(tools_found)} MCP tool(s)."
+                        if snap else f"Added {clean_entry} ({snap_err or 'metadata pending'})."
+                    ),
+                }
+        out_json = json.dumps(res, indent=2)
+        if args.out_file:
+            with open(args.out_file, "w", encoding="utf-8") as of: of.write(out_json)
+        print(out_json, flush=True)
+        sys.exit(0)
+
+    if args.remove_source_repo:
+        config_dir = os.path.dirname(os.path.abspath(__file__))
+        info, norm_err = gm.normalize_github_repo(args.remove_source_repo)
+        if not info:
+            res = {"success": False, "error": norm_err, "message": norm_err}
+        else:
+            guard_msg = gm.check_and_record_flip_flop(config_dir, info["canon"], kind="source", action="remove")
+            if guard_msg:
+                res = {"success": False, "flip_flop_blocked": True, "repo": info["slug"], "message": guard_msg}
+            else:
+                src_cfg = load_sources_config()
+                kept = []
+                removed_any = False
+                for cr in src_cfg.get("custom_repos", []):
+                    ci, _ = gm.normalize_github_repo(cr)
+                    if ci and ci["canon"] == info["canon"]:
+                        removed_any = True
+                        continue
+                    kept.append(cr)
+                src_cfg["custom_repos"], _ = gm.dedupe_custom_repos(kept)
+                save_sources_config(src_cfg)
+                gm.invalidate_repo_cache(config_dir, info["canon"])
+                res = {"success": True, "removed": removed_any, "repo": info["slug"], "message": f"Removed {info['slug']} from custom sources." if removed_any else f"{info['slug']} was not in custom sources."}
+        out_json = json.dumps(res, indent=2)
+        if args.out_file:
+            with open(args.out_file, "w", encoding="utf-8") as of: of.write(out_json)
+        print(out_json, flush=True)
+        sys.exit(0)
+
+    if args.resolve_github_skill:
+        config_dir = os.path.dirname(os.path.abspath(__file__))
+        info, norm_err = gm.normalize_github_repo(args.resolve_github_skill)
+        if not info:
+            org_owner = gm.extract_github_owner(args.resolve_github_skill)
+            if org_owner:
+                org_repos, org_err = gm.resolve_github_org_repos(org_owner, config_dir, mode="skills")
+                if org_repos:
+                    info, norm_err = gm.normalize_github_repo(org_repos[0])
+                elif org_err:
+                    norm_err = org_err
+        if not info:
+            res = {"success": False, "error": norm_err, "message": norm_err}
+        else:
+            guard_msg = gm.check_and_record_flip_flop(config_dir, info["canon"] + ":" + info.get("subpath", ""), kind="skill_import", action="add")
+            if guard_msg:
+                res = {"success": False, "flip_flop_blocked": True, "repo": info["slug"], "message": guard_msg}
+            else:
+                snap, snap_err = gm.fetch_repo_snapshot(info, config_dir, force_refresh=args.refresh)
+                if not snap:
+                    res = {"success": False, "error": snap_err, "message": snap_err or "Failed to inspect GitHub repo."}
+                else:
+                    discovered, disc_err = gm.discover_repo_skills(info, config_dir, force_refresh=args.refresh, snapshot=snap)
+                    if not discovered:
+                        res = {"success": False, "error": disc_err, "message": disc_err or f"No skills found in github.com/{info['slug']}."}
+                    elif len(discovered) == 1:
+                        skill_db_path = os.path.join(config_dir, "local_skills.json")
+                        try:
+                            with open(skill_db_path, "r", encoding="utf-8-sig") as sf:
+                                skills_list = json.load(sf)
+                        except Exception:
+                            skills_list = []
+                        updated_sk, dl_files = gm.install_skill_bundle(discovered[0], config_dir)
+                        skills_list = gm.dedupe_skills_list(skills_list + [updated_sk])
+                        with open(skill_db_path, "w", encoding="utf-8") as sf:
+                            json.dump(skills_list, sf, indent=2)
+                        res = {
+                            "success": True,
+                            "installed": True,
+                            "multi": False,
+                            "repo": info["slug"],
+                            "skill": updated_sk,
+                            "files_count": len(dl_files),
+                            "message": f"Installed skill '{updated_sk.get('title')}' ({len(dl_files)} files bundled).",
+                        }
+                    else:
+                        src_cfg = load_sources_config()
+                        cleaned_repos, _ = gm.dedupe_custom_repos(src_cfg.get("custom_repos", []))
+                        canons = {gm.normalize_github_repo(cr)[0]["canon"] for cr in cleaned_repos if gm.normalize_github_repo(cr)[0]}
+                        already = info["canon"] in canons
+                        if not already:
+                            cleaned_repos.append(info["slug"])
+                            cleaned_repos, _ = gm.dedupe_custom_repos(cleaned_repos)
+                            src_cfg["custom_repos"] = cleaned_repos
+                            save_sources_config(src_cfg)
+                        res = {
+                            "success": True,
+                            "installed": False,
+                            "multi": True,
+                            "already_exists": already,
+                            "repo": info["slug"],
+                            "count": len(discovered),
+                            "message": (
+                                f"Found {len(discovered)} skills in {info['slug']}"
+                                + (" (repo already in sources — duplicates blocked)." if already else " — added to GitHub marketplace.")
+                            ),
+                        }
         out_json = json.dumps(res, indent=2)
         if args.out_file:
             with open(args.out_file, "w", encoding="utf-8") as of: of.write(out_json)
@@ -5619,36 +5814,23 @@ def main():
             awesome_tools = fetch_awesome_mcp_tools(search_query)
             all_tools.extend(awesome_tools)
 
-        # 5. Custom GitHub Repositories for Tools
+        # 5. Custom GitHub Repositories for Tools (auto-discovers root or nested MCP servers — no dedicated folder assumed)
         if source_filter in ("all", "github"):
+            config_dir = os.path.dirname(os.path.abspath(__file__))
             src_cfg = load_sources_config()
-            for cr in src_cfg.get("custom_repos", []):
-                if cr in ("NVIDIA/skills", "punkpeye/awesome-mcp-servers"): continue
-                r_name = cr.split("/")[-1]
-                all_tools.append({
-                    "id": f"gh/{cr}",
-                    "name": r_name,
-                    "title": f"{r_name} MCP",
-                    "author": cr.split("/")[0],
-                    "description": f"MCP Connector hosted at github.com/{cr}",
-                    "domain": "Coding & Dev",
-                    "source": "github",
-                    "source_label": "GitHub",
-                    "stars": 120,
-                    "verified": False,
-                    "command": "npx",
-                    "args": ["-y", f"github:{cr}"]
-                })
+            cleaned_repos, _ = gm.dedupe_custom_repos(src_cfg.get("custom_repos", []))
+            for cr in cleaned_repos:
+                info, _ = gm.normalize_github_repo(cr)
+                if not info:
+                    continue
+                if info["canon"] in ("nvidia/skills", "modelcontextprotocol/servers", "punkpeye/awesome-mcp-servers"):
+                    continue
+                gh_tools, _ = gm.discover_repo_mcp_tools(info, config_dir, force_refresh=args.refresh)
+                if gh_tools:
+                    all_tools.extend(gh_tools)
 
-        # Multi-Source Deduplication (by tool ID)
-        seen_ids = set()
-        deduped = []
-        for t in all_tools:
-            tid = t.get("id")
-            if tid and tid not in seen_ids:
-                seen_ids.add(tid)
-                deduped.append(t)
-        all_tools = deduped
+        # Multi-Source Deduplication (case-insensitive ID + canonical repo URL)
+        all_tools = gm.dedupe_tools_list(all_tools)
 
         # Apply search filtering
         if search_query:
@@ -5836,26 +6018,23 @@ def main():
         if source_filter in ("all", "official", "npm", "awesome"):
             all_skills.extend(CURATED_OFFICIAL_SKILLS)
 
-        # 3. Custom GitHub Repositories for Skills
+        # 3. Custom GitHub Repositories for Skills (discovers skills/, .claude/skills/, SKILL.md subfolders & files)
         if source_filter in ("all", "github"):
+            config_dir = os.path.dirname(os.path.abspath(__file__))
             src_cfg = load_sources_config()
-            for cr in src_cfg.get("custom_repos", []):
-                if cr == "NVIDIA/skills": continue
-                r_name = cr.split("/")[-1]
-                all_skills.append({
-                    "id": f"gh/{cr}",
-                    "name": r_name,
-                    "title": f"{r_name} Skill Pack",
-                    "description": f"Custom agent skill pack imported from github.com/{cr}",
-                    "domain": "Coding & Dev",
-                    "source": "github",
-                    "source_label": "GitHub",
-                    "author": cr.split("/")[0],
-                    "repo_url": f"https://github.com/{cr}",
-                    "stars": 150,
-                    "verified": False,
-                    "system_prompt": f"# {r_name} Instructions\nImported from https://github.com/{cr}"
-                })
+            cleaned_repos, _ = gm.dedupe_custom_repos(src_cfg.get("custom_repos", []))
+            for cr in cleaned_repos:
+                info, _ = gm.normalize_github_repo(cr)
+                if not info:
+                    continue
+                if info["canon"] in ("nvidia/skills", "modelcontextprotocol/servers", "punkpeye/awesome-mcp-servers"):
+                    continue
+                gh_skills, _ = gm.discover_repo_skills(info, config_dir, force_refresh=args.refresh)
+                if gh_skills:
+                    all_skills.extend(gh_skills)
+
+        # Deduplicate skills across all sources (by ID and canonical repo path)
+        all_skills = gm.dedupe_skills_list(all_skills)
 
         # Apply search query filtering
         if search_query:
@@ -5977,35 +6156,148 @@ def main():
         sys.exit(1)
 
     if args.install_tool:
-        pass
-        target = args.install_tool
-        
-        # SECURITY: Strictly sanitize target to prevent command injection
-        if not re.match(r'^[a-zA-Z0-9_/@\-]+$', target):
-            print("ERROR: Invalid tool name format.")
+        config_dir = os.path.dirname(os.path.abspath(__file__))
+        raw_arg = args.install_tool
+        tool_obj = {}
+        if raw_arg.startswith("FILE:") and os.path.exists(raw_arg[5:]):
+            try:
+                with open(raw_arg[5:], "r", encoding="utf-8-sig") as tf:
+                    parsed = json.load(tf)
+                if isinstance(parsed, dict):
+                    tool_obj = parsed
+            except Exception:
+                pass
+
+        target = str(tool_obj.get("id") or ("" if raw_arg.startswith("FILE:") else raw_arg)).strip()
+        if not gm.validate_safe_tool_id(target):
+            res = {"success": False, "error": f"Invalid tool identifier or URL format: {target}"}
+            out_json = json.dumps(res, indent=2)
+            if args.out_file:
+                with open(args.out_file, "w", encoding="utf-8") as of: of.write(out_json)
+            print(out_json if args.out_file else f"ERROR: {res['error']}")
             sys.exit(1)
-        
-        cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_config.json")
+
+        # If target looks like a pasted GitHub repo / URL (without pre-populated command), inspect repo dynamically
+        if not tool_obj.get("command") and gm.looks_like_github_input(target):
+            info, norm_err = gm.normalize_github_repo(target)
+            if not info:
+                org_owner = gm.extract_github_owner(target)
+                if org_owner:
+                    org_repos, org_err = gm.resolve_github_org_repos(org_owner, config_dir, mode="mcp")
+                    if org_repos:
+                        info, norm_err = gm.normalize_github_repo(org_repos[0])
+                    elif org_err:
+                        norm_err = org_err
+            if not info:
+                res = {"success": False, "error": norm_err}
+                out_json = json.dumps(res, indent=2)
+                if args.out_file:
+                    with open(args.out_file, "w", encoding="utf-8") as of: of.write(out_json)
+                print(out_json if args.out_file else f"ERROR: {norm_err}")
+                sys.exit(1)
+
+            guard_msg = gm.check_and_record_flip_flop(config_dir, info["canon"] + ":" + info.get("subpath", ""), kind="mcp_install", action="add")
+            if guard_msg:
+                res = {"success": False, "flip_flop_blocked": True, "error": guard_msg, "message": guard_msg}
+                out_json = json.dumps(res, indent=2)
+                if args.out_file:
+                    with open(args.out_file, "w", encoding="utf-8") as of: of.write(out_json)
+                print(out_json)
+                sys.exit(0)
+
+            discovered, disc_err = gm.discover_repo_mcp_tools(info, config_dir, force_refresh=args.refresh)
+            if len(discovered) > 1 and not info.get("subpath"):
+                src_cfg = load_sources_config()
+                cleaned_repos, _ = gm.dedupe_custom_repos(src_cfg.get("custom_repos", []))
+                canons = {gm.normalize_github_repo(cr)[0]["canon"] for cr in cleaned_repos if gm.normalize_github_repo(cr)[0]}
+                already = info["canon"] in canons
+                if not already:
+                    cleaned_repos.append(info["slug"])
+                    cleaned_repos, _ = gm.dedupe_custom_repos(cleaned_repos)
+                    src_cfg["custom_repos"] = cleaned_repos
+                    save_sources_config(src_cfg)
+                res = {
+                    "success": True,
+                    "multi": True,
+                    "already_exists": already,
+                    "repo": info["slug"],
+                    "count": len(discovered),
+                    "message": f"Discovered {len(discovered)} MCP servers in {info['slug']}" + (" (already in sources)." if already else " — added to GitHub marketplace."),
+                }
+                out_json = json.dumps(res, indent=2)
+                if args.out_file:
+                    with open(args.out_file, "w", encoding="utf-8") as of: of.write(out_json)
+                print(out_json, flush=True)
+                sys.exit(0)
+            elif len(discovered) >= 1:
+                tool_obj = discovered[0]
+                target = str(tool_obj.get("id") or f"gh/{info['slug']}")
+            else:
+                target = f"gh/{info['slug']}"
+
+        cfg_path = os.path.join(config_dir, "mcp_config.json")
         try:
-            with open(cfg_path, "r") as f: cfg = json.load(f)
-        except: cfg = {}
-        
-        if "mcpServers" not in cfg:
+            with open(cfg_path, "r", encoding="utf-8-sig") as f: cfg = json.load(f)
+        except Exception:
+            cfg = {}
+        if "mcpServers" not in cfg or not isinstance(cfg["mcpServers"], dict):
             cfg["mcpServers"] = {}
-            
-        # Dynamically install tool via direct native NPX execution
-        tool_args = ["-y", target, "--mcp"] if target in ("rea-agents", "rea") else (["-y", f"github:{target[3:]}"] if target.startswith("gh/") else ["-y", target])
-        cfg["mcpServers"][target] = {
-            "command": "npx",
+
+        # Case-insensitive duplicate check in mcpServers
+        existing_key = next((k for k in cfg["mcpServers"].keys() if k.lower() == target.lower()), None)
+        save_key = existing_key or target
+
+        if tool_obj.get("command") and isinstance(tool_obj.get("args"), list):
+            tool_cmd = str(tool_obj["command"])
+            tool_args = [str(a) for a in tool_obj["args"]]
+        else:
+            tool_cmd = "npx"
+            tool_args = ["-y", target, "--mcp"] if target in ("rea-agents", "rea") else (["-y", f"github:{target[3:]}"] if target.startswith("gh/") else ["-y", target])
+
+        env_map = {}
+        if isinstance(tool_obj.get("env"), dict):
+            for ek, ev in tool_obj["env"].items():
+                env_map[str(ek)] = str(ev or "")
+        for ek in (tool_obj.get("known_keys") or []):
+            env_map.setdefault(str(ek), "")
+
+        cfg["mcpServers"][save_key] = {
+            "command": tool_cmd,
             "args": tool_args,
-            "env": {}
+            "env": env_map
         }
-        
+
         with open(cfg_path, "w", encoding="utf-8") as f: json.dump(cfg, f, indent=2)
-        sync_catalog_cache_on_change(target, remove=False)
-        print(f"Installed MCP tool {target} via direct native runner")
-        sys.exit(0)
-            
+        sync_catalog_cache_on_change(save_key, remove=False)
+        try:
+            cat = load_mcp_catalog_cache()
+            prof = cat.get(save_key) if isinstance(cat.get(save_key), dict) else {}
+            if tool_obj.get("description"):
+                prof["description"] = tool_obj["description"]
+            if tool_obj.get("known_keys"):
+                prof["known_keys"] = list(tool_obj["known_keys"])
+            if tool_obj.get("repo_url"):
+                prof["repo_url"] = tool_obj["repo_url"]
+            if prof:
+                cat[save_key] = prof
+                save_mcp_catalog_cache(cat)
+        except Exception:
+            pass
+
+        res = {
+            "success": True,
+            "id": save_key,
+            "title": tool_obj.get("title") or save_key,
+            "command": tool_cmd,
+            "args": tool_args,
+            "already_installed": bool(existing_key),
+            "message": f"Installed MCP tool {save_key} ({tool_cmd}).",
+        }
+        if args.out_file:
+            with open(args.out_file, "w", encoding="utf-8") as of: of.write(json.dumps(res, indent=2))
+            print(json.dumps(res), flush=True)
+        else:
+            print(res["message"])
         sys.exit(0)
     if args.uninstall_tool:
         pass
@@ -6166,6 +6458,16 @@ def main():
                     res["known_keys"] = keys_list
                     break
 
+        try:
+            cat = load_mcp_catalog_cache()
+            prof = cat.get(tool_id) if isinstance(cat.get(tool_id), dict) else {}
+            if not res["known_keys"] and isinstance(prof.get("known_keys"), list):
+                res["known_keys"] = list(prof["known_keys"])
+            if not res["description"] and prof.get("description"):
+                res["description"] = str(prof["description"])
+        except Exception:
+            pass
+
         if not res["description"] and not tool_id.startswith("gh/"):
             try:
                 import urllib.parse
@@ -6255,93 +6557,63 @@ def main():
             print(f"Could not open browser: {e}", file=sys.stderr)
         sys.exit(0)
     if args.install_skill:
-        import urllib.request
-        skill_db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_skills.json")
+        config_dir = os.path.dirname(os.path.abspath(__file__))
+        skill_db_path = os.path.join(config_dir, "local_skills.json")
         try:
             with open(skill_db_path, "r", encoding="utf-8-sig") as f: skills = json.load(f)
-        except: skills = []
-        # if arg is FILE:path
+        except Exception:
+            skills = []
         skill_obj = {}
         if args.install_skill.startswith("FILE:"):
             with open(args.install_skill[5:], "r", encoding="utf-8-sig") as f: skill_obj = json.load(f)
-        s_id = skill_obj.get("id")
-        if s_id:
-            skills = [s for s in skills if s.get("id") != s_id]
-        skills.append(skill_obj)
+
+        s_id = str(skill_obj.get("id") or skill_obj.get("title") or "custom-skill").lower()
+        guard_msg = gm.check_and_record_flip_flop(config_dir, s_id, kind="skill_install", action="add")
+        if guard_msg and any(str(s.get("id") or "").lower() == s_id for s in skills):
+            res = {"success": True, "already_exists": True, "flip_flop_blocked": True, "id": s_id, "message": guard_msg}
+            if args.out_file:
+                with open(args.out_file, "w", encoding="utf-8") as of: of.write(json.dumps(res, indent=2))
+            print(guard_msg)
+            sys.exit(0)
+
+        updated_skill, dl_files = gm.install_skill_bundle(skill_obj, config_dir)
+        new_id = str(updated_skill.get("id") or "").lower()
+        skills = [s for s in skills if str(s.get("id") or "").lower() != new_id]
+        skills.append(updated_skill)
+        skills = gm.dedupe_skills_list(skills)
         with open(skill_db_path, "w", encoding="utf-8") as f: json.dump(skills, f, indent=2)
-        print(f"Installed skill {skill_obj.get('id', 'unknown')}")
+        res = {"success": True, "id": updated_skill.get("id"), "title": updated_skill.get("title"), "files_count": len(dl_files)}
+        if args.out_file:
+            with open(args.out_file, "w", encoding="utf-8") as of: of.write(json.dumps(res, indent=2))
+        print(f"Installed skill {updated_skill.get('id', 'unknown')} ({len(dl_files)} bundled files)")
         sys.exit(0)
     if args.uninstall_skill:
-        pass
-        skill_db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_skills.json")
+        config_dir = os.path.dirname(os.path.abspath(__file__))
+        skill_db_path = os.path.join(config_dir, "local_skills.json")
         try:
             with open(skill_db_path, "r", encoding="utf-8-sig") as f: skills = json.load(f)
-            skills = [s for s in skills if s.get("id") != args.uninstall_skill]
+            skills = [s for s in skills if str(s.get("id") or "").lower() != args.uninstall_skill.lower()]
+            skills = gm.dedupe_skills_list(skills)
             with open(skill_db_path, "w", encoding="utf-8") as f: json.dump(skills, f, indent=2)
-        except: pass
+        except Exception:
+            pass
+        safe_dir = gm._safe_skill_id(args.uninstall_skill)
+        bundle_dir = os.path.join(config_dir, "installed_skills", safe_dir)
+        if os.path.isdir(bundle_dir):
+            shutil.rmtree(bundle_dir, ignore_errors=True)
         print(f"Uninstalled skill {args.uninstall_skill}")
         sys.exit(0)
     if args.preview_skill:
+        config_dir = os.path.dirname(os.path.abspath(__file__))
         target = args.preview_skill
         skill_data = {}
         if target.startswith("FILE:"):
             try:
-                with open(target[5:], "r", encoding="utf-8") as f:
+                with open(target[5:], "r", encoding="utf-8-sig") as f:
                     skill_data = json.load(f)
             except Exception:
                 pass
-        
-        # Try fetching real SKILL.md from GitHub repo if available
-        skill_md = ""
-        repo_url = skill_data.get("repo_url", "")
-        if repo_url and "github.com" in repo_url:
-            try:
-                import urllib.request
-                raw_url = repo_url.replace("github.com", "raw.githubusercontent.com").replace("/tree/", "/").replace("/blob/", "/")
-                if not raw_url.endswith("SKILL.md") and not raw_url.endswith(".md"):
-                    raw_url = raw_url.rstrip("/") + "/SKILL.md"
-                req = urllib.request.Request(raw_url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    skill_md = resp.read().decode('utf-8', errors='ignore')
-            except Exception:
-                pass
-                
-        if not skill_md:
-            title = skill_data.get("title") or skill_data.get("name") or skill_data.get("id", "AI Capability")
-            desc = skill_data.get("description", "No description provided.")
-            domain = skill_data.get("domain", "General")
-            author = skill_data.get("author", "Community")
-            prompt = skill_data.get("system_prompt", "")
-            
-            p_lines = [
-                f"# {title}",
-                f"**Domain:** `{domain}` | **Author:** `@{author}` | **Type:** Extension",
-                "",
-                "## Overview",
-                desc,
-                "",
-            ]
-            if prompt and prompt != desc:
-                p_lines.extend([
-                    "## Activation Instructions & Prompt Rules",
-                    "```markdown",
-                    prompt,
-                    "```",
-                    "",
-                ])
-            if repo_url:
-                p_lines.extend([
-                    "## Repository & Source",
-                    f"Repository URL: [{repo_url}]({repo_url})",
-                    "",
-                ])
-            p_lines.extend([
-                "## Integration Behavior",
-                "When installed, this capability seamlessly integrates with your active AI models, automatically providing domain knowledge, system prompts, and tool enhancements during development sessions.",
-            ])
-            skill_md = "\n".join(p_lines)
-            
-        print(skill_md)
+        print(gm.build_skill_preview(skill_data, config_dir))
         sys.exit(0)
 
 

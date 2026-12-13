@@ -71,27 +71,16 @@ local function start_monitor()
       stdin  = process.REDIRECT_DISCARD,
     })
   else
+    -- Pure PowerShell perf counter + CIM physical memory query (no Add-Type / csc.exe C# compilation on startup)
     local script = string.format([[
       $ErrorActionPreference = 'SilentlyContinue'
-      Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public struct MemStatEx {
-  public uint dwLength, dwMemoryLoad;
-  public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
-  [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx(ref MemStatEx lpBuffer);
-  public static int GetPct() {
-    MemStatEx m = new MemStatEx(); m.dwLength = (uint)Marshal.SizeOf(typeof(MemStatEx));
-    return GlobalMemoryStatusEx(ref m) ? (int)m.dwMemoryLoad : 0;
-  }
-}
-"@
       $cpuCounter = New-Object System.Diagnostics.PerformanceCounter('Processor', '%% Processor Time', '_Total')
       $null = $cpuCounter.NextValue()
       while ($true) {
         Start-Sleep -Seconds %d
         $c = [math]::Round($cpuCounter.NextValue())
-        $m = [MemStatEx]::GetPct()
+        $os = Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory,TotalVisibleMemorySize
+        $m = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [math]::Round((($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize) * 100) } else { 0 }
         Write-Output "$c,$m"
       }
     ]], config.resource_monitor.poll_rate)

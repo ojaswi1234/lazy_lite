@@ -251,7 +251,7 @@ local function make_sentinel(n) return SENTINEL_BASE .. tostring(n) .. "__" end
 
 function TermView:new()
   TermView.super.new(self)
-  self.visible      = true   -- controls size animation (treeview pattern)
+  self.visible      = false  -- start hidden; first terminal:toggle flips it to true
   self.target_size  = config.terminal.target_height * SCALE
   self.size.y       = 0      -- start collapsed; animate on first show
   self.scrollable = true
@@ -757,7 +757,7 @@ function TermView:update()
           if s.term.cols ~= s.target_cols or s.term.rows ~= s.target_rows then
             s.term:resize(s.target_cols, s.target_rows)
             if s.ctrl_port then
-              process.start({"curl", "-s", "http://127.0.0.1:" .. s.ctrl_port .. "/resize?cols=" .. s.target_cols .. "&rows=" .. s.target_rows})
+              process.start({"curl", "-s", "http://127.0.0.1:" .. s.ctrl_port .. "/resize?cols=" .. s.target_cols .. "&rows=" .. s.target_rows}, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
             end
             core.redraw = true
           end
@@ -798,7 +798,7 @@ function TermView:update()
             s.out_buf = nil
             -- Immediately send initial resize now that port is known
             if s.term then
-              process.start({"curl", "-s", "http://127.0.0.1:" .. s.ctrl_port .. "/resize?cols=" .. s.term.cols .. "&rows=" .. s.term.rows})
+              process.start({"curl", "-s", "http://127.0.0.1:" .. s.ctrl_port .. "/resize?cols=" .. s.term.cols .. "&rows=" .. s.term.rows}, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
             end
           elseif #s.out_buf > 1024 then
             s.ctrl_port_found = true
@@ -2038,19 +2038,26 @@ function TermView:on_mouse_wheel(dy, dx)
   end
 
   local lh = style.code_font:get_height() + 2 * SCALE
+  local step = math.max(lh * 4, config.mouse_wheel_scroll or (60 * SCALE))
   local base_s = s.target_scroll_y or s.scroll_y or 0
-  local target_s = math.max(0, base_s - dy * lh * 3)
+  local target_s = math.max(0, base_s - dy * step)
 
-  -- Clamp scroll
-  local total = s.term and (s.term:get_content_height() * lh) or (#s.lines + 1) * lh
+  -- Clamp scroll using the same content bounds as update()/scroll_to_end()
+  local total_lines = s.term and s.term:get_content_height() or (#s.lines + 1)
   local inner = math.max(0, self.size.y - 31 * SCALE)
-  local max_scroll = math.max(0, total - inner)
+  local max_scroll = math.max(0, total_lines * lh - inner + 10 * SCALE)
   s.target_scroll_y = math.max(0, math.min(max_scroll, target_s))
 
   dx = dx or 0
   s.scroll_x = math.max(0, (s.scroll_x or 0) - dx * 40)
 
-  s.scroll_to_bottom = false
+  if dy > 0 then
+    s.scroll_to_bottom = false
+  elseif s.target_scroll_y >= max_scroll - 15 * SCALE then
+    s.scroll_to_bottom = true
+  else
+    s.scroll_to_bottom = false
+  end
   core.redraw = true
   return true
 end
@@ -2084,13 +2091,25 @@ command.add(nil, {
       end
       core.set_active_view(instance)
     else
-      -- Return focus to editor
-      local views = core.root_view.root_node:get_children()
-      for _, v in ipairs(views) do
-        if v ~= instance and v.doc then
-          core.set_active_view(v)
-          break
+      -- Return focus to editor (never focus core.command_view)
+      local target_view = nil
+      if core.root_view.get_primary_node then
+        local pnode = core.root_view:get_primary_node()
+        if pnode and pnode.active_view and pnode.active_view ~= instance and pnode.active_view ~= core.command_view then
+          target_view = pnode.active_view
         end
+      end
+      if not target_view then
+        local views = core.root_view.root_node:get_children()
+        for _, v in ipairs(views) do
+          if v ~= instance and v ~= core.command_view and v.doc then
+            target_view = v
+            break
+          end
+        end
+      end
+      if target_view then
+        core.set_active_view(target_view)
       end
     end
     core.redraw = true
@@ -2101,41 +2120,6 @@ command.add(nil, {
       command.perform "terminal:toggle"
     end
     if instance and instance.visible then core.set_active_view(instance) end
-  end,
-
-  
-  ["terminal:copy"] = function()
-    if not instance or not instance.visible or not instance:state().selection then return end
-    local s = instance:state()
-    local sel = s.selection
-    local l1, c1, l2, c2 = sort_positions(sel.l1, sel.c1, sel.l2, sel.c2)
-    local res = {}
-    for i = l1, l2 do
-      local txt = ""
-      if s.term then
-        local row = s.term:get_absolute_line(i)
-        if row then
-          local chars = {}
-          for c = 1, s.term.cols do
-            if row[c] then table.insert(chars, row[c].char) end
-          end
-          txt = table.concat(chars)
-          -- trim trailing whitespace
-          txt = txt:gsub("%s+$", "")
-        end
-      else
-        if i <= #s.lines then 
-          txt = strip_ansi(s.lines[i].text or "")
-        else
-          local prompt = get_prompt(s)
-          txt = strip_ansi(prompt .. s.input)
-        end
-      end
-      local sc = (i == l1) and c1 or 1
-      local ec = (i == l2) and c2 - 1 or #txt
-      table.insert(res, txt:sub(sc, ec))
-    end
-    system.set_clipboard(table.concat(res, "\n"))
   end,
 
   ["terminal:fullscreen"] = function()
@@ -2175,6 +2159,50 @@ keymap.add {
 keymap.add {
   ["ctrl+shift+c"] = "terminal:copy",
 }
+
+-- Only copy from terminal when terminal is active and has a selection; otherwise let Ctrl+Shift+C perform core:change-project-folder
+command.add(
+  function()
+    return core.active_view == instance
+       and instance ~= nil
+       and instance.visible
+       and instance:state() ~= nil
+       and instance:state().selection ~= nil
+  end,
+  {
+    ["terminal:copy"] = function()
+      local s = instance:state()
+      local sel = s.selection
+      local l1, c1, l2, c2 = sort_positions(sel.l1, sel.c1, sel.l2, sel.c2)
+      local res = {}
+      for i = l1, l2 do
+        local txt = ""
+        if s.term then
+          local row = s.term:get_absolute_line(i)
+          if row then
+            local chars = {}
+            for c = 1, s.term.cols do
+              if row[c] then table.insert(chars, row[c].char) end
+            end
+            txt = table.concat(chars)
+            txt = txt:gsub("%s+$", "")
+          end
+        else
+          if i <= #s.lines then
+            txt = strip_ansi(s.lines[i].text or "")
+          else
+            local prompt = get_prompt(s)
+            txt = strip_ansi(prompt .. s.input)
+          end
+        end
+        local sc = (i == l1) and c1 or 1
+        local ec = (i == l2) and c2 - 1 or #txt
+        table.insert(res, txt:sub(sc, ec))
+      end
+      system.set_clipboard(table.concat(res, "\n"))
+    end,
+  }
+)
 
 -- Bind local commands that only activate when Terminal is focused
 command.add(
@@ -2252,27 +2280,26 @@ function TermView:update(...)
     local s = self:state()
     if not s then return end
 
+    local now_scroll = system.get_time()
+    local real_dt = self._last_scroll_t and (now_scroll - self._last_scroll_t) or (1 / (config.fps or 60))
+    self._last_scroll_t = now_scroll
+
     if s.target_scroll_y ~= nil then
-      if s.scroll_to_bottom then
-        s.target_scroll_y = nil
+      local next_y, moved = ui_smooth.lerp(s.scroll_y or 0, s.target_scroll_y, real_dt, 22)
+      s.scroll_y = next_y
+      if moved then
+        core.redraw = true
       else
-        local dt = core.frame_delta or (1 / (config.fps or 60))
-        if math.abs(s.target_scroll_y - (s.scroll_y or 0)) > 0.3 then
-          s.scroll_y = ui_smooth.lerp(s.scroll_y or 0, s.target_scroll_y, 20, dt)
-          core.redraw = true
-        else
-          s.scroll_y = s.target_scroll_y
-          s.target_scroll_y = nil
-        end
+        s.target_scroll_y = nil
       end
     end
 
-    -- Smart auto-scroll re-attach: If scrolled to bottom manually, re-enable tracking
+    -- Smart auto-scroll re-attach only when settled near bottom (not while scrolling up away from bottom)
     local lh = style.code_font:get_height() + 2 * SCALE
     local out_h = self.size.y - 31 * SCALE
     local total_lines = s.term and s.term:get_content_height() or (s.lines and #s.lines + 1 or 1)
     local max_scroll = math.max(0, total_lines * lh - out_h + 10 * SCALE)
-    if (s.scroll_y or 0) >= max_scroll - 15 * SCALE then
+    if s.target_scroll_y == nil and (s.scroll_y or 0) >= max_scroll - 15 * SCALE then
       s.scroll_to_bottom = true
     end
 
@@ -2319,19 +2346,6 @@ function TermView:update(...)
             terminal_errors[abs] = terminal_errors[abs] or {}
             terminal_errors[abs][lnum] = true
             core.redraw = true
-            
-            -- Automatically jump to the FIRST error found in this session
-            if not first_error_jumped then
-              first_error_jumped = true
-              core.try(function()
-                local doc = core.open_doc(abs)
-                core.root_view:open_doc(doc)
-                if core.active_view and core.active_view.doc == doc then
-                  core.active_view.doc:set_selection(lnum, 1)
-                  core.active_view:scroll_to_line(lnum, true)
-                end
-              end)
-            end
           end
         end
       end

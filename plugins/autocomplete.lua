@@ -315,6 +315,7 @@ local function update_suggestions()
   end
 
   local needle = partial or ""
+  local max_sug = config.plugins.autocomplete.max_suggestions or 100
   local filtered = {}
 
   if #needle == 0 then
@@ -328,7 +329,11 @@ local function update_suggestions()
 
     for _, it in ipairs(all_items) do
       local text = tostring(it.text or it)
-      local ltext = text:lower()
+      local ltext = it._ltext
+      if not ltext then
+        ltext = text:lower()
+        if type(it) == "table" then it._ltext = ltext end
+      end
       if ltext == lower_needle then
         table.insert(exact, it)
       elseif ltext:sub(1, #lower_needle) == lower_needle then
@@ -340,23 +345,22 @@ local function update_suggestions()
       end
     end
 
-    
-      local function sort_snippets_first(a, b)
-        local a_is_snip = (a.info == "Snippet" or a.info == "Tailwind") and 1 or 0
-        local b_is_snip = (b.info == "Snippet" or b.info == "Tailwind") and 1 or 0
-        if a_is_snip ~= b_is_snip then return a_is_snip > b_is_snip end
-        return tostring(a.text):lower() < tostring(b.text):lower()
-      end
-      
-      table.sort(exact, sort_snippets_first)
-      table.sort(prefix, sort_snippets_first)
-      table.sort(substr, sort_snippets_first)
-      
-      for _, it in ipairs(exact) do table.insert(filtered, it) end
+    local function sort_snippets_first(a, b)
+      local a_is_snip = (a.info == "Snippet" or a.info == "Tailwind") and 1 or 0
+      local b_is_snip = (b.info == "Snippet" or b.info == "Tailwind") and 1 or 0
+      if a_is_snip ~= b_is_snip then return a_is_snip > b_is_snip end
+      return (a._ltext or tostring(a.text):lower()) < (b._ltext or tostring(b.text):lower())
+    end
+
+    table.sort(exact, sort_snippets_first)
+    table.sort(prefix, sort_snippets_first)
+    table.sort(substr, sort_snippets_first)
+
+    for _, it in ipairs(exact) do table.insert(filtered, it) end
     for _, it in ipairs(prefix) do table.insert(filtered, it) end
     for _, it in ipairs(substr) do table.insert(filtered, it) end
 
-    if #rest > 0 then
+    if #rest > 0 and #filtered < max_sug then
       local fuzzy_res = common.fuzzy_match(rest, needle)
       for _, it in ipairs(fuzzy_res) do
         table.insert(filtered, it)
@@ -367,7 +371,6 @@ local function update_suggestions()
   suggestions = {}
   local seen = {}
   local count = 0
-  local max_sug = config.plugins.autocomplete.max_suggestions or 100
 
   for _, it in ipairs(filtered) do
     local text = tostring(it.text or it)
@@ -472,6 +475,7 @@ local function get_suggestions_rect(av)
 end
 
 local function wrap_line(line, max_chars)
+  max_chars = math.max(1, math.floor(tonumber(max_chars) or 15))
   if #line <= max_chars then return line end
   local lines = {}
   local pos = 1
@@ -514,6 +518,7 @@ local function draw_description_box(text, av, sx, sy, sw, sh)
   local x = sx + sw + style.padding.x / 2
   local width = 0
   local char_width = font:get_width(" ")
+  if not char_width or char_width <= 0 then char_width = 7 * SCALE end
   local draw_left = false
 
   local max_chars = 0
@@ -523,7 +528,7 @@ local function draw_description_box(text, av, sx, sy, sw, sh)
     draw_left = true
     max_chars = ((sx - av.position.x - style.padding.x - style.scrollbar_size) / char_width) - 4
   end
-  if max_chars < 15 then max_chars = 15 end
+  max_chars = math.max(15, math.floor(max_chars))
 
   local lines = {}
   for line in string.gmatch(text .. "\n", "(.-)\n") do

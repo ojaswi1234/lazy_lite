@@ -15,6 +15,7 @@ local _COLOR_CACHE_11 = {30,40,60,200}
 local _COLOR_CACHE_12 = {70, 80, 110, 45}
 -- mod-version:3
 local core    = require "core"
+local config  = require "core.config"
 local common  = require "core.common"
 local command = require "core.command"
 local keymap  = require "core.keymap"
@@ -1029,7 +1030,7 @@ function LeetCodeView:update()
     self.scroll_to_y = 0
   end
   if self.scroll_to_y and math.abs(self.scroll_to_y - (self.scroll_y or 0)) > 0.3 then
-    self.scroll_y = ui_smooth.lerp(self.scroll_y or 0, self.scroll_to_y, 18, dt)
+    self.scroll_y = ui_smooth.lerp(self.scroll_y or 0, self.scroll_to_y, dt, 18)
     scrolled = true
   elseif self.scroll_to_y then
     self.scroll_y = self.scroll_to_y
@@ -1040,7 +1041,7 @@ function LeetCodeView:update()
     self.list_scroll_to_y = 0
   end
   if self.list_scroll_to_y and math.abs(self.list_scroll_to_y - (self.list_scroll_y or 0)) > 0.3 then
-    self.list_scroll_y = ui_smooth.lerp(self.list_scroll_y or 0, self.list_scroll_to_y, 18, dt)
+    self.list_scroll_y = ui_smooth.lerp(self.list_scroll_y or 0, self.list_scroll_to_y, dt, 18)
     scrolled = true
   elseif self.list_scroll_to_y then
     self.list_scroll_y = self.list_scroll_to_y
@@ -1048,7 +1049,7 @@ function LeetCodeView:update()
   self._prev_list_scroll_y = self.list_scroll_y
 
   if self.trend_scroll_to_y and math.abs(self.trend_scroll_to_y - (self.trend_scroll_y or 0)) > 0.3 then
-    self.trend_scroll_y = ui_smooth.lerp(self.trend_scroll_y or 0, self.trend_scroll_to_y, 18, dt)
+    self.trend_scroll_y = ui_smooth.lerp(self.trend_scroll_y or 0, self.trend_scroll_to_y, dt, 18)
     scrolled = true
   elseif self.trend_scroll_to_y then
     self.trend_scroll_y = self.trend_scroll_to_y
@@ -2448,7 +2449,7 @@ command.add(nil, {
 })
 
 keymap.add({
-  ["ctrl+shift+l"] = "leetcode:toggle",
+  ["ctrl+shift+alt+l"] = "leetcode:toggle",
   
   
   ["alt+z"] = "leetcode:reset",

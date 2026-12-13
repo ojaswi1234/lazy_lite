@@ -11,7 +11,7 @@ local common  = require "core.common"
 
 -- Idempotency guard: plugins.settings invokes core.load_user_directory() during core.run()
 if core._mossy_init_loaded then
-  config.fps = 120
+  config.fps = config.fps or 60
   config.animation_rate = 2.2
   return
 end
@@ -188,6 +188,36 @@ do
       end
     end
     return orig_open_doc(filename, ...)
+  end
+end
+
+-- Global ContextMenu Divider & Nil-Command Guard
+-- Prevents `contextmenu.lua:173: attempt to call a nil value (field 'command')`
+-- when hovering or clicking a ContextMenu.DIVIDER or an item without a valid command.
+do
+  local ContextMenu = require "core.contextmenu"
+  local DIVIDER = ContextMenu.DIVIDER
+
+  local function is_selectable_item(item)
+    return item ~= nil and item ~= DIVIDER
+      and (type(item.command) == "string" or type(item.command) == "function")
+  end
+
+  local orig_cm_mouse_moved = ContextMenu.on_mouse_moved
+  function ContextMenu:on_mouse_moved(px, py)
+    local res = orig_cm_mouse_moved(self, px, py)
+    if self.show_context_menu and self.selected and self.selected ~= -1 then
+      if not is_selectable_item(self:get_item_selected()) then
+        self.selected = -1
+      end
+    end
+    return res
+  end
+
+  local orig_cm_on_selected = ContextMenu.on_selected
+  function ContextMenu:on_selected(item)
+    if not is_selectable_item(item) then return end
+    return orig_cm_on_selected(self, item)
   end
 end
 
@@ -385,11 +415,12 @@ if TreeView_ok then
       style.text = style.mossy.sidebar_text or style.text
       style.dim = style.mossy.sidebar_muted or style.dim
     end
-    old_tv_draw(self, ...)
+    local ok_tv, err_tv = pcall(old_tv_draw, self, ...)
     style.background2 = old_bg2
     style.background3 = old_bg3
     style.text = old_text
     style.dim = old_dim
+    if not ok_tv then error(err_tv) end
   end
 end
 
@@ -407,11 +438,12 @@ if TitleView_ok then
       style.text = style.titlebar_text or style.mossy.sidebar_text or style.text
       style.dim = style.mossy.sidebar_muted or style.dim
     end
-    old_title_draw(self, ...)
+    local ok_td, err_td = pcall(old_title_draw, self, ...)
     style.background2 = old_bg2
     style.background3 = old_bg3
     style.text = old_text
     style.dim = old_dim
+    if not ok_td then error(err_td) end
   end
 end
 
@@ -429,11 +461,12 @@ if ToolbarView_ok then
       style.text = style.mossy.activity_icon_hl or style.text
       style.dim = style.mossy.sidebar_muted or style.dim
     end
-    old_toolbar_draw(self, ...)
+    local ok_tb, err_tb = pcall(old_toolbar_draw, self, ...)
     style.background2 = old_bg2
     style.background3 = old_bg3
     style.text = old_text
     style.dim = old_dim
+    if not ok_tb then error(err_tb) end
   end
 end
 
@@ -471,11 +504,11 @@ keymap.add {
   ["ctrl+`"]        = "terminal:toggle",
   ["ctrl+shift+a"]  = "antigravity:toggle",
   ["ctrl+b"]        = "treeview:toggle",
-  ["ctrl+p"]        = "core:open-file",
+  ["ctrl+p"]        = "core:find-file",
   ["ctrl+shift+p"]  = "core:find-command",
   ["ctrl+shift+e"]  = "treeview:focus",
   ["ctrl+/"]        = "doc:toggle-line-comments",
-  ["ctrl+d"]        = "find-replace:select-next",
+  ["ctrl+d"]        = "find-replace:select-add-next",
   ["ctrl+z"]        = "doc:undo",
   ["ctrl+y"]        = "doc:redo",
   ["ctrl+s"]        = "doc:save",
@@ -486,11 +519,9 @@ keymap.add {
   ["ctrl+shift+r"]  = "core:restart",
   ["ctrl+shift+g"]  = "git-timeline:toggle",
   ["alt+p"]         = "pdf:open-file",
-  ["ctrl+alt+p"]    = "pdf:open-file",
   ["shift+alt+f"]   = "lsp:format-document",
   ["alt+shift+f"]   = "lsp:format-document",
   ["ctrl+alt+l"]    = "lsp:toggle-servers",
-  ["alt+l"]         = "lsp:toggle-servers",
 }
 
 -- ── 7. Open CWD when launched without arguments from a project folder ─────────
@@ -640,52 +671,7 @@ command.add(nil, {
 })
 
 -- (Tab overflow arrows hidden in merged Node:draw_tabs wrapper above)
-
--- ── Auto-Close Editor Splits on Startup ───────────────────────────────────────
-core.add_thread(function()
-  coroutine.yield() -- Wait one frame for workspace to load
-
-  local max_iters = 20 -- Safety limit to prevent infinite loop
-  for iter = 1, max_iters do
-    local editor_nodes = {}
-    local function collect(node)
-      if node.type == "leaf" then
-        if not node.locked then table.insert(editor_nodes, node) end
-      elseif node.type ~= "leaf" then
-        collect(node.a)
-        collect(node.b)
-      end
-    end
-    collect(core.root_view.root_node)
-    
-    if #editor_nodes <= 1 then break end
-    
-    local source = editor_nodes[2]
-    local view = source.views[1]
-    
-    if view then
-      source:remove_view(core.root_view.root_node, view)
-      
-      -- Re-collect to find the surviving editor node, safely avoiding detached tables
-      local surviving_nodes = {}
-      local function collect_survivors(node)
-        if node.type == "leaf" then
-          if not node.locked then table.insert(surviving_nodes, node) end
-        elseif node.type ~= "leaf" then
-          collect_survivors(node.a)
-          collect_survivors(node.b)
-        end
-      end
-      collect_survivors(core.root_view.root_node)
-      
-      if #surviving_nodes > 0 then
-        surviving_nodes[1]:add_view(view)
-      end
-    else
-      break -- no view to move, stop
-    end
-  end
-end)
+-- Preserve workspace.lua split layouts across restarts instead of merging editor splits on startup.
 
 -- Window Opacity Setting
 local settings_module = require "plugins.settings"
@@ -733,8 +719,8 @@ end)
 
 
 -- ── 15. System-Level UI Performance & Smoothness Enhancements ─────────────────
--- 120 FPS gives crisp animation pacing without starving coroutine frame budgets (4.3ms+ thread budget)
-config.fps = 120
+-- Match user_settings 60 FPS so coroutine frame budget stays generous (~12.7ms vs 4.3ms at 120 FPS)
+config.fps = 60
 config.animation_rate = 2.2
 
 -- Tune the Lua Garbage Collector for high-frequency game loop rendering.

@@ -1786,9 +1786,13 @@ function AIPluginGen:handle_click(id)
     if self.agy_conv_id then
       local brain_dir = (os.getenv("HOME") or os.getenv("USERPROFILE")) .. "/.gemini/antigravity-cli/brain/" .. self.agy_conv_id
       if PLATFORM == "Windows" then
-        os.execute('rmdir /s /q "' .. brain_dir:gsub("/", "\\") .. '"')
+        process.start({ "cmd.exe", "/c", "rmdir", "/s", "/q", brain_dir:gsub("/", "\\") }, {
+          stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+        })
       else
-        os.execute('rm -rf "' .. brain_dir .. '"')
+        process.start({ "rm", "-rf", brain_dir }, {
+          stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+        })
       end
       self.agy_conv_id = nil
     end
@@ -1838,8 +1842,15 @@ function AIPluginGen:handle_click(id)
   elseif id:match("^repo_btn_%d+$") then
     for _, btn in ipairs(self.buttons) do
       if btn.id == id and btn.url then
-        local cmd = PLATFORM == "Windows" and ('start "" "' .. btn.url .. '"') or ('xdg-open "' .. btn.url .. '"')
-        os.execute(cmd)
+        if PLATFORM == "Windows" then
+          process.start({ "cmd.exe", "/c", "start", "", btn.url }, {
+            stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+          })
+        else
+          process.start({ "xdg-open", btn.url }, {
+            stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD
+          })
+        end
       end
     end
   end

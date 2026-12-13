@@ -1158,7 +1158,7 @@ function PptxView:update()
 
   -- Smooth zoom, pan, and thumbnail deck scroll
   if self.zoom_to and math.abs(self.zoom_to - (self.zoom or 1.0)) > 0.002 then
-    local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, 18, dt)
+    local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, dt, 18, 0.002)
     if math.abs(self.zoom_to - next_z) <= 0.002 then next_z = self.zoom_to end
     self:_apply_zoom(next_z, self._zoom_anchor_x, self._zoom_anchor_y)
   elseif self.zoom_to and self.zoom ~= self.zoom_to then
@@ -1167,13 +1167,13 @@ function PptxView:update()
 
   local pan_moving = false
   if self.pan_to_x and math.abs(self.pan_to_x - (self.pan_x or 0)) > 0.25 then
-    self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, 16, dt)
+    self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, dt, 16)
     pan_moving = true
   else
     self.pan_x = self.pan_to_x or self.pan_x or 0
   end
   if self.pan_to_y and math.abs(self.pan_to_y - (self.pan_y or 0)) > 0.25 then
-    self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, 16, dt)
+    self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, dt, 16)
     pan_moving = true
   else
     self.pan_y = self.pan_to_y or self.pan_y or 0
@@ -1182,7 +1182,7 @@ function PptxView:update()
   if self.thumbnail_scroll and self.thumbnail_scroll.to then
     local ty = self.thumbnail_scroll.to.y or 0
     if math.abs(ty - (self.thumbnail_scroll.y or 0)) > 0.5 then
-      self.thumbnail_scroll.y = ui_smooth.lerp(self.thumbnail_scroll.y or 0, ty, 16, dt)
+      self.thumbnail_scroll.y = ui_smooth.lerp(self.thumbnail_scroll.y or 0, ty, dt, 16)
       pan_moving = true
     else
       self.thumbnail_scroll.y = ty
@@ -3179,8 +3179,7 @@ keymap.add {
   ["ctrl++"]         = "pptx:zoom-in",
   ["ctrl+-"]         = "pptx:zoom-out",
   ["ctrl+0"]         = "pptx:zoom-reset",
-  ["alt+p"]          = "pptx:open-file",
-  ["ctrl+alt+p"]     = "pptx:open-file",
+  ["alt+shift+p"]    = "pptx:open-file",
 }
 
 local old_pptx_quit = core.quit

@@ -27,6 +27,7 @@ local _COLOR_CACHE_19 = {255,255,255,255}
 -- Shell sessions are untouched; switching back to any shell tab restores the terminal.
 
 local core    = require "core"
+local config  = require "core.config"
 local command = require "core.command"
 local style   = require "core.style"
 local process = require "process"
@@ -1037,7 +1038,7 @@ core.add_thread(function()
           local t = gh_state.run_details_target_scroll or 0
           local c = gh_state.run_details_scroll or 0
           if math.abs(t - c) > 0.3 then
-            gh_state.run_details_scroll = ui_smooth.lerp(c, t, 18, dt)
+            gh_state.run_details_scroll = ui_smooth.lerp(c, t, dt, 18)
             core.redraw = true
           else
             gh_state.run_details_scroll = t
@@ -1046,7 +1047,7 @@ core.add_thread(function()
           local t = gh_state.actions_target_scroll or 0
           local c = gh_state.actions_scroll or 0
           if math.abs(t - c) > 0.3 then
-            gh_state.actions_scroll = ui_smooth.lerp(c, t, 18, dt)
+            gh_state.actions_scroll = ui_smooth.lerp(c, t, dt, 18)
             core.redraw = true
           else
             gh_state.actions_scroll = t
@@ -1056,7 +1057,7 @@ core.add_thread(function()
         local t = gh_state.insights_target_scroll or 0
         local c = gh_state.insights_scroll or 0
         if math.abs(t - c) > 0.3 then
-          gh_state.insights_scroll = ui_smooth.lerp(c, t, 18, dt)
+          gh_state.insights_scroll = ui_smooth.lerp(c, t, dt, 18)
           core.redraw = true
         else
           gh_state.insights_scroll = t

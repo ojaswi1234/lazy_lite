@@ -9203,7 +9203,7 @@ function VisualizerView:update()
     local mx = self._zoom_mx or (self.position.x + self.size.x / 2)
     local my = self._zoom_my or (self.position.y + self.size.y / 2)
     local wx, wy = DiagramRenderer.screen_to_world(mx, my, self.pan_x, self.pan_y, self.scale)
-    local next_s = ui_smooth.lerp(self.scale, self.scale_to, 18, dt)
+    local next_s = ui_smooth.lerp(self.scale, self.scale_to, dt, 18, 0.0015)
     if math.abs(self.scale_to - next_s) <= 0.0015 then next_s = self.scale_to end
     self.scale = next_s
     self.pan_x = mx - wx * next_s
@@ -9215,13 +9215,13 @@ function VisualizerView:update()
 
   if not self.dragging then
     if self.pan_to_x and math.abs(self.pan_to_x - (self.pan_x or 0)) > 0.3 then
-      self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, 16, dt)
+      self.pan_x = ui_smooth.lerp(self.pan_x or 0, self.pan_to_x, dt, 16)
       moved = true
     elseif self.pan_to_x then
       self.pan_x = self.pan_to_x
     end
     if self.pan_to_y and math.abs(self.pan_to_y - (self.pan_y or 0)) > 0.3 then
-      self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, 16, dt)
+      self.pan_y = ui_smooth.lerp(self.pan_y or 0, self.pan_to_y, dt, 16)
       moved = true
     elseif self.pan_to_y then
       self.pan_y = self.pan_to_y
@@ -9232,7 +9232,7 @@ function VisualizerView:update()
     self.audit_enlarged_target_scroll_y = 0
   end
   if self.audit_enlarged_target_scroll_y and math.abs(self.audit_enlarged_target_scroll_y - (self.audit_enlarged_scroll_y or 0)) > 0.3 then
-    self.audit_enlarged_scroll_y = ui_smooth.lerp(self.audit_enlarged_scroll_y or 0, self.audit_enlarged_target_scroll_y, 18, dt)
+    self.audit_enlarged_scroll_y = ui_smooth.lerp(self.audit_enlarged_scroll_y or 0, self.audit_enlarged_target_scroll_y, dt, 18)
     moved = true
   end
   self._prev_audit_scroll_y = self.audit_enlarged_scroll_y
@@ -9241,7 +9241,7 @@ function VisualizerView:update()
     self.ai_insight_target_scroll_y = 0
   end
   if self.ai_insight_target_scroll_y and math.abs(self.ai_insight_target_scroll_y - (self.ai_insight_scroll_y or 0)) > 0.3 then
-    self.ai_insight_scroll_y = ui_smooth.lerp(self.ai_insight_scroll_y or 0, self.ai_insight_target_scroll_y, 18, dt)
+    self.ai_insight_scroll_y = ui_smooth.lerp(self.ai_insight_scroll_y or 0, self.ai_insight_target_scroll_y, dt, 18)
     moved = true
   end
   self._prev_ai_scroll_y = self.ai_insight_scroll_y

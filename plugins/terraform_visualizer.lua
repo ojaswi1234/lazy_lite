@@ -6,6 +6,7 @@
 -- ============================================================================
 
 local core = require "core"
+local config = require "core.config"
 local common = require "core.common"
 local command = require "core.command"
 local keymap = require "core.keymap"
@@ -225,7 +226,7 @@ function TerraformVisualizerView:update()
       local mx = self._zoom_mx or (self.position.x + self.size.x / 2)
       local my = self._zoom_my or (self.position.y + HEADER_H + (self.size.y - HEADER_H) / 2)
       local wx, wy = self:screen_to_world(mx, my)
-      local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, 18, dt)
+      local next_z = ui_smooth.lerp(self.zoom or 1.0, self.zoom_to, dt, 18, 0.0015)
       if math.abs(self.zoom_to - next_z) <= 0.0015 then next_z = self.zoom_to end
       self.zoom = next_z
       local top_y = self.position.y + HEADER_H
@@ -239,13 +240,13 @@ function TerraformVisualizerView:update()
     end
     if not self.is_panning and self.pan_to then
       if math.abs(self.pan_to.x - self.pan.x) > 0.2 then
-        self.pan.x = ui_smooth.lerp(self.pan.x, self.pan_to.x, 16, dt)
+        self.pan.x = ui_smooth.lerp(self.pan.x, self.pan_to.x, dt, 16)
         moved = true
       else
         self.pan.x = self.pan_to.x
       end
       if math.abs(self.pan_to.y - self.pan.y) > 0.2 then
-        self.pan.y = ui_smooth.lerp(self.pan.y, self.pan_to.y, 16, dt)
+        self.pan.y = ui_smooth.lerp(self.pan.y, self.pan_to.y, dt, 16)
         moved = true
       else
         self.pan.y = self.pan_to.y
