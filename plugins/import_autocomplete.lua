@@ -31,6 +31,25 @@ local IGNORE_DIRS = {
 local PY_EXTS = { py = true, pyi = true }
 local JS_EXTS = { ts = true, tsx = true, js = true, jsx = true, mjs = true, cjs = true, mts = true, cts = true }
 local JS_EXT_ORDER = { ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs" }
+local C_EXTS = { c = true, h = true, cpp = true, cc = true, cxx = true, hpp = true, hxx = true, hh = true, ["c++"] = true, ["h++"] = true, inl = true }
+local C_HDR_EXTS = { h = true, hpp = true, hxx = true, hh = true, ["h++"] = true, inl = true }
+
+local C_STD_HEADERS = {
+  "stdio.h", "stdlib.h", "string.h", "stdint.h", "stdbool.h", "stddef.h",
+  "math.h", "ctype.h", "time.h", "limits.h", "float.h", "errno.h",
+  "assert.h", "signal.h", "inttypes.h", "stdarg.h",
+}
+local CPP_STD_HEADERS = {
+  "iostream", "iomanip", "fstream", "sstream", "string", "string_view",
+  "vector", "array", "deque", "list", "forward_list", "set", "unordered_set",
+  "map", "unordered_map", "multiset", "multimap", "stack", "queue",
+  "algorithm", "numeric", "functional", "utility", "tuple", "pair",
+  "memory", "optional", "variant", "any", "bitset", "limits", "cmath",
+  "cstdio", "cstdlib", "cstring", "cstdint", "cctype", "climits", "cassert",
+  "ctime", "chrono", "thread", "mutex", "condition_variable", "future",
+  "atomic", "regex", "filesystem", "stdexcept", "exception", "type_traits",
+  "iterator", "random", "ranges", "span", "bit", "format",
+}
 
 -- Caches keyed by normalized absolute paths
 local _file_list_cache = {}  -- root_dir -> { ts = number, py = {}, js = {} }
@@ -142,11 +161,13 @@ local function get_doc_lang(doc)
   local e = ext_of(fn)
   if PY_EXTS[e] then return "python" end
   if JS_EXTS[e] then return "js" end
+  if C_EXTS[e] then return "c_cpp" end
   local syn = (doc.syntax and doc.syntax.name or ""):lower()
   if syn == "python" then return "python" end
   if syn == "javascript" or syn == "javascriptreact" or syn == "typescript" or syn == "typescriptreact" then
     return "js"
   end
+  if syn == "c" or syn == "c++" or syn == "cpp" then return "c_cpp" end
   return nil
 end
 
@@ -717,6 +738,18 @@ function M.detect_context(doc, line, col)
     return nil
   end
 
+  if lang == "c_cpp" then
+    local inc_local = before:match("^%s*#%s*include%s+\"([^\"]*)$")
+    if inc_local ~= nil then
+      return { lang = "c_cpp", kind = "c_include_local", partial = inc_local, strict = true }
+    end
+    local inc_sys = before:match("^%s*#%s*include%s+<([^>]*)$")
+    if inc_sys ~= nil then
+      return { lang = "c_cpp", kind = "c_include_system", partial = inc_sys, strict = true }
+    end
+    return nil
+  end
+
   return nil
 end
 
@@ -954,6 +987,88 @@ function M.get_suggestions(doc, line, col, ctx)
       items[#items + 1] = make_item("* as " .. base, "Namespace", "Import all exports as namespace '" .. base .. "'")
       return items, true
     end
+
+    -- C/C++: `#include "<local.h>"`
+    if ctx.kind == "c_include_local" then
+      local doc_dir = dir_of(doc.filename or "")
+      local root_dir = get_project_root(doc)
+      local p = ctx.partial or ""
+      local dir_prefix = p:match("^(.*)/[^/]*$")
+      dir_prefix = dir_prefix and (dir_prefix .. "/") or ""
+      local search_dir = (dir_prefix ~= "") and resolve_rel_path(doc_dir, dir_prefix) or doc_dir
+      local cur_file_low = norm_path(doc.filename or ""):lower()
+      local seen = {}
+      local function add_hdr(rel, is_dir, full)
+        if seen[rel] then return end
+        seen[rel] = true
+        items[#items + 1] = make_item(rel, is_dir and "Folder" or "Header", is_dir and "Folder — select to browse" or ("Local header: " .. basename(full)), function()
+          local cl, cc = doc:get_selection()
+          local before = (doc.lines[cl] or ""):sub(1, cc - 1)
+          local cur_p = before:match('"([^"]*)$') or ""
+          replace_before_cursor(doc, #cur_p, rel, 0)
+          if is_dir then
+            core.add_thread(function()
+              local ac = package.loaded["plugins.autocomplete"]
+              if ac and ac.open then ac.open() end
+            end)
+          end
+          return true
+        end)
+      end
+      local entries = system.list_dir(search_dir) or {}
+      for _, name in ipairs(entries) do
+        if name:sub(1, 1) ~= "." and not IGNORE_DIRS[name:lower()] then
+          local full = search_dir .. "/" .. name
+          if full:lower() ~= cur_file_low then
+            local info = system.get_file_info(full)
+            if info and info.type == "dir" then
+              add_hdr(dir_prefix .. name .. "/", true, full)
+            elseif info and info.type == "file" and C_HDR_EXTS[ext_of(name)] then
+              add_hdr(dir_prefix .. name, false, full)
+            end
+          end
+        end
+      end
+      -- Also include headers in project root include/ dir if present
+      if root_dir and dir_prefix == "" then
+        for _, inc_sub in ipairs({ root_dir .. "/include", root_dir }) do
+          local inc_entries = system.list_dir(inc_sub) or {}
+          for _, name in ipairs(inc_entries) do
+            local full = inc_sub .. "/" .. name
+            if full:lower() ~= cur_file_low and C_HDR_EXTS[ext_of(name)] then
+              add_hdr(name, false, full)
+            end
+          end
+        end
+      end
+      return items, true
+    end
+
+    -- C/C++: `#include <header>`
+    if ctx.kind == "c_include_system" then
+      local fn_ext = ext_of(doc.filename or "")
+      local is_cpp = (fn_ext == "cpp" or fn_ext == "cc" or fn_ext == "cxx" or fn_ext == "hpp" or fn_ext == "hxx" or fn_ext == "hh" or fn_ext == "c++")
+      local syn = (doc.syntax and doc.syntax.name or ""):lower()
+      if syn == "c++" or syn == "cpp" then is_cpp = true end
+      local hdr_lists = is_cpp and { CPP_STD_HEADERS, C_STD_HEADERS } or { C_STD_HEADERS, CPP_STD_HEADERS }
+      local seen = {}
+      for _, list in ipairs(hdr_lists) do
+        for _, hdr in ipairs(list) do
+          if not seen[hdr] then
+            seen[hdr] = true
+            local is_c_hdr = (hdr:sub(-2) == ".h")
+            items[#items + 1] = make_item(hdr, is_c_hdr and "C Header" or "C++ Header", "#include <" .. hdr .. ">", function()
+              local cl, cc = doc:get_selection()
+              local before = (doc.lines[cl] or ""):sub(1, cc - 1)
+              local cur_p = before:match("<([^>]*)$") or ""
+              replace_before_cursor(doc, #cur_p, hdr, 0)
+              return true
+            end)
+          end
+        end
+      end
+      return items, true
+    end
   end
 
   -- Non-strict context: offer import templates + lightweight project auto-imports
@@ -996,6 +1111,31 @@ function M.get_suggestions(doc, line, col, ctx)
       end)
       items[#items + 1] = make_item('import from ""', "Snippet", "Default import from module", function()
         replace_before_cursor(doc, #word, 'import  from ""', 8)
+        return true
+      end)
+    end
+  elseif lang == "c_cpp" then
+    if ("include"):sub(1, #lw) == lw then
+      items[#items + 1] = make_item("#include <>", "Snippet", "System/standard header include", function()
+        local cl, cc = doc:get_selection()
+        local before = (doc.lines[cl] or ""):sub(1, cc - 1)
+        local has_hash = before:match("#%s*[%a_]*$") ~= nil
+        replace_before_cursor(doc, has_hash and #before:match("#%s*[%a_]*$") or #word, "#include <>", 1)
+        core.add_thread(function()
+          local ac = package.loaded["plugins.autocomplete"]
+          if ac and ac.open then ac.open() end
+        end)
+        return true
+      end)
+      items[#items + 1] = make_item('#include ""', "Snippet", "Local project header include", function()
+        local cl, cc = doc:get_selection()
+        local before = (doc.lines[cl] or ""):sub(1, cc - 1)
+        local has_hash = before:match("#%s*[%a_]*$") ~= nil
+        replace_before_cursor(doc, has_hash and #before:match("#%s*[%a_]*$") or #word, '#include ""', 1)
+        core.add_thread(function()
+          local ac = package.loaded["plugins.autocomplete"]
+          if ac and ac.open then ac.open() end
+        end)
         return true
       end)
     end

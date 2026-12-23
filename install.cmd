@@ -423,6 +423,22 @@ if "%SKIP_LSP%"=="0" (
             powershell -NoProfile -Command "try { $n = (Invoke-RestMethod -Uri 'https://download.eclipse.org/jdtls/snapshots/latest.txt' -TimeoutSec 20).Trim(); if ($n -match '\.tar\.gz$') { $t = Join-Path $env:TEMP $n; Invoke-RestMethod -Uri ('https://download.eclipse.org/jdtls/snapshots/' + $n) -OutFile $t -TimeoutSec 120; New-Item -ItemType Directory -Force -Path '%CONFIG_DIR%\jdtls' | Out-Null; tar.exe -xzf $t -C '%CONFIG_DIR%\jdtls' 2>$null; Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } } catch {}" >nul 2>nul
         )
     )
+    where gcc >nul 2>nul
+    if !errorlevel! neq 0 (
+        where winget >nul 2>nul
+        if !errorlevel! equ 0 (
+            echo Installing C/C++ Compiler Toolchain ^(WinLibs GCC/G++^)...
+            winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT --accept-source-agreements --accept-package-agreements --silent >nul 2>nul
+        )
+    )
+    where clangd >nul 2>nul
+    if !errorlevel! neq 0 (
+        where winget >nul 2>nul
+        if !errorlevel! equ 0 (
+            echo Installing C/C++ LSP ^(LLVM clangd^)...
+            winget install -e --id LLVM.clangd --accept-source-agreements --accept-package-agreements --silent >nul 2>nul
+        )
+    )
 )
 
 :: Setup Verification Summary
@@ -449,11 +465,13 @@ where rust-analyzer >nul 2>nul && set "RS_LSP=OK"
 set "JV_LSP=-"
 if exist "%CONFIG_DIR%\jdtls\bin\jdtls.bat" set "JV_LSP=OK"
 where jdtls >nul 2>nul && set "JV_LSP=OK"
+set "C_LSP=-"
+where clangd >nul 2>nul && set "C_LSP=OK"
 echo   Lite-XL binary : %LITE_STATUS%
 echo   Python 3       : %PY_STATUS%
 echo   Plugins synced : %PLUG_COUNT% Lua plugins in %CONFIG_DIR%\plugins
 echo   Init config    : %INIT_FILE%
-echo   LSP Readiness  : Python=%PY_LSP%, TS/JS=%TS_LSP%, Go=%GO_LSP%, Rust=%RS_LSP%, Java=%JV_LSP%
+echo   LSP Readiness  : Python=%PY_LSP%, TS/JS=%TS_LSP%, Go=%GO_LSP%, Rust=%RS_LSP%, Java=%JV_LSP%, C/C++=%C_LSP%
 
 echo.
 echo ==================================================================

@@ -138,11 +138,110 @@ function autocomplete.add(t, manually_triggered)
   target_map[t.name] = { files = t.files or ".*", items = items }
 end
 
--- Open Document Symbol Indexer
+-- Canonical language grouping for strict per-language filtering & open-docs isolation
+local EXT_TO_CANON = {
+  c = "c", h = "c",
+  cpp = "cpp", cc = "cpp", cxx = "cpp", hpp = "cpp", hxx = "cpp", hh = "cpp", ["c++"] = "cpp", ["h++"] = "cpp", inl = "cpp",
+  py = "python", pyw = "python", pyi = "python",
+  js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascript",
+  ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescript",
+  go = "go",
+  java = "java",
+  rs = "rust",
+  lua = "lua",
+  php = "php",
+  html = "html", htm = "html",
+  css = "css", scss = "css", sass = "css", less = "css",
+  json = "json", jsonc = "json",
+  yml = "yaml", yaml = "yaml",
+  sh = "bash", bash = "bash", zsh = "bash",
+  cs = "csharp",
+  xml = "xml",
+  sql = "sql",
+  vue = "vue",
+  svelte = "svelte",
+  md = "markdown", markdown = "markdown",
+  dockerfile = "docker",
+  tf = "terraform", hcl = "terraform",
+}
+
+local SYN_TO_CANON = {
+  c = "c",
+  ["c++"] = "cpp", cpp = "cpp",
+  python = "python",
+  javascript = "javascript", javascriptreact = "javascript",
+  typescript = "typescript", typescriptreact = "typescript",
+  go = "go",
+  java = "java",
+  rust = "rust",
+  lua = "lua",
+  php = "php",
+  html = "html",
+  css = "css", scss = "css", sass = "css", less = "css",
+  json = "json", jsonc = "json",
+  yaml = "yaml",
+  sh = "bash", bash = "bash", shell = "bash", zsh = "bash",
+  ["c#"] = "csharp", csharp = "csharp",
+  xml = "xml",
+  sql = "sql",
+  vue = "vue",
+  svelte = "svelte",
+  markdown = "markdown",
+  docker = "docker", dockerfile = "docker",
+  terraform = "terraform", hcl = "terraform",
+}
+
+local CANON_TO_FILES = {
+  c = { "%.c$", "%.h$" },
+  cpp = { "%.cpp$", "%.cc$", "%.cxx$", "%.hpp$", "%.hxx$", "%.hh$", "%.c%+%+$", "%.h%+%+$", "%.inl$" },
+  python = { "%.py$", "%.pyw$", "%.pyi$" },
+  javascript = { "%.js$", "%.mjs$", "%.cjs$", "%.jsx$" },
+  typescript = { "%.ts$", "%.mts$", "%.cts$", "%.tsx$" },
+  go = { "%.go$" },
+  java = { "%.java$" },
+  rust = { "%.rs$" },
+  lua = { "%.lua$" },
+  php = { "%.php$" },
+  html = { "%.html$", "%.htm$" },
+  css = { "%.css$", "%.scss$", "%.sass$", "%.less$" },
+  json = { "%.json$", "%.jsonc$" },
+  yaml = { "%.ya?ml$" },
+  bash = { "%.sh$", "%.bash$", "%.zsh$" },
+  csharp = { "%.cs$" },
+  xml = { "%.xml$" },
+  sql = { "%.sql$" },
+  vue = { "%.vue$" },
+  svelte = { "%.svelte$" },
+  markdown = { "%.md$", "%.markdown$" },
+  docker = { "Dockerfile", "%.dockerfile$", "docker%-compose%.ya?ml$" },
+  terraform = { "%.tf$", "%.hcl$" },
+}
+
+local function doc_lang_key(filename, syntax_name)
+  if filename and filename ~= "" then
+    local base = filename:match("([^/\\]+)$") or filename
+    local base_low = base:lower()
+    if base_low == "dockerfile" or base_low:match("^dockerfile%.") or base_low:match("%.dockerfile$") then
+      return "docker"
+    end
+    local ext = base_low:match("%.([^%.]+)$")
+    if ext and ext ~= "" then
+      return EXT_TO_CANON[ext] or ("ext:" .. ext)
+    end
+  end
+  if syntax_name and syntax_name ~= "" and syntax_name:lower() ~= "plain text" then
+    local s = syntax_name:lower()
+    return SYN_TO_CANON[s] or ("syn:" .. s)
+  end
+  return "plain"
+end
+
+-- Open Document Symbol Indexer (strictly isolated per language/extension!)
 local max_symbols = config.plugins.autocomplete.max_symbols
 
 core.add_thread(function()
   local cache = setmetatable({}, { __mode = "k" })
+  local active_buckets = {}
 
   local function get_syntax_symbols(syms, doc)
     if doc.syntax and doc.syntax.symbols then
@@ -178,24 +277,56 @@ core.add_thread(function()
   local function cache_is_valid(doc)
     local c = cache[doc]
     return c and c.last_change_id == doc:get_change_id()
+             and c.lang == doc_lang_key(doc.filename, doc.syntax and doc.syntax.name)
   end
 
   while true do
-    local syms = {}
+    local by_lang = {}
     for _, doc in ipairs(core.docs) do
+      local lkey = doc_lang_key(doc.filename, doc.syntax and doc.syntax.name)
       if not cache_is_valid(doc) then
         cache[doc] = {
           last_change_id = doc:get_change_id(),
+          lang = lkey,
           symbols = get_symbols(doc)
         }
       end
+      local bucket = by_lang[lkey]
+      if not bucket then
+        bucket = {}
+        by_lang[lkey] = bucket
+      end
       for sym in pairs(cache[doc].symbols) do
-        syms[sym] = true
+        bucket[sym] = true
       end
       coroutine.yield()
     end
 
-    autocomplete.add { name = "open-docs", items = syms }
+    -- Clear stale language buckets when all tabs of that language close
+    for old_name in pairs(active_buckets) do
+      local lkey = old_name:sub(#"open-docs:" + 1)
+      if not by_lang[lkey] then
+        autocomplete.map[old_name] = nil
+        active_buckets[old_name] = nil
+      end
+    end
+
+    -- Register each language's symbols strictly scoped to that language
+    for lkey, syms in pairs(by_lang) do
+      local bucket_name = "open-docs:" .. lkey
+      local filter = CANON_TO_FILES[lkey]
+      if not filter then
+        local ext = lkey:match("^ext:(.+)$")
+        if ext then
+          filter = { "%." .. ext:gsub("(%W)", "%%%1") .. "$" }
+        else
+          filter = { "__lang_key__:" .. lkey }
+        end
+      end
+      autocomplete.add { name = bucket_name, files = filter, items = syms }
+      active_buckets[bucket_name] = true
+    end
+    autocomplete.map["open-docs"] = nil
 
     local valid = true
     while valid do
@@ -290,6 +421,26 @@ local function reset_suggestions()
   end
 end
 
+local function pattern_to_canon(pattern)
+  if type(pattern) ~= "string" then return nil end
+  local p = pattern:lower()
+  if p == "%.ya?ml$" or p == "%.ya%?ml$" or p == "%.yml$" or p == "%.yaml$" then
+    return "yaml"
+  end
+  if p:find("dockerfile", 1, true) or p:find("docker%-compose", 1, true) then
+    return "docker"
+  end
+  -- Extract literal extension from patterns like "%.cpp$", "%.py$", "%.c%+%+$"
+  local ext = p:match("^%%%.([%a%d_]+)%$$")
+  if ext and EXT_TO_CANON[ext] then
+    return EXT_TO_CANON[ext]
+  end
+  if p == "%.c%+%+%$" or p == "%.h%+%+%$" then return "cpp" end
+  local lk = p:match("^__lang_key__:(.+)$")
+  if lk then return lk end
+  return nil
+end
+
 local function matches_filter(filename, syntax_name, pattern)
   if not pattern or pattern == ".*" then return true end
   if type(pattern) == "table" then
@@ -298,44 +449,53 @@ local function matches_filter(filename, syntax_name, pattern)
     end
     return false
   end
-  
-  -- 1. Check exact regex pattern match on the filename
-  if filename and filename ~= "" and filename:find(pattern) then return true end
-  
-  -- 2. Check syntax names safely to prevent cross-language contamination
-  -- e.g. "%.c$" stripping to "c" and matching "JavaScript" or "CSS"
+
+  local fn = filename or ""
+  local fn_low = fn:lower()
+  local has_ext = false
+  local file_ext = nil
+  if fn_low ~= "" then
+    local base = fn_low:match("([^/\\]+)$") or fn_low
+    file_ext = base:match("%.([^%.]+)$")
+    has_ext = (file_ext ~= nil and file_ext ~= "") or base == "dockerfile"
+  end
+
+  -- Special internal open-docs bucket tag for extensionless / custom syntaxes
+  if type(pattern) == "string" and pattern:sub(1, 13) == "__lang_key__:" then
+    return doc_lang_key(filename, syntax_name) == pattern:sub(14)
+  end
+
+  -- 1. Case-insensitive exact Lua pattern match on filename
+  if fn_low ~= "" then
+    local pat_low = pattern:lower()
+    -- Handle unescaped `ya?ml` in legacy patterns safely
+    local ok, hit = pcall(function() return fn_low:find(pat_low) end)
+    if ok and hit then return true end
+    -- If file has a known extension, strictly reject non-matching extension patterns
+    if has_ext and (EXT_TO_CANON[file_ext or ""] or fn_low:match("dockerfile$")) then
+      -- Still allow exact canonical header/source match (e.g., .c/.h <-> C)
+      local f_canon = doc_lang_key(fn, syntax_name)
+      local p_canon = pattern_to_canon(pattern)
+      if p_canon then
+        return f_canon == p_canon
+      end
+      return false
+    end
+  end
+
+  -- 2. Strict canonical syntax fallback ONLY for unsaved / extensionless buffers
   if syntax_name and syntax_name ~= "" then
-    local syn = syntax_name:lower()
-    local pat = pattern:lower()
-    
-    -- Map common file extensions directly to their strict syntax names
-    if pat:find("html") and syn == "html" then return true end
-    if (pat:find("css") or pat:find("scss") or pat:find("less") or pat:find("sass")) and (syn == "css" or syn == "scss" or syn == "less" or syn == "sass") then return true end
-    if pat:find("json") and (syn == "json" or syn == "jsonc") then return true end
-    if (pat:find("js") or pat:find("javascript")) and (syn == "javascript" or syn == "javascriptreact") then return true end
-    if (pat:find("ts") or pat:find("typescript")) and (syn == "typescript" or syn == "typescriptreact") then return true end
-    if pat:find("vue") and syn == "vue" then return true end
-    if pat:find("svelte") and syn == "svelte" then return true end
-    if pat:find("java") and syn == "java" then return true end
-    if pat:find("py") and syn == "python" then return true end
-    if pat:find("go") and syn == "go" then return true end
-    if pat:find("rs") and syn == "rust" then return true end
-    if pat:find("lua") and syn == "lua" then return true end
-    if pat:find("php") and syn == "php" then return true end
-    if (pat:find("sh") or pat:find("bash")) and (syn == "sh" or syn == "bash" or syn == "shell") then return true end
-    if pat:find("cs") and (syn == "c#" or syn == "csharp") then return true end
-    if pat:find("xml") and syn == "xml" then return true end
-    if pat:find("sql") and syn == "sql" then return true end
-    if pat:find("docker") and syn == "docker" then return true end
-    if pat:find("ya?ml") and syn == "yaml" then return true end
-    if pat:find("%.c$") and (syn == "c" or syn == "c++") then return true end
-    if pat:find("%.h$") and (syn == "c" or syn == "c++") then return true end
-    if pat:find("cpp") and (syn == "c" or syn == "c++") then return true end
-    if pat:find("jsx") and (syn == "javascript" or syn == "javascriptreact") then return true end
-    if pat:find("tsx") and (syn == "typescript" or syn == "typescriptreact") then return true end
+    local s_canon = SYN_TO_CANON[syntax_name:lower()]
+    local p_canon = pattern_to_canon(pattern)
+    if s_canon and p_canon then
+      return s_canon == p_canon
+    end
   end
   return false
 end
+
+autocomplete.matches_filter = matches_filter
+autocomplete.doc_lang_key = doc_lang_key
 
 local function update_suggestions()
   local av = get_active_view()

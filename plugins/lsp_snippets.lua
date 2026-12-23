@@ -522,13 +522,20 @@ local function parse_file(file)
 		if not exts and s.scope then
 			local tmp = { }
 			for _, l in ipairs(s.scope) do
-				for _, e in ipairs(extensions[l:lower()]) do
-					tmp[e] = true
+				local lang_exts = extensions[l:lower()]
+				if type(lang_exts) == 'table' then
+					for _, e in ipairs(lang_exts) do
+						tmp[e] = true
+					end
 				end
 			end
 			scope = { }
 			for l in pairs(tmp) do
 				table.insert(scope, l)
+			end
+			if #scope == 0 then
+				-- Avoid registering unscoped snippets globally into every language
+				goto continue
 			end
 		end
 

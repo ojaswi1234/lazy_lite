@@ -641,6 +641,14 @@ if (-not $SkipLsp) {
             Write-Host "  [-] JDTLS auto-download skipped ($($_.Exception.Message))." -ForegroundColor Yellow
         }
     }
+    if ($wingetAvailable -and -not (Get-Command "gcc" -ErrorAction SilentlyContinue)) {
+        Write-Host "  -> Installing C/C++ Compiler Toolchain (WinLibs GCC/G++)..." -ForegroundColor Gray
+        try { winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT --accept-source-agreements --accept-package-agreements --silent | Out-Null; Refresh-EnvPath } catch {}
+    }
+    if ($wingetAvailable -and -not (Get-Command "clangd" -ErrorAction SilentlyContinue)) {
+        Write-Host "  -> Installing C/C++ LSP (LLVM clangd)..." -ForegroundColor Gray
+        try { winget install -e --id LLVM.clangd --accept-source-agreements --accept-package-agreements --silent | Out-Null; Refresh-EnvPath } catch {}
+    }
 }
 Write-Host ""
 Write-Host "=== Setup Verification Summary ===" -ForegroundColor Cyan
@@ -651,11 +659,14 @@ $tsLspOk = [bool](Get-Command "typescript-language-server" -ErrorAction Silently
 $goLspOk = [bool](Get-Command "gopls" -ErrorAction SilentlyContinue)
 $rsLspOk = [bool](Get-Command "rust-analyzer" -ErrorAction SilentlyContinue)
 $jvLspOk = (Test-Path -LiteralPath "$configDir\jdtls\bin\jdtls.bat") -or [bool](Get-Command "jdtls" -ErrorAction SilentlyContinue)
+$cLspOk = [bool](Get-Command "clangd" -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath "C:\Program Files\LLVM\bin\clangd.exe")
+$gccOk = [bool](Get-Command "gcc" -ErrorAction SilentlyContinue) -and [bool](Get-Command "g++" -ErrorAction SilentlyContinue)
 Write-Host ("  Lite-XL binary : " + $(if ($liteOk) { "OK" } else { "NOT FOUND (install Lite XL v2.1.8+)" })) -ForegroundColor $(if ($liteOk) { "Green" } else { "Yellow" })
 Write-Host ("  Python 3       : " + $(if ($realPython) { "OK ($pyExe)" } else { "MISSING (optional for AI/PDF/LeetCode)" })) -ForegroundColor $(if ($realPython) { "Green" } else { "Yellow" })
+Write-Host ("  GCC / G++      : " + $(if ($gccOk) { "OK" } else { "MISSING" })) -ForegroundColor $(if ($gccOk) { "Green" } else { "Yellow" })
 Write-Host ("  Plugins synced : $plugCount Lua plugins in $configDir\plugins") -ForegroundColor Green
 Write-Host ("  Init config    : " + $(if (Test-Path -LiteralPath $initFile) { "OK ($initFile)" } else { "MISSING" })) -ForegroundColor $(if (Test-Path -LiteralPath $initFile) { "Green" } else { "Yellow" })
-Write-Host ("  LSP Readiness  : Python=" + $(if ($pyLspOk) {"OK"} else {"-"}) + ", TS/JS=" + $(if ($tsLspOk) {"OK"} else {"-"}) + ", Go=" + $(if ($goLspOk) {"OK"} else {"-"}) + ", Rust=" + $(if ($rsLspOk) {"OK"} else {"-"}) + ", Java=" + $(if ($jvLspOk) {"OK"} else {"-"})) -ForegroundColor Cyan
+Write-Host ("  LSP Readiness  : Python=" + $(if ($pyLspOk) {"OK"} else {"-"}) + ", TS/JS=" + $(if ($tsLspOk) {"OK"} else {"-"}) + ", Go=" + $(if ($goLspOk) {"OK"} else {"-"}) + ", Rust=" + $(if ($rsLspOk) {"OK"} else {"-"}) + ", Java=" + $(if ($jvLspOk) {"OK"} else {"-"}) + ", C/C++=" + $(if ($cLspOk) {"OK"} else {"-"})) -ForegroundColor Cyan
 Write-Host ""
 Write-Host "==================================================================" -ForegroundColor Green
 Write-Host "  Installation complete! Restart Lite-XL to enjoy LazyLite." -ForegroundColor Green

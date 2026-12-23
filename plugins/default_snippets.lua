@@ -229,6 +229,7 @@ local _COLOR_CACHE = {
   [218] = {192,38,211},
   [219] = {134,239,172},
 }
+local config = require "core.config"
 local snippets = nil
 if config.plugins.snippets ~= false then
   local ok_sn, sn_mod = pcall(require, "plugins.snippets")
@@ -471,19 +472,43 @@ local SNIPPET_PACKS = {
   -- 9. C / C++
   -- ==========================================================================
   {
-    files = { "%.c$", "%.cpp$", "%.h$", "%.hpp$", "%.cc$", "%.cxx$" },
+    files = { "%.c$", "%.cpp$", "%.h$", "%.hpp$", "%.cc$", "%.cxx$", "%.hh$", "%.hxx$" },
     snippets = {
       { trigger = "main", desc = "C/C++ main entrypoint", template = "int main(int argc, char *argv[]) {\n    $0\n    return 0;\n}" },
       { trigger = "inc", desc = "#include <header>", template = "#include <${1:stdio.h}>\n$0" },
       { trigger = "incq", desc = "#include \"local.h\"", template = "#include \"${1:header.h}\"\n$0" },
+      { trigger = "pragma", desc = "#pragma once header guard", template = "#pragma once\n$0" },
       { trigger = "printf", desc = "printf statement", template = "printf(\"${1:%s}\\n\", ${2:val});$0" },
-      { trigger = "cout", desc = "std::cout stream", template = "std::cout << ${1:\"message\"} << std::endl;$0" },
+      { trigger = "scanf", desc = "scanf input", template = "scanf(\"${1:%d}\", &${2:var});$0" },
+      { trigger = "fprintf", desc = "fprintf to stream", template = "fprintf(${1:stderr}, \"${2:%s}\\n\", ${3:val});$0" },
+      { trigger = "fopen", desc = "Safe fopen/fclose block", template = "FILE *${1:fp} = fopen(\"${2:file.txt}\", \"${3:r}\");\nif (!${1:fp}) {\n    perror(\"fopen\");\n    return 1;\n}\n$0\nfclose(${1:fp});" },
+      { trigger = "fgets", desc = "Read line with fgets", template = "char ${1:buf}[${2:256}];\nwhile (fgets(${1:buf}, sizeof(${1:buf}), ${3:stdin})) {\n    $0\n}" },
+      { trigger = "malloc", desc = "Dynamic allocation with NULL check", template = "${1:int} *${2:arr} = (${1:int} *)malloc(${3:n} * sizeof(${1:int}));\nif (!${2:arr}) {\n    return 1;\n}\n$0\nfree(${2:arr});" },
+      { trigger = "cout", desc = "std::cout stream", template = "std::cout << ${1:\"message\"} << '\\n';$0" },
+      { trigger = "cerr", desc = "std::cerr stream", template = "std::cerr << ${1:\"error\"} << '\\n';$0" },
       { trigger = "cin", desc = "std::cin stream", template = "std::cin >> ${1:var};$0" },
       { trigger = "fori", desc = "Index for-loop", template = "for (int ${1:i} = 0; ${1:i} < ${2:n}; ++${1:i}) {\n    $0\n}" },
+      { trigger = "foreach", desc = "Range-based for loop (C++)", template = "for (const auto &${1:item} : ${2:container}) {\n    $0\n}" },
+      { trigger = "ifelse", desc = "If-Else statement", template = "if (${1:condition}) {\n    $2\n} else {\n    $0\n}" },
+      { trigger = "switch", desc = "Switch statement", template = "switch (${1:expr}) {\n    case ${2:val}:\n        $0\n        break;\n    default:\n        break;\n}" },
+      { trigger = "try", desc = "C++ try-catch block", template = "try {\n    $1\n} catch (const std::exception &${2:e}) {\n    std::cerr << ${2:e}.what() << '\\n';\n    $0\n}" },
       { trigger = "class", desc = "C++ class definition", template = "class ${1:ClassName} {\npublic:\n    ${1:ClassName}();\n    ~${1:ClassName}();\n\nprivate:\n    $0\n};" },
       { trigger = "struct", desc = "C struct definition", template = "typedef struct {\n    ${2:int} ${3:field};\n} ${1:Name};$0" },
+      { trigger = "ns", desc = "C++ namespace", template = "namespace ${1:name} {\n\n$0\n\n} // namespace ${1:name}" },
+      { trigger = "tmpl", desc = "C++ template declaration", template = "template <typename ${1:T}>\n$0" },
+      { trigger = "lambda", desc = "C++ lambda expression", template = "auto ${1:fn} = [${2:&}](${3:int x}) {\n    $0\n};" },
       { trigger = "guard", desc = "Header include guard", template = "#ifndef ${1:HEADER_H}\n#define ${1:HEADER_H}\n\n$0\n\n#endif // ${1:HEADER_H}" },
-      { trigger = "vector", desc = "std::vector initialization", template = "std::vector<${1:int}> ${2:vec};$0" }
+      { trigger = "vector", desc = "std::vector initialization", template = "std::vector<${1:int}> ${2:vec};$0" },
+      { trigger = "umap", desc = "std::unordered_map", template = "std::unordered_map<${1:std::string}, ${2:int}> ${3:mp};$0" },
+      { trigger = "map", desc = "std::map", template = "std::map<${1:int}, ${2:int}> ${3:mp};$0" },
+      { trigger = "set", desc = "std::set", template = "std::set<${1:int}> ${2:st};$0" },
+      { trigger = "pair", desc = "std::pair", template = "std::pair<${1:int}, ${2:int}> ${3:p};$0" },
+      { trigger = "uptr", desc = "std::unique_ptr", template = "auto ${1:ptr} = std::make_unique<${2:Type}>(${3});$0" },
+      { trigger = "sptr", desc = "std::shared_ptr", template = "auto ${1:ptr} = std::make_shared<${2:Type}>(${3});$0" },
+      { trigger = "sort", desc = "std::sort container", template = "std::sort(${1:vec}.begin(), ${1:vec}.end());$0" },
+      { trigger = "fastio", desc = "Fast C++ competitive I/O", template = "std::ios::sync_with_stdio(false);\nstd::cin.tie(nullptr);\n$0" },
+      { trigger = "cp", desc = "C++ competitive programming template", template = "#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n    $0\n    return 0;\n}" },
+      { trigger = "fn", desc = "Function definition", template = "${1:void} ${2:func_name}(${3:int arg}) {\n    $0\n}" }
     }
   },
 
@@ -574,7 +599,7 @@ table.insert(SNIPPET_PACKS, {
 })
 
 table.insert(SNIPPET_PACKS, {
-  files = { "%.c$", "%.cpp$", "%.h$", "%.hpp$", "%.cc$", "%.cxx$" },
+  files = { "%.c$", "%.cpp$", "%.h$", "%.hpp$", "%.cc$", "%.cxx$", "%.hh$", "%.hxx$" },
   snippets = {
     { trigger = "for", desc = "For Loop", template = "for (int ${1:i} = 0; ${1:i} < ${2:count}; ${1:i}++) {\n    $0\n}" },
     { trigger = "while", desc = "While Loop", template = "while (${1:condition}) {\n    $0\n}" },

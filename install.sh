@@ -593,6 +593,18 @@ if [ "$INSTALL_LSP" = true ]; then
             fi
         fi
     fi
+    if ! command -v gcc &> /dev/null || ! command -v g++ &> /dev/null || ! command -v clangd &> /dev/null; then
+        if command -v apt-get &> /dev/null && [ -n "$SUDO" -o "$EUID" -eq 0 ]; then
+            $SUDO apt-get update -yq >/dev/null 2>&1 || true
+            $SUDO apt-get install -yq build-essential clangd >/dev/null 2>&1 || true
+        elif command -v dnf &> /dev/null && [ -n "$SUDO" -o "$EUID" -eq 0 ]; then
+            $SUDO dnf install -y gcc gcc-c++ clang-tools-extra >/dev/null 2>&1 || true
+        elif command -v pacman &> /dev/null && [ -n "$SUDO" -o "$EUID" -eq 0 ]; then
+            $SUDO pacman -S --noconfirm gcc clang >/dev/null 2>&1 || true
+        elif command -v brew &> /dev/null; then
+            brew install gcc llvm >/dev/null 2>&1 || true
+        fi
+    fi
 fi
 
 export PATH="$HOME/.local/bin:$PATH"
@@ -608,7 +620,8 @@ TS_LSP_STATUS="-"; command -v typescript-language-server &> /dev/null && TS_LSP_
 GO_LSP_STATUS="-"; command -v gopls &> /dev/null && GO_LSP_STATUS="OK"
 RS_LSP_STATUS="-"; command -v rust-analyzer &> /dev/null && RS_LSP_STATUS="OK"
 JV_LSP_STATUS="-"; ([ -f "$CONFIG_DIR/jdtls/bin/jdtls" ] || command -v jdtls &> /dev/null) && JV_LSP_STATUS="OK"
-echo "  LSP Readiness  : Python=$PY_LSP_STATUS, TS/JS=$TS_LSP_STATUS, Go=$GO_LSP_STATUS, Rust=$RS_LSP_STATUS, Java=$JV_LSP_STATUS"
+C_LSP_STATUS="-"; command -v clangd &> /dev/null && C_LSP_STATUS="OK"
+echo "  LSP Readiness  : Python=$PY_LSP_STATUS, TS/JS=$TS_LSP_STATUS, Go=$GO_LSP_STATUS, Rust=$RS_LSP_STATUS, Java=$JV_LSP_STATUS, C/C++=$C_LSP_STATUS"
 echo ""
 echo "=================================================================="
 echo -e "\033[1;32m  Installation complete! Restart Lite-XL to enjoy LazyLite.\033[0m"

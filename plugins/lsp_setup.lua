@@ -310,16 +310,73 @@ local function ensure_lsp_servers_configured()
     core.log_quiet("[LSP Setup] 'typescript-language-server' not found on system. JS/TS LSP disabled until installed.")
   end
 
-  -- 6. C/C++ (clangd): auto-register if installed
-  local clangd_bin, clangd_is_file = resolve_first_bin({
+  -- 6. C/C++ (clangd): auto-register if installed (with MinGW/GCC query-driver for stdlib headers)
+  local clangd_candidates = {
     "clangd",
     "C:\\Program Files\\LLVM\\bin\\clangd.exe",
     "C:\\msys64\\ucrt64\\bin\\clangd.exe",
     "C:\\msys64\\mingw64\\bin\\clangd.exe",
-  })
+  }
+  local winget_pkgs = (PLATFORM == "Windows") and os.getenv("LOCALAPPDATA") and (os.getenv("LOCALAPPDATA") .. "\\Microsoft\\WinGet\\Packages") or nil
+  local gcc_query_globs = {}
+  if winget_pkgs then
+    local wp_entries = system.list_dir(winget_pkgs)
+    if wp_entries then
+      for _, entry in ipairs(wp_entries) do
+        local low = entry:lower()
+        if low:find("llvm.clangd", 1, true) then
+          local sub = winget_pkgs .. "\\" .. entry
+          local sub_entries = system.list_dir(sub)
+          if sub_entries then
+            for _, se in ipairs(sub_entries) do
+              table.insert(clangd_candidates, sub .. "\\" .. se .. "\\bin\\clangd.exe")
+            end
+          end
+          table.insert(clangd_candidates, sub .. "\\bin\\clangd.exe")
+        elseif low:find("winlibs", 1, true) then
+          local sub = winget_pkgs .. "\\" .. entry .. "\\mingw64\\bin"
+          if util.file_exists(sub .. "\\g++.exe") then
+            table.insert(gcc_query_globs, (sub .. "\\g++.exe"):gsub("\\", "/"))
+          end
+          if util.file_exists(sub .. "\\gcc.exe") then
+            table.insert(gcc_query_globs, (sub .. "\\gcc.exe"):gsub("\\", "/"))
+          end
+        end
+      end
+    end
+  end
+  local gpp_bin = select(1, fast_find_bin("g++"))
+  local gcc_bin = select(1, fast_find_bin("gcc"))
+  if gpp_bin then table.insert(gcc_query_globs, gpp_bin:gsub("\\", "/")) end
+  if gcc_bin then table.insert(gcc_query_globs, gcc_bin:gsub("\\", "/")) end
+  if PLATFORM == "Windows" then
+    table.insert(gcc_query_globs, "C:/msys64/ucrt64/bin/g++.exe")
+    table.insert(gcc_query_globs, "C:/msys64/ucrt64/bin/gcc.exe")
+    table.insert(gcc_query_globs, "C:/msys64/mingw64/bin/g++.exe")
+    table.insert(gcc_query_globs, "C:/msys64/mingw64/bin/gcc.exe")
+  end
+  -- Deduplicate query-driver globs
+  local seen_qd, uniq_qd = {}, {}
+  for _, q in ipairs(gcc_query_globs) do
+    local k = (PLATFORM == "Windows") and q:lower() or q
+    if not seen_qd[k] then
+      seen_qd[k] = true
+      table.insert(uniq_qd, q)
+    end
+  end
+
+  local clangd_bin, clangd_is_file = resolve_first_bin(clangd_candidates)
   if clangd_bin and lspconfig.clangd then
+    local clangd_args = {
+      "--background-index=false",
+      "--completion-style=detailed",
+      "--header-insertion=iwyu",
+    }
+    if #uniq_qd > 0 then
+      table.insert(clangd_args, "--query-driver=" .. table.concat(uniq_qd, ","))
+    end
     lspconfig.clangd.setup({
-      command = win_cmd(clangd_bin, { "--background-index=false" }),
+      command = win_cmd(clangd_bin, clangd_args),
       windows_skip_cmd = (PLATFORM == "Windows" and clangd_is_file and clangd_bin:lower():match("%.exe$") ~= nil),
     })
   end
