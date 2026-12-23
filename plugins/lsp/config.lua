@@ -9,10 +9,11 @@
 -- https://github.com/mattn/vim-lsp-settings/tree/master/settings
 --
 
+local core = require "core"
 local lsp = require "plugins.lsp"
 local util = require "plugins.lsp.util"
 local config = require "core.config"
-local snippets = pcall(require, "plugins.snippets") and config.plugins.lsp.snippets
+local snippets = (config.plugins.snippets ~= false) and pcall(require, "plugins.snippets") and config.plugins.lsp.snippets
 
 ---Options that can be passed to a LSP server to overwrite the defaults.
 ---@class lsp.config.options
@@ -172,7 +173,7 @@ lspconfig.crystalline = add_lsp {
 lspconfig.vscode_css_ls = add_lsp {
   name = "vscode_css_ls",
   language = "css",
-  file_patterns = { "%.css$", "%.less$", "%.sass$" },
+  file_patterns = { "%.css$", "%.scss$", "%.less$", "%.sass$" },
   command = {
     {
       'vscode-css-languageserver',
@@ -902,16 +903,17 @@ local default_ts_init = {}
 local _appdata = os.getenv("APPDATA")
 local _npm_prefix = os.getenv("NPM_CONFIG_PREFIX")
 local _home = HOME or os.getenv("USERPROFILE") or os.getenv("HOME")
-local default_ts_candidates = {
-  core.project_dir and (core.project_dir .. "/node_modules/typescript/lib/tsserver.js"),
-  _npm_prefix and (_npm_prefix .. "/node_modules/typescript/lib/tsserver.js"),
-  _appdata and (_appdata .. "/npm/node_modules/typescript/lib/tsserver.js"),
-  _appdata and (_appdata .. "/npm/node_modules/eas-cli/node_modules/typescript/lib/tsserver.js"),
-  _home and (_home .. "/.npm-global/lib/node_modules/typescript/lib/tsserver.js"),
-}
+local default_ts_candidates = {}
+if core.project_dir then table.insert(default_ts_candidates, core.project_dir .. "/node_modules/typescript/lib/tsserver.js") end
+if _npm_prefix then table.insert(default_ts_candidates, _npm_prefix .. "/node_modules/typescript/lib/tsserver.js") end
+if _appdata then
+  table.insert(default_ts_candidates, _appdata .. "/npm/node_modules/typescript/lib/tsserver.js")
+  table.insert(default_ts_candidates, _appdata .. "/npm/node_modules/eas-cli/node_modules/typescript/lib/tsserver.js")
+end
+if _home then table.insert(default_ts_candidates, _home .. "/.npm-global/lib/node_modules/typescript/lib/tsserver.js") end
 for _, p in ipairs(default_ts_candidates) do
   if p and util.file_exists(p) then
-    default_ts_init = { tsserver = { path = p } }
+    default_ts_init = { tsserver = { path = (PLATFORM == "Windows") and p:gsub("/", "\\") or p } }
     break
   end
 end

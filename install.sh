@@ -13,6 +13,7 @@ INSTALL_LITE=true
 INSTALL_AGY=true
 INSTALL_LEETCODE=true
 INSTALL_MONGO=true
+INSTALL_SQL=true
 INSTALL_LSP=true
 
 for arg in "$@"; do
@@ -32,6 +33,9 @@ for arg in "$@"; do
         --skip-mongo)
             INSTALL_MONGO=false
             ;;
+        --skip-sql)
+            INSTALL_SQL=false
+            ;;
         --skip-lsp)
             INSTALL_LSP=false
             ;;
@@ -43,6 +47,7 @@ for arg in "$@"; do
             echo "  --skip-agy                    Do not install Antigravity CLI"
             echo "  --skip-leetcode               Skip LeetCode dependencies"
             echo "  --skip-mongo                  Skip MongoDB explorer & mongosh"
+            echo "  --skip-sql                    Skip SQL Studio plugin & DB drivers"
             echo "  --skip-lsp                    Skip auto-installing language servers (LSP)"
             exit 0
             ;;
@@ -54,10 +59,14 @@ if [ ! -t 0 ] || [ "$CI" = "true" ] || [ -n "$CODESPACES" ] || [ -n "$REMOTE_CON
     UNATTENDED=true
 fi
 
-# Detect Config Directory (supports Linux ~/.config/lite-xl and macOS Application Support)
-CONFIG_DIR="$HOME/.config/lite-xl"
-if [[ "$(uname)" == "Darwin" ]] && [ -d "$HOME/Library/Application Support/lite-xl" ]; then
-    CONFIG_DIR="$HOME/Library/Application Support/lite-xl"
+# Detect Config Directory (respects LITE_USERDIR; supports Linux ~/.config/lite-xl and macOS Application Support)
+if [ -n "$LITE_USERDIR" ]; then
+    CONFIG_DIR="$LITE_USERDIR"
+else
+    CONFIG_DIR="$HOME/.config/lite-xl"
+    if [[ "$(uname)" == "Darwin" ]] && [ -d "$HOME/Library/Application Support/lite-xl" ]; then
+        CONFIG_DIR="$HOME/Library/Application Support/lite-xl"
+    fi
 fi
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -143,9 +152,20 @@ if grep -qi microsoft /proc/version 2>/dev/null; then IS_WSL=true; fi
 
 if [ "$IS_WSL" = true ]; then
     echo "[+] WSL environment detected. Installing Windows interop wrapper for lite-xl..."
-    if [ -f "$SRC_DIR/lite-xl-wsl/lite-xl-wsl-wrapper" ]; then
-        $SUDO cp -f "$SRC_DIR/lite-xl-wsl/lite-xl-wsl-wrapper" /usr/local/bin/lite-xl 2>/dev/null || cp -f "$SRC_DIR/lite-xl-wsl/lite-xl-wsl-wrapper" ~/.local/bin/lite-xl 2>/dev/null
-        $SUDO chmod +x /usr/local/bin/lite-xl 2>/dev/null || chmod +x ~/.local/bin/lite-xl 2>/dev/null
+    WSL_WRAPPER_SRC=""
+    if [ -f "$SRC_DIR/lite-xl-wsl" ]; then
+        WSL_WRAPPER_SRC="$SRC_DIR/lite-xl-wsl"
+    elif [ -f "$SRC_DIR/lite-xl-wsl/lite-xl-wsl-wrapper" ]; then
+        WSL_WRAPPER_SRC="$SRC_DIR/lite-xl-wsl/lite-xl-wsl-wrapper"
+    fi
+    if [ -n "$WSL_WRAPPER_SRC" ]; then
+        if [ "$UNATTENDED" = true ] && [ "$EUID" -ne 0 ]; then
+            sudo -n cp -f "$WSL_WRAPPER_SRC" /usr/local/bin/lite-xl 2>/dev/null || { mkdir -p "$HOME/.local/bin" && cp -f "$WSL_WRAPPER_SRC" "$HOME/.local/bin/lite-xl"; }
+            sudo -n chmod +x /usr/local/bin/lite-xl 2>/dev/null || chmod +x "$HOME/.local/bin/lite-xl" 2>/dev/null || true
+        else
+            $SUDO cp -f "$WSL_WRAPPER_SRC" /usr/local/bin/lite-xl 2>/dev/null || { mkdir -p "$HOME/.local/bin" && cp -f "$WSL_WRAPPER_SRC" "$HOME/.local/bin/lite-xl"; }
+            $SUDO chmod +x /usr/local/bin/lite-xl 2>/dev/null || chmod +x "$HOME/.local/bin/lite-xl" 2>/dev/null || true
+        fi
         echo "[+] Installed WSL lite-xl wrapper successfully."
     fi
 elif ! command -v lite-xl &> /dev/null && [ "$INSTALL_LITE" = true ]; then
@@ -308,10 +328,10 @@ if command -v python3 &> /dev/null; then
     python3 -m pip install requests langchain-core langchain-google-genai langchain-groq langchain-openai langchain-anthropic langgraph langgraph-checkpoint-sqlite groq openai anthropic mcp langchain-mcp-adapters graphifyy duckduckgo-search psutil google-genai --user --quiet 2>/dev/null || \
     python3 -m pip install requests langchain-core langchain-google-genai langchain-groq langchain-openai langchain-anthropic langgraph langgraph-checkpoint-sqlite groq openai anthropic mcp langchain-mcp-adapters graphifyy duckduckgo-search psutil google-genai --quiet 2>/dev/null || true
     
-    echo "Installing PDF, UI Splash, YouTube & Audio Dependencies..."
-    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp --break-system-packages --quiet 2>/dev/null || \
-    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp --user --quiet 2>/dev/null || \
-    python3 -m pip install pypdfium2 pypdf Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp --quiet 2>/dev/null || true
+    echo "Installing PDF, PPTX, OCR, UI Splash, YouTube & Audio Dependencies..."
+    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --break-system-packages --quiet 2>/dev/null || \
+    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --user --quiet 2>/dev/null || \
+    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --quiet 2>/dev/null || true
 fi
 
 # 3.5. LeetCode & Assessment Suite Dependencies
@@ -321,10 +341,10 @@ if [ "$INSTALL_LEETCODE" = true ]; then
         if [[ "$prompt_lc" =~ ^[Nn]$ ]]; then INSTALL_LEETCODE=false; fi
     fi
     if [ "$INSTALL_LEETCODE" = true ] && command -v python3 &> /dev/null; then
-        echo "Installing Python dependencies for LeetCode API & ranking engine..."
-        python3 -m pip install requests --break-system-packages --quiet 2>/dev/null || \
-        python3 -m pip install requests --user --quiet 2>/dev/null || \
-        python3 -m pip install requests --quiet 2>/dev/null || true
+        echo "Installing optional LeetCode browser-cookie dependency..."
+        python3 -m pip install browser_cookie3 --break-system-packages --quiet 2>/dev/null || \
+        python3 -m pip install browser_cookie3 --user --quiet 2>/dev/null || \
+        python3 -m pip install browser_cookie3 --quiet 2>/dev/null || true
     fi
 fi
 
@@ -362,6 +382,23 @@ if [ "$INSTALL_MONGO" = true ]; then
     fi
 fi
 
+# 4.5. SQL Studio Dependencies
+if [ "$INSTALL_SQL" = true ]; then
+    if [ "$UNATTENDED" = false ]; then
+        read -p "Do you want to setup SQL Studio plugin & DB drivers? (y/n) [default: y]: " prompt_sql || prompt_sql="y"
+        if [[ "$prompt_sql" =~ ^[Nn]$ ]]; then INSTALL_SQL=false; fi
+    fi
+    if [ "$INSTALL_SQL" = true ] && command -v python3 &> /dev/null; then
+        echo "Installing SQL Studio database drivers & SQL formatter..."
+        python3 -m pip install psycopg2-binary sqlparse pymysql duckdb --break-system-packages --quiet 2>/dev/null || \
+        python3 -m pip install psycopg2-binary sqlparse pymysql duckdb --user --quiet 2>/dev/null || \
+        python3 -m pip install psycopg2-binary sqlparse pymysql duckdb --quiet 2>/dev/null || true
+        python3 -m pip install pyodbc --break-system-packages --quiet 2>/dev/null || \
+        python3 -m pip install pyodbc --user --quiet 2>/dev/null || \
+        python3 -m pip install pyodbc --quiet 2>/dev/null || true
+    fi
+fi
+
 animate_progress "Installing Lite-XL Mossy Configuration & Plugins..."
 
 # Create target directories
@@ -387,8 +424,9 @@ if [ -d "$SRC_DIR/plugins" ]; then
             fix_*.py|migrate_*.py|add_tool_*.py|draft.py|expand_mcp_db.py|replace_*.py|restore_marketplace_full.py|scratch_replace.py|update_*.py)
                 continue ;;
         esac
-        if { [ "$plugin_name" = "leetcode.lua" ] || [ "$plugin_name" = "leetcode_assessment.lua" ] || [ "$plugin_name" = "company_tags.json" ] || [ "$plugin_name" = "problem_tags.json" ] || [ "$plugin_name" = "company_scores.json" ]; } && [ "$INSTALL_LEETCODE" = false ]; then continue; fi
+        if { [ "$plugin_name" = "leetcode.lua" ] || [ "$plugin_name" = "leetcode_assessment.lua" ] || [ "$plugin_name" = "company_tags.json" ] || [ "$plugin_name" = "problem_tags.json" ] || [ "$plugin_name" = "company_scores.json" ] || [ "$plugin_name" = "recent_oa_feed.json" ]; } && [ "$INSTALL_LEETCODE" = false ]; then continue; fi
         if [ "$plugin_name" = "mongodb_explorer.lua" ] && [ "$INSTALL_MONGO" = false ]; then continue; fi
+        if [ "$plugin_name" = "sql_studio.lua" ] && [ "$INSTALL_SQL" = false ]; then continue; fi
         cp -f "$plugin" "$CONFIG_DIR/plugins/"
     done
 fi
@@ -404,21 +442,31 @@ if [ -d "$SRC_DIR/fonts" ]; then
     cp -f "$SRC_DIR"/fonts/*.otf "$CONFIG_DIR/fonts/" 2>/dev/null || true
 fi
 
-# Copy scripts
+# Copy scripts (never overwrite user secrets/configs!)
 if [ -d "$SRC_DIR/scripts" ]; then
     for script in "$SRC_DIR"/scripts/*; do
         [ -f "$script" ] || continue
         script_name=$(basename "$script")
+        case "$script_name" in
+            ai_api_keys.json)
+                continue ;;
+            sources_config.json|mcp_config.json|local_skills.json|ollama_model_cache.json|mcp_catalog_cache.json)
+                [ -f "$CONFIG_DIR/scripts/$script_name" ] && continue ;;
+        esac
         if [ "$script_name" = "leetcode_api.py" ] && [ "$INSTALL_LEETCODE" = false ]; then continue; fi
         if [ "$script_name" = "mongodb_bridge.py" ] && [ "$INSTALL_MONGO" = false ]; then continue; fi
+        if [ "$script_name" = "sql_studio_bridge.py" ] && [ "$INSTALL_SQL" = false ]; then continue; fi
         cp -f "$script" "$CONFIG_DIR/scripts/"
     done
-    # Ensure critical multi-source marketplace configurations are preserved
-    for cfg in sources_config.json mcp_config.json local_skills.json; do
-        if [ -f "$SRC_DIR/scripts/$cfg" ]; then
-            cp -f "$SRC_DIR/scripts/$cfg" "$CONFIG_DIR/scripts/$cfg"
-        fi
-    done
+    # Copy scripts/python_plot_hook subdirectory (excluding __pycache__ / *.pyc)
+    if [ -d "$SRC_DIR/scripts/python_plot_hook" ]; then
+        mkdir -p "$CONFIG_DIR/scripts/python_plot_hook"
+        for hf in "$SRC_DIR"/scripts/python_plot_hook/*; do
+            [ -f "$hf" ] || continue
+            case "$(basename "$hf")" in *.pyc) continue ;; esac
+            cp -f "$hf" "$CONFIG_DIR/scripts/python_plot_hook/"
+        done
+    fi
     chmod +x "$CONFIG_DIR"/scripts/*.py "$CONFIG_DIR"/scripts/*.js 2>/dev/null || true
 fi
 
@@ -488,6 +536,7 @@ fi
 # Update init.lua safely
 INIT_FILE="$CONFIG_DIR/init.lua"
 MARKER="-- [[ LazyLite Configuration ]]"
+GUARD_MARKER="_mossy_init_loaded"
 
 if [ ! -f "$INIT_FILE" ] || [ ! -s "$INIT_FILE" ]; then
     if [ -f "$SRC_DIR/init.lua" ]; then
@@ -496,7 +545,7 @@ if [ ! -f "$INIT_FILE" ] || [ ! -s "$INIT_FILE" ]; then
         cat "$SRC_DIR/init_append.lua" > "$INIT_FILE"
     fi
     echo "[+] Initialized init.lua with LazyLite configuration."
-elif ! grep -qF -- "$MARKER" "$INIT_FILE"; then
+elif ! grep -qF -- "$MARKER" "$INIT_FILE" && ! grep -qF -- "$GUARD_MARKER" "$INIT_FILE"; then
     echo "" >> "$INIT_FILE"
     cat "$SRC_DIR/init_append.lua" >> "$INIT_FILE"
     echo "[+] Appended LazyLite configuration to init.lua."

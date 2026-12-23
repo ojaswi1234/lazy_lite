@@ -144,17 +144,22 @@ function NoteBook:update()
       pane.tab:set_position(0, 0)
     end
     if pane ~= self.active_pane then
+      pane.tab.background_color = style.background
+      pane.tab.foreground_color = style.text
       if pane.container.visible then
-        pane.tab.background_color = style.background
-        pane.tab.foreground_color = style.text
         pane.container:hide()
       end
-    elseif not pane.container.visible then
-      pane.container:show()
+    else
+      pane.tab.background_color = style.background
+      pane.tab.foreground_color = style.accent
+      if not pane.container.visible then
+        pane.container:show()
+      end
     end
   end
 
   if self.active_pane then
+    self.active_pane.tab.background_color = style.background
     self.active_pane.tab.foreground_color = style.accent
 
     self.active_pane.container:set_position(

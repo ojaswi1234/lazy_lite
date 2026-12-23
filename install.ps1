@@ -11,6 +11,7 @@ param(
     [switch]$SkipAgy,
     [switch]$SkipLeetcode,
     [switch]$SkipMongo,
+    [switch]$SkipSqlStudio,
     [switch]$SkipLsp
 )
 
@@ -22,8 +23,8 @@ if ($env:CI -eq "true" -or $env:GITHUB_ACTIONS -eq "true" -or [Console]::IsInput
     $Unattended = $true
 }
 
-# Resolve Config Directory safely
-$configDir = "$env:USERPROFILE\.config\lite-xl"
+# Resolve Config Directory safely (respects LITE_USERDIR if set)
+$configDir = if (-not [string]::IsNullOrWhiteSpace($env:LITE_USERDIR)) { $env:LITE_USERDIR } else { "$env:USERPROFILE\.config\lite-xl" }
 $srcDir = $PSScriptRoot
 
 Write-Host "==========================================" -ForegroundColor Green
@@ -157,11 +158,18 @@ $ghCmd = Get-Command "gh" -ErrorAction SilentlyContinue
 if (-not $ghCmd) {
     $wingetCmd = Get-Command "winget" -ErrorAction SilentlyContinue
     if ($wingetCmd) {
-        Write-Host "GitHub CLI (gh) not found. Installing via winget..."
-        try {
-            winget install --id GitHub.cli --accept-source-agreements --accept-package-agreements --silent
-            Refresh-EnvPath
-        } catch {}
+        $installGh = "Y"
+        if (-not $Unattended) {
+            $installGh = Read-Host "GitHub CLI (gh) not found. Install it via winget? (Y/N) [default: Y]"
+            if ([string]::IsNullOrWhiteSpace($installGh)) { $installGh = "Y" }
+        }
+        if ($installGh -match "^[yY]") {
+            Write-Host "Installing GitHub CLI (gh) via winget..."
+            try {
+                winget install --id GitHub.cli --accept-source-agreements --accept-package-agreements --silent
+                Refresh-EnvPath
+            } catch {}
+        }
     }
 }
 
@@ -248,6 +256,13 @@ if (-not $Unattended -and -not $SkipMongo) {
     $setupMongo = ($installMongo -match "^[yY]")
 }
 
+$setupSql = -not $SkipSqlStudio
+if (-not $Unattended -and -not $SkipSqlStudio) {
+    $installSql = Read-Host "Do you want to setup SQL Studio plugin & DB drivers? (Y/N) [default: Y]"
+    if ([string]::IsNullOrWhiteSpace($installSql)) { $installSql = "Y" }
+    $setupSql = ($installSql -match "^[yY]")
+}
+
 $wingetAvailable = [bool](Get-Command "winget" -ErrorAction SilentlyContinue)
 
 # Real Python Runtime Check (Avoids Windows Store Alias + Auto-Installs via winget if needed)
@@ -264,6 +279,7 @@ function Find-RealPython {
         @{ exe = "C:\Python313\python.exe"; pre = @() },
         @{ exe = "C:\Python312\python.exe"; pre = @() },
         @{ exe = "C:\Python311\python.exe"; pre = @() },
+        @{ exe = "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe"; pre = @() },
         @{ exe = "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe"; pre = @() },
         @{ exe = "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"; pre = @() },
         @{ exe = "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe"; pre = @() }
@@ -304,8 +320,8 @@ $pyPreArgs = $pyRes.pre
 
 if ($setupLeetcode) {
     if ($realPython) {
-        Write-Host "Installing required Python dependencies for LeetCode API & ML engine..."
-        try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
+        Write-Host "Installing optional LeetCode browser-cookie dependency..."
+        try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "browser_cookie3", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
     }
 }
 
@@ -352,9 +368,15 @@ if ($setupMongo) {
     }
 }
 
+if ($setupSql -and $realPython) {
+    Write-Host "Installing SQL Studio database drivers & SQL formatter..." -ForegroundColor Cyan
+    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "psycopg2-binary", "sqlparse", "pymysql", "duckdb", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
+    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "pyodbc", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
+}
+
 if ($realPython) {
-    Write-Host "Installing Core AI, Memory Tree, YouTube & Voice Dependencies..." -ForegroundColor Cyan
-    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "pypdfium2", "pypdf", "Pillow", "pyfiglet", "numpy", "sounddevice", "onnxruntime", "yt-dlp", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
+    Write-Host "Installing Core AI, Memory Tree, PDF, PPTX, OCR, YouTube & Voice Dependencies..." -ForegroundColor Cyan
+    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "httpx", "anyio", "pydantic", "pypdfium2", "pypdf", "pymupdf", "python-pptx", "Pillow", "pyfiglet", "numpy", "sounddevice", "onnxruntime", "yt-dlp", "opencv-python", "rapidocr-onnxruntime", "google-auth-oauthlib", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
     try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "langchain-core", "langchain-google-genai", "langchain-groq", "langchain-openai", "langchain-anthropic", "langgraph", "langgraph-checkpoint-sqlite", "groq", "openai", "anthropic", "mcp", "langchain-mcp-adapters", "graphifyy", "duckduckgo-search", "psutil", "google-genai", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
 } else {
     Write-Host "[!] Notice: System Python 3 not found. Bundled runtime will be used where possible; install Python 3 for full AI/PDF/LeetCode features." -ForegroundColor Yellow
@@ -393,9 +415,11 @@ if (Test-Path -LiteralPath "$srcDir\plugins") {
             # Subdirectories handled below
         } elseif ($devPyScratch -contains $_.Name) {
             # Skip internal dev scratch scripts
-        } elseif (($_.Name -eq "leetcode.lua" -or $_.Name -eq "leetcode_assessment.lua" -or $_.Name -eq "company_tags.json" -or $_.Name -eq "problem_tags.json" -or $_.Name -eq "company_scores.json") -and -not $setupLeetcode) {
+        } elseif (($_.Name -eq "leetcode.lua" -or $_.Name -eq "leetcode_assessment.lua" -or $_.Name -eq "company_tags.json" -or $_.Name -eq "problem_tags.json" -or $_.Name -eq "company_scores.json" -or $_.Name -eq "recent_oa_feed.json") -and -not $setupLeetcode) {
             # skip
         } elseif ($_.Name -eq "mongodb_explorer.lua" -and -not $setupMongo) {
+            # skip
+        } elseif ($_.Name -eq "sql_studio.lua" -and -not $setupSql) {
             # skip
         } else {
             Copy-Item -LiteralPath $_.FullName -Destination "$configDir\plugins\" -Force
@@ -408,7 +432,9 @@ if (Test-Path -LiteralPath "$srcDir\core") {
     if (-not (Test-Path -LiteralPath "$configDir\core")) {
         New-Item -ItemType Directory -Force -Path "$configDir\core" | Out-Null
     }
-    Copy-Item -LiteralPath "$srcDir\core\*" -Destination "$configDir\core\" -Recurse -Force
+    Get-ChildItem -LiteralPath "$srcDir\core" | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination "$configDir\core\" -Recurse -Force
+    }
 }
 
 # Copy color schemes
@@ -425,21 +451,44 @@ if (Test-Path -LiteralPath "$srcDir\fonts") {
     }
 }
 
-# Copy scripts
+# Copy scripts (never overwrite user secrets/configs!)
 if (Test-Path -LiteralPath "$srcDir\scripts") {
+    $preserveIfExists = @("sources_config.json", "mcp_config.json", "local_skills.json", "ollama_model_cache.json", "mcp_catalog_cache.json")
     Get-ChildItem -LiteralPath "$srcDir\scripts" -File | ForEach-Object {
-        if ($_.Name -eq "leetcode_api.py" -and -not $setupLeetcode) {
+        if ($_.Name -eq "ai_api_keys.json") {
+            # Never copy API keys from source directory
+        } elseif ($_.Name -eq "leetcode_api.py" -and -not $setupLeetcode) {
             # skip
         } elseif ($_.Name -eq "mongodb_bridge.py" -and -not $setupMongo) {
             # skip
+        } elseif ($_.Name -eq "sql_studio_bridge.py" -and -not $setupSql) {
+            # skip
+        } elseif ($preserveIfExists -contains $_.Name) {
+            $destCfg = Join-Path "$configDir\scripts" $_.Name
+            if (-not (Test-Path -LiteralPath $destCfg)) {
+                Copy-Item -LiteralPath $_.FullName -Destination $destCfg -Force
+            }
         } else {
             Copy-Item -LiteralPath $_.FullName -Destination "$configDir\scripts\" -Force
         }
     }
-    # Ensure critical multi-source marketplace configurations are preserved
-    foreach ($cfg in @("sources_config.json", "mcp_config.json", "local_skills.json")) {
-        if (Test-Path -LiteralPath "$srcDir\scripts\$cfg") {
-            Copy-Item -LiteralPath "$srcDir\scripts\$cfg" -Destination "$configDir\scripts\$cfg" -Force
+    # Copy scripts/python_plot_hook subdirectory (excluding __pycache__ / *.pyc)
+    $plotHookSrc = "$srcDir\scripts\python_plot_hook"
+    if (Test-Path -LiteralPath $plotHookSrc) {
+        $plotHookDst = "$configDir\scripts\python_plot_hook"
+        if (-not (Test-Path -LiteralPath $plotHookDst)) {
+            New-Item -ItemType Directory -Force -Path $plotHookDst | Out-Null
+        }
+        Get-ChildItem -LiteralPath $plotHookSrc -Recurse -File | Where-Object {
+            $_.FullName -notmatch "[\\/]__pycache__[\\/]" -and $_.Extension -ne ".pyc"
+        } | ForEach-Object {
+            $rel = $_.FullName.Substring($plotHookSrc.Length).TrimStart('\', '/')
+            $target = Join-Path $plotHookDst $rel
+            $targetDir = Split-Path -Parent $target
+            if (-not (Test-Path -LiteralPath $targetDir)) {
+                New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+            }
+            Copy-Item -LiteralPath $_.FullName -Destination $target -Force
         }
     }
 }
@@ -450,7 +499,9 @@ if (Test-Path -LiteralPath "$srcDir\libraries") {
     if (-not (Test-Path -LiteralPath $destLib)) {
         New-Item -ItemType Directory -Force -Path $destLib | Out-Null
     }
-    Copy-Item -LiteralPath "$srcDir\libraries\*" -Destination "$destLib\" -Recurse -Force
+    Get-ChildItem -LiteralPath "$srcDir\libraries" | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination "$destLib\" -Recurse -Force
+    }
 }
 
 # Copy model cache
@@ -479,10 +530,16 @@ Write-Host "[+] Copied plugins, scripts, fonts, and color schemes." -ForegroundC
 
 # Install WSL Wrapper if WSL is present
 if (Get-Command "wsl" -ErrorAction SilentlyContinue) {
-    if (Test-Path -LiteralPath "$srcDir\lite-xl-wsl\lite-xl-wsl-wrapper") {
+    $wslSrc = $null
+    if (Test-Path -LiteralPath "$srcDir\lite-xl-wsl" -PathType Leaf) {
+        $wslSrc = "$srcDir\lite-xl-wsl"
+    } elseif (Test-Path -LiteralPath "$srcDir\lite-xl-wsl\lite-xl-wsl-wrapper" -PathType Leaf) {
+        $wslSrc = "$srcDir\lite-xl-wsl\lite-xl-wsl-wrapper"
+    }
+    if ($wslSrc) {
         Write-Host "Installing WSL interop wrapper..." -ForegroundColor Cyan
         try {
-            Get-Content -LiteralPath "$srcDir\lite-xl-wsl\lite-xl-wsl-wrapper" -Raw | wsl -u root bash -c "cat > /usr/local/bin/lite-xl && chmod +x /usr/local/bin/lite-xl"
+            Get-Content -LiteralPath $wslSrc -Raw | wsl -u root bash -c "tr -d '\r' > /usr/local/bin/lite-xl && chmod +x /usr/local/bin/lite-xl"
             Write-Host "[+] WSL wrapper for lite-xl installed successfully." -ForegroundColor Green
         } catch {
             Write-Host "[-] Could not automatically install WSL wrapper. You may need to run install.sh from inside WSL." -ForegroundColor Yellow
@@ -497,13 +554,16 @@ if (Test-Path -LiteralPath "$srcDir\skills") {
     if (-not (Test-Path -LiteralPath "$geminiConfigDir\skills")) {
         New-Item -ItemType Directory -Force -Path "$geminiConfigDir\skills" | Out-Null
     }
-    Copy-Item -LiteralPath "$srcDir\skills\*" -Destination "$geminiConfigDir\skills\" -Recurse -Force
+    Get-ChildItem -LiteralPath "$srcDir\skills" | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination "$geminiConfigDir\skills\" -Recurse -Force
+    }
     Write-Host "[+] Copied custom Antigravity skills." -ForegroundColor Green
 }
 
 # Update init.lua safely (Inject LazyLite block if not already present)
 $initFile = "$configDir\init.lua"
 $marker = "-- [[ LazyLite Configuration ]]"
+$guardMarker = "_mossy_init_loaded"
 $initContent = ""
 if (Test-Path -LiteralPath $initFile) {
     $initContent = Get-Content -LiteralPath $initFile -Raw
@@ -518,7 +578,7 @@ if ([string]::IsNullOrWhiteSpace($initContent)) {
         Set-Content -LiteralPath $initFile -Value $append -Encoding utf8
         Write-Host "[+] Created init.lua with LazyLite configuration." -ForegroundColor Green
     }
-} elseif (-not $initContent.Contains($marker)) {
+} elseif (-not $initContent.Contains($marker) -and -not $initContent.Contains($guardMarker)) {
     $append = Get-Content -LiteralPath "$srcDir\init_append.lua" -Raw
     Add-Content -LiteralPath $initFile -Value ([Environment]::NewLine + $append) -Encoding utf8
     Write-Host "[+] Appended LazyLite configuration to existing init.lua" -ForegroundColor Green

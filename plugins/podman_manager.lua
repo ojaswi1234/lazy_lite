@@ -45,6 +45,19 @@ end
 -- io.popen is used on Windows because process.start's CreateProcess has issues
 -- finding executables in paths with spaces on this setup.
 local function async_exec(cmd_args, on_result)
+  if core.notifications and core.notifications.begin_bg_task then
+    core.notifications.begin_bg_task()
+  end
+  local finished = false
+  local function done(out, err, rc)
+    if not finished then
+      finished = true
+      if core.notifications and core.notifications.end_bg_task then
+        core.notifications.end_bg_task()
+      end
+    end
+    if on_result then on_result(out, err, rc) end
+  end
   core.add_thread(function()
     if PLATFORM == "Windows" then
       local cmd_str
@@ -87,15 +100,15 @@ local function async_exec(cmd_args, on_result)
         end
         local out = table.concat(out_parts)
         local err_str = table.concat(err_parts)
-        if on_result then on_result(out, err_str, 0) end
+        done(out, err_str, p:returncode() or 0)
       else
-        if on_result then on_result(nil, "Failed to start process: " .. tostring(err)) end
+        done(nil, "Failed to start process: " .. tostring(err), 1)
       end
     else
       local args = type(cmd_args) == "table" and cmd_args or {"bash", "-c", cmd_args}
       local p = process.start(args)
       if not p then
-        if on_result then on_result(nil, "Failed to start process") end
+        done(nil, "Failed to start process", 1)
         return
       end
       local out, err = "", ""
@@ -107,7 +120,7 @@ local function async_exec(cmd_args, on_result)
       out = out .. (p:read_stdout() or "")
       err = err .. (p:read_stderr() or "")
       local rc = p:returncode()
-      if on_result then on_result(out, err, rc) end
+      done(out, err, rc)
     end
   end)
 end
@@ -468,9 +481,39 @@ function PodmanView:draw()
 
             end)
             -- Down
-            bx = draw_icon_btn(self, "\u{f04d}", bx, y + 5 * SCALE, style.dim, function() async_exec("podman-compose down", function() self:refresh_all() end) end)
+            bx = draw_icon_btn(self, "\u{f04d}", bx, y + 5 * SCALE, style.dim, function()
+              local st = system.get_time()
+              async_exec("podman-compose down", function(_, err, rc)
+                self:refresh_all()
+                if core.notify_task_complete then
+                  core.notify_task_complete({
+                    title = (rc == 0) and "Podman Compose Stopped" or "Podman Compose Stop Failed",
+                    message = (rc == 0) and "podman-compose down completed." or tostring(err or "Command failed"),
+                    kind = (rc == 0) and "success" or "error",
+                    source = "Podman",
+                    category = "background",
+                    elapsed = system.get_time() - st,
+                  })
+                end
+              end)
+            end)
             -- Up
-            bx = draw_icon_btn(self, "\u{f04b}", bx, y + 5 * SCALE, style.dim, function() async_exec("podman-compose up -d", function() self:refresh_all() end) end)
+            bx = draw_icon_btn(self, "\u{f04b}", bx, y + 5 * SCALE, style.dim, function()
+              local st = system.get_time()
+              async_exec("podman-compose up -d", function(_, err, rc)
+                self:refresh_all()
+                if core.notify_task_complete then
+                  core.notify_task_complete({
+                    title = (rc == 0) and "Podman Compose Started" or "Podman Compose Start Failed",
+                    message = (rc == 0) and "podman-compose up -d is running." or tostring(err or "Command failed"),
+                    kind = (rc == 0) and "success" or "error",
+                    source = "Podman",
+                    category = "background",
+                    elapsed = system.get_time() - st,
+                  })
+                end
+              end)
+            end)
           end
           
         elseif sec.id == "containers" then

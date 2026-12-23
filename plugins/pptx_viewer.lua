@@ -2924,7 +2924,7 @@ local function hook_rootview_for_slideshow()
   local old_rootview_mouse_wheel = RootView.on_mouse_wheel
   RootView.on_mouse_wheel = function(self, y, x, ...)
     if is_active_pptx_slideshow() then
-      return core.active_view:on_mouse_wheel(y, x)
+      return core.active_view:on_mouse_wheel(y, x, ...)
     end
     return old_rootview_mouse_wheel and old_rootview_mouse_wheel(self, y, x, ...)
   end

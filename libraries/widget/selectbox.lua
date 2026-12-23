@@ -200,12 +200,12 @@ function SelectBox:on_selected(item_idx, item_data) end
 
 function SelectBox:on_mouse_enter(...)
   SelectBox.super.on_mouse_enter(self, ...)
-  self.hover_text = style.accent
+  self.is_hovered = true
 end
 
 function SelectBox:on_mouse_leave(...)
   SelectBox.super.on_mouse_leave(self, ...)
-  self.hover_text = nil
+  self.is_hovered = false
 end
 
 function SelectBox:on_click(button, x, y)
@@ -257,10 +257,16 @@ function SelectBox:draw()
 
   local text = self:text_overflow(item_text, max_width, font)
 
+  if self.list_container.visible then
+    self.list_container.border.color = style.caret
+  end
+
+  local hover_text = self.is_hovered and style.accent or self.hover_text
+
   -- draw label or selected item
   common.draw_text(
     font,
-    self.hover_text or self.foreground_color or style.text,
+    hover_text or self.foreground_color or style.text,
     text,
     "left",
     self.position.x + style.padding.x,
@@ -272,7 +278,7 @@ function SelectBox:draw()
   -- draw arrow down icon
   common.draw_text(
     style.icon_font,
-    self.hover_text or self.foreground_color or style.text,
+    hover_text or self.foreground_color or style.text,
     "-",
     "right",
     self.position.x,

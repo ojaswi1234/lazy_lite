@@ -987,17 +987,23 @@ function LeetCodeView:on_key_pressed(key)
       self.selected_idx = math.max(1, self.selected_idx - 1)
       local target_y = (self.selected_idx - 1) * 24 * SCALE
       local list_h = 300 * SCALE
-      if target_y < self.list_scroll_y then self.list_scroll_y = target_y end
+      if target_y < (self.list_scroll_y or 0) then
+        self.list_scroll_y = target_y
+        self.list_scroll_to_y = target_y
+      end
       handled = true
     elseif key == "down" then
       self.selected_idx = math.min(#self.problems, self.selected_idx + 1)
       local target_y = (self.selected_idx - 1) * 24 * SCALE
       local list_h = 300 * SCALE
-      if target_y + 24*SCALE > self.list_scroll_y + list_h then
-        self.list_scroll_y = target_y + 24*SCALE - list_h
+      if target_y + 24*SCALE > (self.list_scroll_y or 0) + list_h then
+        local ny = target_y + 24*SCALE - list_h
+        self.list_scroll_y = ny
+        self.list_scroll_to_y = ny
       end
       handled = true
     elseif key == "return" then
+      lc_view = self
       if self.search_focus then
         self.search_focus = false
         self._search_timer = nil
@@ -1022,8 +1028,13 @@ function LeetCodeView:update()
   LeetCodeView.super.update(self)
 
   local dt = core.frame_delta or (1 / (config.fps or 60))
-  self.target_size = self.target_size or (800 * SCALE)
-  self:move_towards(self.size, "x", self.target_size)
+  -- Respect container node width when docked/split; only animate target_size if explicitly requested
+  if self._manual_resize_target then
+    self:move_towards(self.size, "x", self._manual_resize_target)
+    if math.abs((self.size.x or 0) - self._manual_resize_target) < 1 then
+      self._manual_resize_target = nil
+    end
+  end
 
   local scrolled = false
   if self.scroll_y == 0 and (self._prev_scroll_y or 0) ~= 0 then
@@ -1081,6 +1092,7 @@ end
 function LeetCodeView:set_target_size(axis, value)
   if axis == "x" then
     self.target_size = math.max(400 * SCALE, value)
+    self._manual_resize_target = self.target_size
   end
 end
 
@@ -1239,9 +1251,23 @@ close_all_leetcode_editor_views = function()
       end
     end
   end
-  if lc_view and core.root_view.root_node:get_node_for_view(lc_view) then
+  if lc_view then
+    local n = core.root_view.root_node:get_node_for_view(lc_view)
+    if n then
+      n:set_active_view(lc_view)
+      core.set_active_view(lc_view)
+    end
+  end
+end
+
+local function focus_lc_view()
+  if not lc_view then return nil end
+  local n = core.root_view.root_node:get_node_for_view(lc_view)
+  if n then
+    n:set_active_view(lc_view)
     core.set_active_view(lc_view)
   end
+  return n
 end
 
 local recent_assessment_slugs = {}
@@ -1792,16 +1818,24 @@ open_problem = function(problem, lang)
       end
     end
 
+    local lc_node = lc_view and core.root_view.root_node:get_node_for_view(lc_view)
     local target_node = core.root_view.root_node:get_node_for_view(existing_lc_views[1])
+    -- Never stack the code editor tab over lc_view in the same node
+    if target_node and lc_node and target_node == lc_node then
+      target_node = target_node:split("right")
+    end
     if not view_code then
       view_code = DocView(doc_code)
       if target_node then
         target_node:add_view(view_code)
       else
-        local lc_node = lc_view and core.root_view.root_node:get_node_for_view(lc_view)
         target_node = (lc_node or core.root_view:get_active_node_default()):split("right")
         target_node:add_view(view_code)
       end
+    elseif target_node and target_node ~= core.root_view.root_node:get_node_for_view(view_code) then
+      local cur_n = core.root_view.root_node:get_node_for_view(view_code)
+      if cur_n then cur_n:remove_view(core.root_view.root_node, view_code) end
+      target_node:add_view(view_code)
     end
 
     if target_node then
@@ -1832,6 +1866,7 @@ open_problem = function(problem, lang)
   if lc_view then
     if assessment.is_active() then lc_view.state = "assessment_session" else lc_view.state = "problem" end
     lc_view.scroll_y = 0
+    lc_view.scroll_to_y = 0
   end
   core.redraw = true
 end
@@ -1847,8 +1882,9 @@ command.add(nil, {
     local sidebar = _G.get_sidebar_node and _G.get_sidebar_node()
     if lc_view and core.root_view.root_node:get_node_for_view(lc_view) then
       local node = core.root_view.root_node:get_node_for_view(lc_view)
-      if sidebar and node == sidebar then
+      if sidebar and node == sidebar and node.active_view ~= lc_view then
         node:set_active_view(lc_view)
+        core.set_active_view(lc_view)
       else
         node:close_view(core.root_view.root_node, lc_view)
         lc_view = nil
@@ -1891,12 +1927,13 @@ command.add(nil, {
         return -- Stale response discarded to prevent out-of-order search glitches
       end
       lc_view.is_fetching = false
-      if resp.ok then
-        lc_view.problems       = resp.data.problems
-        lc_view.total_problems = resp.data.total
-        lc_view.selected_idx   = 1
-        lc_view.list_scroll_y  = 0
-        lc_view.last_error     = nil
+      if resp and resp.ok then
+        lc_view.problems         = resp.data.problems
+        lc_view.total_problems   = resp.data.total
+        lc_view.selected_idx     = 1
+        lc_view.list_scroll_y    = 0
+        lc_view.list_scroll_to_y = 0
+        lc_view.last_error       = nil
       else
         if resp.error and (resp.error:match("Not logged in") or resp.error:match("expired") or resp.error:match("403")) then
           lc_view:auto_authenticate(false)
@@ -1914,18 +1951,24 @@ command.add(nil, {
         command.perform("leetcode:toggle")
       end
       if lc_view then
+        lc_view._fetch_seq = (lc_view._fetch_seq or 0) + 1
+        lc_view._detail_seq = (lc_view._detail_seq or 0) + 1
+        local det_seq = lc_view._detail_seq
         lc_view.state = "loading"
         lc_view.loading_msg = "Loading " .. slug
+        focus_lc_view()
         core.redraw = true
         api_call({ cmd = "problem_detail", slug = slug }, function(resp)
-          if not lc_view then return end
-          if resp.ok then
+          if not lc_view or lc_view._detail_seq ~= det_seq then return end
+          if resp and resp.ok and resp.data then
             lc_view.current = resp.data
             lc_view.state = "problem"
             lc_view.scroll_y = 0
+            lc_view.scroll_to_y = 0
+            focus_lc_view()
           else
             lc_view.state = "list"; lc_view.search_focus = true
-            core.log("[LeetCode] " .. (resp.error or "Failed to load problem"))
+            core.log("[LeetCode] " .. ((resp and resp.error) or "Failed to load problem"))
           end
           core.redraw = true
         end)
@@ -1935,18 +1978,24 @@ command.add(nil, {
     if not lc_view or lc_view.state ~= "list" then return end
     local p = lc_view.problems[lc_view.selected_idx]
     if not p then return end
+    lc_view._fetch_seq = (lc_view._fetch_seq or 0) + 1
+    lc_view._detail_seq = (lc_view._detail_seq or 0) + 1
+    local det_seq = lc_view._detail_seq
     lc_view.state       = "loading"
     lc_view.loading_msg = "Loading " .. p.title
+    focus_lc_view()
     core.redraw       = true
     api_call({ cmd = "problem_detail", slug = p.slug }, function(resp)
-      if not lc_view then return end
-      if resp.ok then
+      if not lc_view or lc_view._detail_seq ~= det_seq then return end
+      if resp and resp.ok and resp.data then
         lc_view.current = resp.data
         lc_view.state   = "problem"
         lc_view.scroll_y = 0
+        lc_view.scroll_to_y = 0
+        focus_lc_view()
       else
         lc_view.state = "list"; lc_view.search_focus = true
-        core.log("[LeetCode] " .. (resp.error or "Failed to load problem"))
+        core.log("[LeetCode] " .. ((resp and resp.error) or "Failed to load problem"))
       end
       core.redraw = true
     end)
@@ -1954,17 +2003,23 @@ command.add(nil, {
   ["leetcode:daily-challenge"] = function()
     core.log("[LeetCode] Fetching Daily Challenge...")
     api_call({ cmd = "daily_challenge" }, function(resp)
-      if resp.ok and resp.data and resp.data.slug then
+      if resp and resp.ok and resp.data and resp.data.slug then
         if not lc_view or not core.root_view.root_node:get_node_for_view(lc_view) then command.perform("leetcode:toggle") end
+        lc_view._fetch_seq = (lc_view._fetch_seq or 0) + 1
+        lc_view._detail_seq = (lc_view._detail_seq or 0) + 1
+        local det_seq = lc_view._detail_seq
         lc_view.state = "loading"
         lc_view.loading_msg = "Loading Daily Challenge"
+        focus_lc_view()
         core.redraw = true
         api_call({ cmd = "problem_detail", slug = resp.data.slug }, function(p_resp)
-          if not lc_view then return end
-          if p_resp.ok then
+          if not lc_view or lc_view._detail_seq ~= det_seq then return end
+          if p_resp and p_resp.ok and p_resp.data then
             lc_view.current = p_resp.data
             lc_view.state   = "problem"
             lc_view.scroll_y = 0
+            lc_view.scroll_to_y = 0
+            focus_lc_view()
           else
             lc_view.state = "list"
             core.log("[LeetCode] Failed to load daily problem")
@@ -1978,7 +2033,9 @@ command.add(nil, {
   end,
   ["leetcode:random"] = function()
     if not lc_view then return end
-    
+    lc_view._fetch_seq = (lc_view._fetch_seq or 0) + 1
+    lc_view._detail_seq = (lc_view._detail_seq or 0) + 1
+    local det_seq = lc_view._detail_seq
     lc_view.loading_msg = "Picking a random problem"
     lc_view.state = "loading"
     core.redraw = true
@@ -1992,8 +2049,8 @@ command.add(nil, {
         difficulty = lc_view.difficulty == "ALL" and "" or lc_view.difficulty,
         search = lc_view.search_input,
       }, function(resp)
-        if not lc_view then return end
-        if resp.ok and resp.data and resp.data.problems and #resp.data.problems > 0 then
+        if not lc_view or lc_view._detail_seq ~= det_seq then return end
+        if resp and resp.ok and resp.data and resp.data.problems and #resp.data.problems > 0 then
           local p = resp.data.problems[1]
           if p.paid then
              lc_view.random_retries = (lc_view.random_retries or 0) + 1
@@ -2006,16 +2063,18 @@ command.add(nil, {
           lc_view.loading_msg = "Loading " .. p.title
           core.redraw = true
           api_call({ cmd = "problem_detail", slug = p.slug }, function(det_resp)
-            if not lc_view then return end
-            if det_resp.ok then
+            if not lc_view or lc_view._detail_seq ~= det_seq then return end
+            if det_resp and det_resp.ok and det_resp.data then
               lc_view.current = det_resp.data
               lc_view.state   = "problem"
               lc_view.scroll_y = 0
+              lc_view.scroll_to_y = 0
+              focus_lc_view()
             else
               lc_view.state = "list"
               lc_view.mock_timer_end = nil
               lc_view.is_blind_mode = false
-              lc_view.last_error = det_resp.error or "Failed to load random problem"
+              lc_view.last_error = (det_resp and det_resp.error) or "Failed to load random problem"
               core.log("[LeetCode] " .. lc_view.last_error)
             end
             core.redraw = true
@@ -2073,7 +2132,7 @@ command.add(nil, {
       lc_view.state = "list"
       lc_view.current = nil
       lc_view.search_focus = true
-      core.set_active_view(lc_view)
+      focus_lc_view()
       core.redraw = true
     end
   end,
@@ -2290,7 +2349,7 @@ command.add(nil, {
     close_all_leetcode_editor_views()
     if lc_view then
       lc_view.state = "assessment_scorecard"
-      core.set_active_view(lc_view)
+      focus_lc_view()
       core.redraw = true
     end
   end,
@@ -2364,7 +2423,7 @@ command.add(nil, {
     if not lc_view then return end
     lc_view.state          = "update"
     lc_view.update_progress = 0
-    lc_view.update_msg     = "Connecting to GitHub sources..."
+    lc_view.update_msg     = "Connecting to live OA feeds & GitHub CDN sources..."
     lc_view.update_spinner = 0
     lc_view.update_result  = nil
     core.redraw = true
@@ -2382,9 +2441,11 @@ command.add(nil, {
         local total   = d.total_slugs          or 0
         local fitted  = d.newly_fitted_into_bank or 0
         local orphans = d.orphans              or 0
+        local oa_tot  = d.oa_feed_total        or 0
+        local gql_new = (d.source_stats and d.source_stats.leetcode_graphql_new) or 0
         lc_view.update_result = string.format(
-          "+%d new, %d updated, %d fitted to bank. Total: %d slugs (Orphans: %d)",
-          new_n, upd_n, fitted, total, orphans)
+          "+%d new, %d updated, +%d GraphQL, %d OA sightings, %d fitted. Total: %d slugs (Orphans: %d)",
+          new_n, upd_n, gql_new, oa_tot, fitted, total, orphans)
         lc_view.update_result_time = os.time()
         lc_view.update_progress = 100
         lc_view.state = "list"
@@ -2416,6 +2477,23 @@ command.add(nil, {
         ))
       else
         core.error("[LeetCode] DB check failed: " .. tostring(resp and resp.error))
+      end
+    end)
+  end,
+
+  -- ── Check Upstream Source Connections & Freshness ─────────────────────────
+  ["leetcode:check-sources"] = function()
+    core.log("[LeetCode] Probing upstream OA & company sources...")
+    api_call({ cmd = "check_sources" }, function(resp)
+      if resp and resp.ok and resp.data then
+        local d = resp.data
+        core.log(string.format("[LeetCode Sources] %d/%d healthy", d.healthy or 0, d.total or 0))
+        for _, s in ipairs(d.sources or {}) do
+          core.log(string.format("  [%s] %s (%dms, %s, updated: %s)",
+            s.ok and "OK" or "ERR", s.name or s.id, s.latency_ms or 0, s.cadence or "", s.last_commit or "live"))
+        end
+      else
+        core.error("[LeetCode] Source check failed: " .. tostring(resp and resp.error))
       end
     end)
   end,
@@ -2508,8 +2586,9 @@ local function draw_wrapped_line(font, text, left_x, current_y, max_w, default_c
   local cx = indent_x or left_x
   local cy = current_y
   local right_limit = left_x + max_w
-  local code_bg = _COLOR_CACHE_5
-  local code_fg = LC_COLORS.easy
+  local is_light_theme = type(style.background) == "table" and (0.299 * (style.background[1] or 0) + 0.587 * (style.background[2] or 0) + 0.114 * (style.background[3] or 0)) > 128
+  local code_bg = style.background3 or _COLOR_CACHE_5
+  local code_fg = is_light_theme and (style.syntax and style.syntax["string"] or style.accent) or LC_COLORS.easy
   local scale = SCALE or 1
 
   -- Split into tokens
@@ -2609,11 +2688,13 @@ local function draw_rich_content(font, text, x, y, max_w, scroll_offset)
       in_code_block = not in_code_block
       cy = cy + lh * 0.25
     elseif in_code_block then
-      local block_bg = _COLOR_CACHE_4
+      local block_bg = style.background2 or _COLOR_CACHE_4
+      local is_light_bg = type(block_bg) == "table" and (0.299 * (block_bg[1] or 0) + 0.587 * (block_bg[2] or 0) + 0.114 * (block_bg[3] or 0)) > 128
+      local block_fg = is_light_bg and (style.text or style.accent) or LC_COLORS.easy
       local line_h = clh
       renderer.draw_rect(cx, cy, max_w, line_h, block_bg)
       renderer.draw_rect(cx, cy, 2 * SCALE, line_h, style.accent)
-      cy = draw_wrapped_line(cfont, line, cx + 8*SCALE, cy, max_w - 16*SCALE, LC_COLORS.easy, cx + 8*SCALE)
+      cy = draw_wrapped_line(cfont, line, cx + 8*SCALE, cy, max_w - 16*SCALE, block_fg, cx + 8*SCALE)
 
     elseif line == "" then
       cy = cy + lh * 0.4
@@ -3344,13 +3425,21 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
       end
     end
 
+    -- Dismiss search autocomplete dropdown first before opening a row behind it
+    local had_dropdown = (self.dropdown_rect ~= nil and self.search_focus and self.dropdown_items ~= nil)
     self.search_focus = false
+    self.dropdown_rect = nil
+    self.dropdown_items = nil
     core.redraw = true
+    if had_dropdown then
+      return true
+    end
 
     -- Handle click on a problem in the table
     if self.problem_rows then
       for _, row in ipairs(self.problem_rows) do
         if mouse_x >= row.x and mouse_x <= row.x + row.w and mouse_y >= row.y and mouse_y <= row.y + row.h then
+          lc_view = self
           self.selected_idx = row.idx
           self.is_blind_mode = false
           self.mock_timer_end = nil
@@ -3532,17 +3621,21 @@ function LeetCodeView:on_mouse_pressed(btn, mouse_x, mouse_y, clicks)
     if self.similar_buttons then
       for _, b in ipairs(self.similar_buttons) do
         if mouse_x >= b.x and mouse_x <= b.x + b.w and mouse_y >= b.y and mouse_y <= b.y + b.h then
+          self._fetch_seq = (self._fetch_seq or 0) + 1
+          self._detail_seq = (self._detail_seq or 0) + 1
+          local det_seq = self._detail_seq
           self.state = "loading"
           self.loading_msg = "Loading similar problem..."
           self.show_trend_panel = false
           self.trend_panel_rect = nil
           core.redraw = true
           api_call({cmd = "problem_detail", slug = b.slug}, function(res)
-            if not lc_view then return end
-            if res.ok then
+            if not lc_view or self._detail_seq ~= det_seq then return end
+            if res and res.ok and res.data then
               self.current = res.data
               self.state = "problem"
               self.scroll_y = 0
+              self.scroll_to_y = 0
             else
               core.error("[LeetCode] Failed to fetch similar problem")
               self.state = "list"
@@ -3575,10 +3668,18 @@ function LeetCodeView:on_mouse_moved(mx, my, dx, dy)
       end
     end
   end
-  for _, btn_rect in ipairs({
-    self.random_btn_rect, self.study_plan_btn_rect, self.update_db_btn_rect,
-    self.page_prev_rect, self.company_modal_close_rect, self.pattern_modal_close_rect
-  }) do
+  -- State-scoped hover cursor checks (prevents hand cursor on invisible stale buttons)
+  local hover_rects = {}
+  if self.show_company_modal then
+    hover_rects = { self.company_modal_close_rect }
+  elseif self.show_pattern_modal then
+    hover_rects = { self.pattern_modal_close_rect }
+  elseif self.state == "list" then
+    hover_rects = { self.random_btn_rect, self.study_plan_btn_rect, self.update_db_btn_rect, self.page_prev_rect, self.page_next_rect }
+  elseif self.state == "problem" then
+    hover_rects = { self.back_btn_rect, self.run_btn_rect, self.submit_btn_rect, self.reset_btn_rect, self.trend_btn_rect, self.copy_btn_rect }
+  end
+  for _, btn_rect in ipairs(hover_rects) do
     if btn_rect and mx >= btn_rect.x and mx <= btn_rect.x + btn_rect.w and my >= btn_rect.y and my <= btn_rect.y + btn_rect.h then
       over_hand = true
       break
@@ -4468,6 +4569,28 @@ end
 function LeetCodeView:draw()
   self:draw_background(style.background)
 
+  -- Clear state-scoped hit-rects every frame so clicks never bleed across states
+  if self.state ~= "list" then
+    self.problem_rows = nil
+    self.dropdown_rect = nil
+    self.dropdown_items = nil
+    self.random_btn_rect = nil
+    self.study_plan_btn_rect = nil
+    self.update_db_btn_rect = nil
+    self.page_prev_rect = nil
+    self.page_next_rect = nil
+  end
+  if self.state ~= "problem" then
+    self.company_pill_rects = nil
+    self.topic_pill_rects = nil
+    self.lang_buttons = nil
+    self.similar_buttons = nil
+    self.image_links = nil
+  end
+  if self.state == "problem" and not self.current then
+    self.state = "list"
+  end
+
   local sw, sh = self.size.x, self.size.y
   local pad = math.min(16 * SCALE, sw * 0.03)
   local x, y = self.position.x, self.position.y
@@ -5143,16 +5266,20 @@ function LeetCodeView:draw()
     renderer.draw_rect(tx, cy, sp_w, 1*SCALE, sp_acc)
     renderer.draw_text(style.font, sp_lbl, tx + 7*SCALE, cy + 3*SCALE, sp_acc)
 
-    -- [Update Database] button (far-right of toolbar row)
+    -- [Update Database] button (wrap onto next row if toolbar is narrow)
     local upd_lbl = "[~] Update DB"
     local upd_w = style.font:get_width(upd_lbl) + 14*SCALE
     local upd_x = cx + cw - upd_w
+    if tx + upd_w > cx + cw then
+      cy = cy + th + 6*SCALE
+      upd_x = cx + cw - upd_w
+    end
     self.update_db_btn_rect = {x=upd_x, y=cy, w=upd_w, h=th}
     renderer.draw_rect(upd_x, cy, upd_w, th, {style.accent[1], style.accent[2], style.accent[3], 30})
     renderer.draw_rect(upd_x, cy, upd_w, 1*SCALE, style.accent)
     renderer.draw_text(style.font, upd_lbl, upd_x + 7*SCALE, cy + 3*SCALE, style.accent)
 
-    -- "DB: Nd ago" label (cached to avoid per-frame disk I/O)
+    -- "DB: Nd ago" label (only draw if space permits without overlapping Study Plans)
     do
       local now_t = os.time()
       if not self.db_age_str or not self.db_age_cache_time or (now_t - self.db_age_cache_time > 60) then
@@ -5173,7 +5300,11 @@ function LeetCodeView:draw()
         self.db_age_cache_time = now_t
       end
       if self.db_age_str then
-        renderer.draw_text(style.font, self.db_age_str, upd_x - style.font:get_width(self.db_age_str) - 8*SCALE, cy + 3*SCALE, style.dim)
+        local age_w = style.font:get_width(self.db_age_str)
+        local age_x = upd_x - age_w - 8*SCALE
+        if age_x > tx + 6*SCALE then
+          renderer.draw_text(style.font, self.db_age_str, age_x, cy + 3*SCALE, style.dim)
+        end
       end
     end
 
@@ -5261,12 +5392,16 @@ function LeetCodeView:draw()
       end
     end
 
-    -- Problem Table Header
+    -- Problem Table Header (matches row column visibility thresholds)
     renderer.draw_rect(cx, cy, cw, 22*SCALE, style.background3)
     renderer.draw_text(style.font, "#", cx + 8*SCALE, cy + 3*SCALE, style.dim)
     renderer.draw_text(style.font, "Title", cx + 50*SCALE, cy + 3*SCALE, style.dim)
-    renderer.draw_text(style.font, "Acceptance", cx + cw - 150*SCALE, cy + 3*SCALE, style.dim)
-    renderer.draw_text(style.font, "Difficulty", cx + cw - 70*SCALE, cy + 3*SCALE, style.dim)
+    if cw > 220*SCALE then
+      renderer.draw_text(style.font, "Acceptance", cx + cw - 150*SCALE, cy + 3*SCALE, style.dim)
+    end
+    if cw > 140*SCALE then
+      renderer.draw_text(style.font, "Difficulty", cx + cw - 70*SCALE, cy + 3*SCALE, style.dim)
+    end
     cy = cy + 24*SCALE
 
     -- Problem List Items
@@ -5354,45 +5489,39 @@ function LeetCodeView:draw()
   elseif self.state == "problem" and self.current then
     local p = self.current
 
-    -- Top Navigation Bar: Back, Run, Submit, Clear, Trends, Copy
-    local back_lbl = "< Back to List"
-    local back_w = style.font:get_width(back_lbl) + 14*SCALE
-    self.back_btn_rect = {x=cx, y=cy, w=back_w, h=24*SCALE}
-    renderer.draw_rect(cx, cy, back_w, 24*SCALE, style.background2)
-    renderer.draw_text(style.font, back_lbl, cx + 7*SCALE, cy + 4*SCALE, style.accent)
+    -- Top Navigation Bar: Back, Run, Submit, Clear, Trends, Copy (auto-wraps on narrow panels)
+    local nav_x = cx
+    local nav_h = 24*SCALE
+    local function place_nav(lbl, fg, bg_override)
+      local bw = style.font:get_width(lbl) + 14*SCALE
+      if nav_x > cx and nav_x + bw > cx + cw then
+        nav_x = cx
+        cy = cy + nav_h + 6*SCALE
+      end
+      local rect = { x = nav_x, y = cy, w = bw, h = nav_h }
+      renderer.draw_rect(rect.x, rect.y, rect.w, rect.h, bg_override or style.background2)
+      renderer.draw_text(style.font, lbl, rect.x + 7*SCALE, rect.y + 4*SCALE, fg)
+      nav_x = nav_x + bw + 8*SCALE
+      return rect
+    end
 
-    local run_lbl = "[>] Run"
-    local run_w = style.font:get_width(run_lbl) + 14*SCALE
-    self.run_btn_rect = {x=cx + back_w + 8*SCALE, y=cy, w=run_w, h=24*SCALE}
-    renderer.draw_rect(self.run_btn_rect.x, cy, run_w, 24*SCALE, style.background2)
-    renderer.draw_text(style.font, run_lbl, self.run_btn_rect.x + 7*SCALE, cy + 4*SCALE, LC_COLORS.accepted or style.accent)
-
-    local submit_lbl = "[^] Submit"
-    local submit_w = style.font:get_width(submit_lbl) + 14*SCALE
-    self.submit_btn_rect = {x=cx + back_w + run_w + 16*SCALE, y=cy, w=submit_w, h=24*SCALE}
-    renderer.draw_rect(self.submit_btn_rect.x, cy, submit_w, 24*SCALE, style.background2)
-    renderer.draw_text(style.font, submit_lbl, self.submit_btn_rect.x + 7*SCALE, cy + 4*SCALE, LC_COLORS.medium or style.accent)
-
-    local reset_lbl = "[~] Clear"
-    local reset_w = style.font:get_width(reset_lbl) + 14*SCALE
-    self.reset_btn_rect = {x=cx + back_w + run_w + submit_w + 24*SCALE, y=cy, w=reset_w, h=24*SCALE}
-    renderer.draw_rect(self.reset_btn_rect.x, cy, reset_w, 24*SCALE, style.background2)
-    renderer.draw_text(style.font, reset_lbl, self.reset_btn_rect.x + 7*SCALE, cy + 4*SCALE, style.error)
-
-    local trend_lbl = "[ Trends ]"
-    local trend_w = style.font:get_width(trend_lbl) + 14*SCALE
-    local trend_x = cx + back_w + run_w + submit_w + reset_w + 32*SCALE
-    self.trend_btn_rect = {x=trend_x, y=cy, w=trend_w, h=24*SCALE}
-    renderer.draw_rect(trend_x, cy, trend_w, 24*SCALE,
+    self.back_btn_rect   = place_nav("< Back to List", style.accent)
+    self.run_btn_rect    = place_nav("[>] Run", LC_COLORS.accepted or style.accent)
+    self.submit_btn_rect = place_nav("[^] Submit", LC_COLORS.medium or style.accent)
+    self.reset_btn_rect  = place_nav("[~] Clear", style.error)
+    self.trend_btn_rect  = place_nav("[ Trends ]",
+      self.show_trend_panel and style.accent or style.dim,
       self.show_trend_panel and {style.accent[1], style.accent[2], style.accent[3], 80} or style.background2)
-    renderer.draw_text(style.font, trend_lbl, trend_x + 7*SCALE, cy + 4*SCALE,
-      self.show_trend_panel and style.accent or style.dim)
 
     local copy_lbl = "[ Copy Desc ]"
     local copy_w = style.font:get_width(copy_lbl) + 14*SCALE
-    self.copy_btn_rect = {x=cx + cw - copy_w, y=cy, w=copy_w, h=24*SCALE}
-    renderer.draw_rect(self.copy_btn_rect.x, cy, copy_w, 24*SCALE, style.background2)
-    renderer.draw_text(style.font, copy_lbl, self.copy_btn_rect.x + 7*SCALE, cy + 4*SCALE, style.dim)
+    if nav_x + copy_w > cx + cw then
+      self.copy_btn_rect = place_nav(copy_lbl, style.dim)
+    else
+      self.copy_btn_rect = { x = cx + cw - copy_w, y = cy, w = copy_w, h = nav_h }
+      renderer.draw_rect(self.copy_btn_rect.x, self.copy_btn_rect.y, copy_w, nav_h, style.background2)
+      renderer.draw_text(style.font, copy_lbl, self.copy_btn_rect.x + 7*SCALE, self.copy_btn_rect.y + 4*SCALE, style.dim)
+    end
 
     if self.is_blind_mode and self.mock_timer_end then
       local remaining = math.max(0, self.mock_timer_end - os.time())
@@ -5707,7 +5836,7 @@ function LeetCodeView:draw()
     core.pop_clip_rect()
 
     -- cancel hint
-    local hint = "This may take 2-4 minutes. Data is saved incrementally."
+    local hint = "Syncing live OA feeds, LeetCode GraphQL & CDN sources..."
     local hw = style.font:get_width(hint)
     core.push_clip_rect(cx + 10*SCALE, bar_y + bar_h + 30*SCALE, cw - 20*SCALE, style.font:get_height() + 6*SCALE)
     renderer.draw_text(style.font, hint,
@@ -5726,7 +5855,7 @@ function LeetCodeView:draw()
     self.trend_panel_rect = {x=panel_x, y=panel_y, w=panel_w, h=panel_h}
 
     -- backdrop
-    renderer.draw_rect(panel_x, panel_y, panel_w, panel_h, _COLOR_CACHE_7)
+    renderer.draw_rect(panel_x, panel_y, panel_w, panel_h, style.background2 or _COLOR_CACHE_7)
     renderer.draw_rect(panel_x, panel_y, 1*SCALE, panel_h, style.accent)
 
     local px = panel_x + 14*SCALE
@@ -5905,6 +6034,7 @@ end
 function LeetCodeView:set_target_size(axis, value)
   if axis == "x" then
     self.target_size = math.max(400 * SCALE, value)
+    self._manual_resize_target = self.target_size
   end
 end
 
@@ -5920,7 +6050,7 @@ function StudyPlanView:new()
   self.available_plans = {
     { label = "Top Interview 150", slug = "top-interview-150" },
     { label = "LeetCode 75",       slug = "leetcode-75" },
-    { label = "SQL 50",            slug = "sql-50" },
+    { label = "SQL 50",            slug = "top-sql-50" },
     { label = "Top 100 Liked",     slug = "top-100-liked" },
   }
   self.current_plan_idx = 1
@@ -6069,17 +6199,22 @@ function StudyPlanView:on_mouse_pressed(btn, x, y, clicks)
           return true
         end
 
+        lc_view._fetch_seq  = (lc_view._fetch_seq or 0) + 1
+        lc_view._detail_seq = (lc_view._detail_seq or 0) + 1
+        local det_seq       = lc_view._detail_seq
         lc_view.state       = "loading"
         lc_view.loading_msg = "Loading " .. (z.title or z.slug or "problem") .. "..."
-        core.set_active_view(lc_view)
+        focus_lc_view()
         core.redraw = true
 
         api_call({ cmd = "problem_detail", slug = z.slug }, function(resp)
-          if not lc_view then return end
+          if not lc_view or lc_view._detail_seq ~= det_seq then return end
           if resp and resp.ok and resp.data then
-            lc_view.current   = resp.data
-            lc_view.state     = "problem"
-            lc_view.scroll_y  = 0
+            lc_view.current     = resp.data
+            lc_view.state       = "problem"
+            lc_view.scroll_y    = 0
+            lc_view.scroll_to_y = 0
+            focus_lc_view()
           else
             lc_view.state      = "list"
             lc_view.last_error = "[Study Plan] Failed to load: " .. (resp and resp.error or "?")
@@ -6246,7 +6381,8 @@ function StudyPlanView:draw()
   local lx = left_x
   local ly = top_y
 
-  local plan_label = self.available_plans[self.current_plan_idx].label
+  local plan_item = self.available_plans[self.current_plan_idx]
+  local plan_label = (plan_item and plan_item.label) or "Study Plan"
   local dd_text    = "Study Plan: " .. plan_label .. " v"
   local dd_w       = math.min(style.big_font:get_width(dd_text) + 24, left_w)
   local dd_h       = style.big_font:get_height() + 8
@@ -6346,7 +6482,8 @@ function StudyPlanView:draw()
     end
 
     -- Plan name header
-    local plan_name = (self.plan_data.name or self.available_plans[self.current_plan_idx].label)
+    local plan_item = self.available_plans[self.current_plan_idx]
+    local plan_name = (self.plan_data.name or (plan_item and plan_item.label) or "Study Plan")
     renderer.draw_text(style.font, plan_name, right_x, ry, style.text)
     ry = ry + fh + 6
 

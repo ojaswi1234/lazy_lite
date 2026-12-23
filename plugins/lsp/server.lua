@@ -9,6 +9,7 @@
 -- LSP Documentation:
 -- https://microsoft.github.io/language-server-protocol/specifications/specification-3-17
 
+local core = require "core"
 local json = require "plugins.lsp.json"
 local util = require "plugins.lsp.util"
 local diagnostics = require "plugins.lsp.diagnostics"
@@ -555,8 +556,8 @@ function Server:initialize(workspace, editor_name, editor_version)
           coroutine.yield(0.02)
         end -- required by protocol
 
-        -- We wait a few seconds to prevent initialization issues
-        coroutine.yield(3)
+        -- Brief yield after 'initialized' so server is ready without stalling startup by 3s
+        coroutine.yield(0.02)
         server.initialized = true;
         server:send_event_signal("initialized", server, result)
       end
@@ -727,9 +728,9 @@ function Server:process_notifications()
       if request.callback then
         request.callback(self)
       end
-      table.remove(self.notification_list, index)
+      table.remove(self.notification_list, 1)
       self.write_fails = 0
-      return request
+      if index >= 4 then return request end
     else
       self:shutdown_if_needed()
       return
@@ -1082,15 +1083,19 @@ function Server:push_notification(method, options)
   assert(options.params, "please provide the parameters for the notification")
 
   if options.overwrite then
+    local new_uri = options.params and options.params.textDocument and options.params.textDocument.uri
     for _, notification in ipairs(self.notification_list) do
       if notification.method == method and not notification.sending then
-        if self.verbose then
-          self:log("Overwriting notification %s", tostring(method))
+        local old_uri = notification.params and notification.params.textDocument and notification.params.textDocument.uri
+        if not new_uri or not old_uri or new_uri == old_uri then
+          if self.verbose then
+            self:log("Overwriting notification %s", tostring(method))
+          end
+          notification.params = options.params
+          notification.callback = options.callback
+          notification.data = options.data
+          return
         end
-        notification.params = options.params
-        notification.callback = options.callback
-        notification.data = options.data
-        return
       end
     end
   end
@@ -1229,18 +1234,19 @@ function Server:push_raw(name, options)
   assert(options.raw_data, "please provide the raw_data for request")
 
   if options.overwrite then
+    local new_key = options.overwrite_key
     for _, request in ipairs(self.raw_list) do
-      if request.method == name then
-        if not request.sending then
+      if request.method == name and not request.sending then
+        if not new_key or request.overwrite_key == new_key then
           request.raw_data = options.raw_data
           request.callback = options.callback
           request.data = options.data
+          request.overwrite_key = new_key
           if self.verbose then
             self:log("Overwriting raw request %s", tostring(name))
           end
           return
         end
-        break
       end
     end
   end
@@ -1255,6 +1261,7 @@ function Server:push_raw(name, options)
     raw_data = options.raw_data,
     callback = options.callback,
     data = options.data,
+    overwrite_key = options.overwrite_key,
   })
 end
 

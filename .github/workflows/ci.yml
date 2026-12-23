@@ -27,22 +27,52 @@ jobs:
 
       - name: Run install.sh (Unattended)
         run: |
-          chmod +x ./install.sh
+          chmod +x ./install.sh ./uninstall.sh
           ./install.sh -y --skip-lite --skip-agy
 
       - name: Verify installed configuration
         run: |
-          test -d "$HOME/.config/lite-xl/plugins"
-          test -d "$HOME/.config/lite-xl/scripts"
-          test -f "$HOME/.config/lite-xl/init.lua"
-          test -f "$HOME/.config/lite-xl/plugins/lsp_setup.lua"
-          test -f "$HOME/.config/lite-xl/plugins/antigravity_sidebar.lua"
-          test -f "$HOME/.config/lite-xl/plugins/agent_capabilities.lua"
-          test -f "$HOME/.config/lite-xl/plugins/ai_tool_registry.lua"
-          python3 -m py_compile "$HOME/.config/lite-xl/scripts/ai_api_bridge.py"
+          CFG="$HOME/.config/lite-xl"
+          test -d "$CFG/plugins"
+          test -d "$CFG/scripts"
+          for f in \
+            init.lua \
+            core/rootview.lua \
+            plugins/lsp_setup.lua \
+            plugins/antigravity_sidebar.lua \
+            plugins/agent_capabilities.lua \
+            plugins/ai_tool_registry.lua \
+            plugins/sql_studio.lua \
+            plugins/import_autocomplete.lua \
+            plugins/intellisense_ranker.lua \
+            plugins/project_lsp_scanner.lua \
+            plugins/notifications.lua \
+            scripts/ai_api_bridge.py \
+            scripts/sql_studio_bridge.py \
+            scripts/python_plot_hook/sitecustomize.py; do
+            test -f "$CFG/$f" || { echo "Missing: $f"; exit 1; }
+          done
+          python3 -m py_compile "$CFG/scripts/ai_api_bridge.py" "$CFG/scripts/sql_studio_bridge.py" "$CFG/scripts/python_plot_hook/sitecustomize.py"
           python3 -c "from langgraph.checkpoint.sqlite import SqliteSaver; print('SqliteSaver OK')"
-          python3 "$HOME/.config/lite-xl/scripts/ai_api_bridge.py" --get-history | grep -q "return {}"
+          python3 "$CFG/scripts/ai_api_bridge.py" --get-history | grep -q "return {}"
           echo "Linux setup verification passed!"
+
+      - name: Verify idempotency & secret preservation on re-run
+        run: |
+          CFG="$HOME/.config/lite-xl"
+          SIZE_BEFORE=$(wc -c < "$CFG/init.lua")
+          echo '{"mcpServers":{"sentinel":{}}}' > "$CFG/scripts/mcp_config.json"
+          ./install.sh -y --skip-lite --skip-agy --skip-lsp
+          SIZE_AFTER=$(wc -c < "$CFG/init.lua")
+          test "$SIZE_BEFORE" -eq "$SIZE_AFTER" || { echo "init.lua grew: $SIZE_BEFORE -> $SIZE_AFTER"; exit 1; }
+          grep -q "sentinel" "$CFG/scripts/mcp_config.json" || { echo "mcp_config.json was overwritten!"; exit 1; }
+          echo "Idempotency & preservation verified!"
+
+      - name: Test uninstall.sh
+        run: |
+          ./uninstall.sh
+          test ! -f "$HOME/.config/lite-xl/plugins/sql_studio.lua"
+          test ! -d "$HOME/.config/lite-xl/scripts/python_plot_hook"
 
   test-macos:
     name: Test macOS Auto-Setup
@@ -58,12 +88,17 @@ jobs:
 
       - name: Run install.sh (Unattended)
         run: |
-          chmod +x ./install.sh
-          ./install.sh -y --skip-lite --skip-agy
+          chmod +x ./install.sh ./uninstall.sh
+          ./install.sh -y --skip-lite --skip-agy --skip-lsp
 
       - name: Verify installed configuration
         run: |
-          test -d "$HOME/.config/lite-xl/plugins" || test -d "$HOME/Library/Application Support/lite-xl/plugins"
+          CFG="$HOME/.config/lite-xl"
+          [ -d "$HOME/Library/Application Support/lite-xl/plugins" ] && CFG="$HOME/Library/Application Support/lite-xl"
+          for f in init.lua core/rootview.lua plugins/sql_studio.lua scripts/ai_api_bridge.py scripts/sql_studio_bridge.py scripts/python_plot_hook/sitecustomize.py; do
+            test -f "$CFG/$f" || { echo "Missing on macOS: $f"; exit 1; }
+          done
+          python3 -m py_compile "$CFG/scripts/ai_api_bridge.py" "$CFG/scripts/sql_studio_bridge.py"
           echo "macOS setup verification passed!"
 
   test-windows:
@@ -87,14 +122,44 @@ jobs:
         shell: pwsh
         run: |
           $cfg = "$env:USERPROFILE\.config\lite-xl"
-          if (-not (Test-Path "$cfg\plugins") -or -not (Test-Path "$cfg\init.lua")) {
-            throw "Installation check failed!"
-          }
-          foreach ($f in @("plugins\antigravity_sidebar.lua", "plugins\agent_capabilities.lua", "plugins\ai_tool_registry.lua", "scripts\ai_api_bridge.py")) {
+          $required = @(
+            "init.lua",
+            "core\rootview.lua",
+            "plugins\antigravity_sidebar.lua",
+            "plugins\agent_capabilities.lua",
+            "plugins\ai_tool_registry.lua",
+            "plugins\sql_studio.lua",
+            "plugins\import_autocomplete.lua",
+            "plugins\intellisense_ranker.lua",
+            "plugins\project_lsp_scanner.lua",
+            "plugins\notifications.lua",
+            "scripts\ai_api_bridge.py",
+            "scripts\sql_studio_bridge.py",
+            "scripts\python_plot_hook\sitecustomize.py"
+          )
+          foreach ($f in $required) {
             if (-not (Test-Path "$cfg\$f")) { throw "Missing expected file: $f" }
           }
-          python -m py_compile "$cfg\scripts\ai_api_bridge.py"
+          python -m py_compile "$cfg\scripts\ai_api_bridge.py" "$cfg\scripts\sql_studio_bridge.py" "$cfg\scripts\python_plot_hook\sitecustomize.py"
           python -c "from langgraph.checkpoint.sqlite import SqliteSaver; print('SqliteSaver OK')"
           $hist = python "$cfg\scripts\ai_api_bridge.py" --get-history
           if ($hist -notmatch "return \{\}") { throw "Unexpected --get-history output: $hist" }
+
+          # Verify idempotency & config preservation on re-run
+          $sizeBefore = (Get-Item "$cfg\init.lua").Length
+          '{"mcpServers":{"sentinel":{}}}' | Set-Content "$cfg\scripts\mcp_config.json" -Encoding utf8
+          .\install.ps1 -Unattended -SkipLiteXl -SkipAgy -SkipLsp
+          $sizeAfter = (Get-Item "$cfg\init.lua").Length
+          if ($sizeBefore -ne $sizeAfter) { throw "init.lua grew on re-run: $sizeBefore -> $sizeAfter" }
+          if (-not ((Get-Content "$cfg\scripts\mcp_config.json" -Raw) -match "sentinel")) {
+            throw "mcp_config.json was overwritten on re-run!"
+          }
           Write-Host "Windows setup verification passed!"
+
+      - name: Test uninstall.ps1 (Unattended)
+        shell: pwsh
+        run: |
+          .\uninstall.ps1 -Unattended
+          $cfg = "$env:USERPROFILE\.config\lite-xl"
+          if (Test-Path "$cfg\plugins\sql_studio.lua") { throw "sql_studio.lua not removed!" }
+          if (Test-Path "$cfg\scripts\python_plot_hook") { throw "python_plot_hook not removed!" }

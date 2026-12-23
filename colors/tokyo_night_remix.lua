@@ -14,18 +14,28 @@ style.text = c "#C0CAF5" -- Crisp blue-ish white
 style.caret = c "#E0AF68" -- Golden caret
 style.caret_width = 2 * SCALE
 style.accent = c "#7AA2F7" -- Neon blue accent
-style.dim = c "#565F89" -- Muted dim
+style.dim = c "#828DB8" -- Muted dim
 style.divider = c "#0B0C11" -- Deep space borders
 style.selection = c "#2F3554" -- Visible selection
-style.line_number = c "#3A4160"
+style.line_number = c "#5D6894"
 style.line_number2 = c "#C8A6FF" -- Vibrant neon purple active line number
 style.line_highlight = c "#1A1C2A"
 style.scrollbar = c "#2F3554"
 style.scrollbar2 = c "#565F89"
+style.scrollbar_track = c "#0F1016"
+style.nagbar = c "#F7768E"
+style.nagbar_text = c "#0F1016"
+style.nagbar_dim = { common.color "rgba(0, 0, 0, 0.50)" }
+style.drag_overlay = { common.color "rgba(122, 162, 247, 0.14)" }
+style.drag_overlay_tab = c "#7AA2F7"
+style.good = c "#9ECE6A"
+style.warn = c "#E0AF68"
+style.error = c "#F7768E"
+style.modified = c "#7AA2F7"
 
 style.syntax["normal"] = c "#C0CAF5"
 style.syntax["symbol"] = c "#9ABDF5"
-style.syntax["comment"] = c "#6672A1" -- Slightly brighter comments for readability
+style.syntax["comment"] = c "#7884B3" -- Slightly brighter comments for readability
 style.syntax["keyword"] = c "#C8A6FF" -- Super vibrant neon purple
 style.syntax["keyword2"] = c "#BB9AF7" -- Original purple
 style.syntax["number"] = c "#FF9E64" -- Bright neon orange
@@ -46,7 +56,7 @@ style.guide_width = 1
 style.mossy = {
   sidebar_bg       = c "#0F1016",
   sidebar_text     = c "#A9B1D6",
-  sidebar_muted    = c "#565F89",
+  sidebar_muted    = c "#7884B3",
   active_row       = c "#1A1B28",
   active_row_text  = c "#C0CAF5",
   hover_row        = c "#13141C",
@@ -71,3 +81,6 @@ style.mossy = {
 style.tab_bar_background = c "#0F1016"
 style.titlebar_background = c "#0B0C11"
 style.titlebar_text = c "#A9B1D6"
+style.log["INFO"] = { icon = "i", color = style.text }
+style.log["WARN"] = { icon = "!", color = style.warn }
+style.log["ERROR"] = { icon = "!", color = style.error }

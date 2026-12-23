@@ -1103,6 +1103,10 @@ function Widget:on_mouse_left()
 end
 
 function Widget:on_mouse_wheel(y, x)
+  if core.root_view and core.root_view.mouse then
+    self.mouse.x = core.root_view.mouse.x
+    self.mouse.y = core.root_view.mouse.y
+  end
   if
     not self.visible
     or
@@ -1139,6 +1143,9 @@ function Widget:on_mouse_wheel(y, x)
     if keymap.modkeys["shift"] then
       x = y
       y = 0
+    end
+    if (not y or y == 0) and (not x or x == 0) then
+      return false
     end
     if y and y ~= 0 then
       self.scroll.to.y = self.scroll.to.y + y * -config.mouse_wheel_scroll
@@ -1480,7 +1487,7 @@ function Widget.override_rootview()
     return root_view_on_mouse_moved(self, x, y, dx, dy)
   end
 
-  function RootView:on_mouse_wheel(y, x)
+  function RootView:on_mouse_wheel(y, x, ...)
     for i=#floating_widgets, 1, -1 do
       local widget = floating_widgets[i]
       if
@@ -1489,7 +1496,7 @@ function Widget.override_rootview()
         return true
       end
     end
-    return root_view_on_mouse_wheel(self, y, x)
+    return root_view_on_mouse_wheel(self, y, x, ...)
   end
 
   function RootView:on_file_dropped(filename, x, y)

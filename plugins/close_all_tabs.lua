@@ -228,7 +228,7 @@ function RootView:on_mouse_wheel(y_delta, x_delta, ...)
   local node = self.root_node:get_child_overlapping_point(x, y)
   if node and is_editor_node(node) and node:should_show_tabs() then
     local th = get_node_tab_height(node)
-    if y >= node.position.y and y <= node.position.y + th and x >= node.position.x and x <= node.position.x + node.size.x then
+    if y >= node.position.y and y < node.position.y + th and x >= node.position.x and x <= node.position.x + node.size.x then
       local delta = (y_delta and y_delta ~= 0) and y_delta or (x_delta and -x_delta or 0)
       if delta > 0 then
         node:scroll_tabs(1)

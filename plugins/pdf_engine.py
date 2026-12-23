@@ -675,14 +675,48 @@ def search_pdf(pdf_path, query, out_file):
             f.write(f"  error = {escape_lua_string(str(e))}\n")
             f.write("}\n")
 
+def extract_all_text(pdf_path, out_file):
+    try:
+        if not pdfium and not pypdf:
+            raise RuntimeError("Neither pypdfium2 nor pypdf is installed.")
+        
+        full_text = ""
+        
+        if pdfium:
+            pdf = pdfium.PdfDocument(pdf_path)
+            for i in range(len(pdf)):
+                page = pdf[i]
+                text_page = page.get_textpage()
+                page_text = text_page.get_text_range().replace("\r", "")
+                full_text += page_text + "\n\n"
+            pdf.close()
+        elif pypdf:
+            reader = pypdf.PdfReader(pdf_path)
+            for page in reader.pages:
+                page_text = page.extract_text() or ""
+                full_text += page_text + "\n\n"
+        
+        with open(out_file, "w", encoding="utf-8") as f:
+            f.write("return {\n")
+            f.write(f"  text = {escape_lua_string(full_text.strip())},\n")
+            f.write(f"  success = true\n")
+            f.write("}\n")
+    except Exception as e:
+        with open(out_file, "w", encoding="utf-8") as f:
+            f.write("return {\n")
+            f.write(f"  error = {escape_lua_string(str(e))},\n")
+            f.write("  success = false\n")
+            f.write("}\n")
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Usage:")
         print("  python pdf_engine.py info <pdf_file> <out_lua>")
         print("  python pdf_engine.py render <pdf_file> <page_idx> <out_lua> [width] [mode]")
         print("  python pdf_engine.py search <pdf_file> <query> <out_lua>")
+        print("  python pdf_engine.py extract <pdf_file> <out_lua>")
         sys.exit(1)
-        
+
     cmd = sys.argv[1]
     if cmd == "info" and len(sys.argv) >= 4:
         get_pdf_info(sys.argv[2], sys.argv[3])
@@ -695,6 +729,8 @@ if __name__ == "__main__":
         render_page(pdf_file, page_idx, out_lua, width=width, mode=mode)
     elif cmd == "search" and len(sys.argv) >= 5:
         search_pdf(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif cmd == "extract" and len(sys.argv) >= 4:
+        extract_all_text(sys.argv[2], sys.argv[3])
     else:
         print("Invalid arguments:", sys.argv)
         sys.exit(1)

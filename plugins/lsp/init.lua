@@ -43,7 +43,10 @@ local Server = require "plugins.lsp.server"
 local Timer = require "plugins.lsp.timer"
 local SymbolResults = require "plugins.lsp.symbolresults"
 local MessageBox = require "libraries.widget.messagebox"
-local snippets_found, snippets = pcall(require, "plugins.snippets")
+local snippets_found, snippets = false, nil
+if config.plugins.snippets ~= false then
+  snippets_found, snippets = pcall(require, "plugins.snippets")
+end
 
 ---@type lsp.helpdoc
 local HelpDoc = require "plugins.lsp.helpdoc"
@@ -116,7 +119,16 @@ config.plugins.lsp = common.merge({
       description = "Show inline diagnostic messages with lint+.",
       path = "show_diagnostics",
       type = "TOGGLE",
-      default = false
+      default = true,
+      on_apply = function(value)
+        if not diagnostics.lintplus_found then return end
+        if value then
+          diagnostics.lintplus_populate()
+        else
+          diagnostics.lintplus_clear_messages(nil, true)
+        end
+        core.redraw = true
+      end
     },
     {
       label = "Diagnostics Delay",
@@ -439,7 +451,14 @@ local function apply_edit(server, doc, text_edit, is_snippet, update_cursor_posi
 
   doc:insert(line1, col1, text)
   if update_cursor_position then
-    doc:move_to_cursor(nil, #text)
+    local last_nl = text:match(".*\n()")
+    if last_nl then
+      local nl_count = select(2, text:gsub("\n", ""))
+      local tail_len = #text - last_nl + 1
+      doc:set_selection(line1 + nl_count, tail_len + 1, line1 + nl_count, tail_len + 1)
+    else
+      doc:set_selection(line1, col1 + #text, line1, col1 + #text)
+    end
   end
 
   return true
@@ -516,6 +535,30 @@ end
 ---the information of insertion
 ---@param index integer
 ---@param item table
+local function sort_text_edits_desc(edits)
+  local copy = {}
+  for i = 1, #edits do copy[i] = edits[i] end
+  table.sort(copy, function(a, b)
+    local ar = a.range or a.insert or a.replace
+    local br = b.range or b.insert or b.replace
+    local al = (ar and ar.start and ar.start.line) or 0
+    local bl = (br and br.start and br.start.line) or 0
+    if al ~= bl then return al > bl end
+    local ac = (ar and ar.start and ar.start.character) or 0
+    local bc = (br and br.start and br.start.character) or 0
+    return ac > bc
+  end)
+  return copy
+end
+
+local function apply_additional_edits(server, doc, edits)
+  if not doc or not edits or #edits == 0 then return end
+  local ordered = sort_text_edits_desc(edits)
+  for _, edit in ipairs(ordered) do
+    apply_edit(server, doc, edit, false, false)
+  end
+end
+
 local function autocomplete_onselect(index, item)
   local completion = item.data.completion_item
   local dv = get_active_docview()
@@ -561,17 +604,40 @@ local function autocomplete_onselect(index, item)
       snippets.execute {format = 'lsp', template = completion.insertText}
       edit_applied = true
     end
+  elseif dv and completion.additionalTextEdits and #completion.additionalTextEdits > 0 then
+    -- Handle auto-imports (e.g. TSLS/Pyright) that omit textEdit and only provide additionalTextEdits
+    local doc = dv.doc
+    local line2, col2 = doc:get_selection()
+    local line_txt = (doc.lines[line2] or ""):sub(1, math.max(0, col2 - 1))
+    local typed = line_txt:match("([%a_$][%w_$]*)$") or ""
+    local col1 = math.max(1, col2 - #typed)
+    local insert_text = completion.insertText or item.text or completion.label or ""
+    doc:remove(line2, col1, line2, col2)
+    doc:insert(line2, col1, insert_text)
+    doc:set_selection(line2, col1 + #insert_text, line2, col1 + #insert_text)
+    edit_applied = true
   end
   if edit_applied and completion.additionalTextEdits and #completion.additionalTextEdits > 0 then
-    -- TODO: do we need to sort this? Or is it expected to be already sorted?
-    -- TODO: are the edit ranges considered as if the "main" textEdit was applied already?
-
-    -- Apply the edits in reverse order, so that their ranges are not shifted
-    -- around by previous edits
-    for i=#completion.additionalTextEdits,1,-1 do
-      local edit = completion.additionalTextEdits[i]
-      apply_edit(item.data.server, dv.doc, edit, false, false)
-    end
+    apply_additional_edits(item.data.server, dv.doc, completion.additionalTextEdits)
+  elseif dv and item.data and item.data.server and completion.data
+    and item.data.server.capabilities.completionProvider
+    and item.data.server.capabilities.completionProvider.resolveProvider
+    and (
+      (completion.detail and (completion.detail:lower():find("import", 1, true) or completion.detail:match("^%.%.?/")))
+      or (completion.labelDetails and completion.labelDetails.description)
+    )
+  then
+    -- Resolve lazy auto-import edits if user hit Enter/Tab before hover finished
+    local doc_ref = dv.doc
+    local srv = item.data.server
+    srv:push_request('completionItem/resolve', {
+      params = completion,
+      callback = function(server, response)
+        if doc_ref and doc_ref.lsp_open and response.result and response.result.additionalTextEdits and #response.result.additionalTextEdits > 0 then
+          apply_additional_edits(server, doc_ref, response.result.additionalTextEdits)
+        end
+      end
+    })
   end
   return edit_applied
 end
@@ -661,6 +727,9 @@ end
 ---@return table active_servers
 function lsp.get_active_servers(filename, initialized)
   local servers = {}
+  -- Wake the LSP RPC thread immediately so initialize/didOpen don't wait for an idle sleep
+  lsp._needs_fast_poll = true
+
   for name, server in pairs(lsp.servers) do
     if common.match_pattern(filename, server.file_patterns) then
       if lsp.servers_running[name] then
@@ -773,9 +842,21 @@ end
 function lsp.start_server(filename, project_directory)
   if config.plugins.lsp.is_enabled == false then return end
 
+  -- Wake the LSP RPC thread immediately so initialize/didOpen don't wait for an idle sleep
+  lsp._needs_fast_poll = true
+
   for name, server in pairs(lsp.servers) do
     if common.match_pattern(filename, server.file_patterns) then
       if not lsp.servers_running[name] then
+        -- Smart project-level gate: only start LSP servers for languages used in this project
+        if type(lsp.should_start_server) == "function" then
+          local ok_chk, allowed, reason = pcall(lsp.should_start_server, name, filename, project_directory)
+          if ok_chk and allowed == false then
+            core.log_quiet("[LSP]: Skipped '%s' (%s)", name, tostring(reason or "not used in project"))
+            goto continue
+          end
+        end
+
         -- Check if server has exceeded maximum restart attempts
         local restart_info = lsp.server_restart_state[name]
         if restart_info and restart_info.count >= 3 then
@@ -795,7 +876,19 @@ function lsp.start_server(filename, project_directory)
           target_binary = server.command:match('^cmd%.exe%s+/[cC]%s+"?([^"%s]+)') or server.command:match('^"?([^"%s]+)')
         end
 
-        if target_binary and not util.command_exists(target_binary) then
+        if type(target_binary) == "table" then
+          local found_any = false
+          for _, cand in ipairs(target_binary) do
+            if util.command_exists(cand) then found_any = true; break end
+          end
+          if not found_any then
+            if not server._warned_missing then
+              core.log_quiet("[LSP]: '%s' executables not found on system. Server disabled.", name)
+              server._warned_missing = true
+            end
+            goto continue
+          end
+        elseif target_binary and not util.command_exists(target_binary) then
           if not server._warned_missing then
             core.log_quiet("[LSP]: '%s' executable ('%s') not found on system. Server disabled.", name, target_binary)
             server._warned_missing = true
@@ -963,12 +1056,20 @@ function lsp.start_server(filename, project_directory)
           end
         )
 
-        -- Register/unregister diagnostic messages
+        -- Register/unregister diagnostic messages (per-server merge + stale version guard)
         client:add_message_listener(
           "textDocument/publishDiagnostics",
           function(server, params)
             local abs_filename = util.tofilename(params.uri)
             local filename = core.normalize_to_project_dir(abs_filename)
+            local open_doc = util.get_open_doc(abs_filename)
+
+            -- Drop stale diagnostics from an older document version
+            if params.version ~= nil and open_doc and open_doc.lsp_version ~= nil then
+              if params.version < open_doc.lsp_version then
+                return
+              end
+            end
 
             if server.verbose then
               core.log_quiet(
@@ -979,22 +1080,26 @@ function lsp.start_server(filename, project_directory)
             end
 
             if params.diagnostics and #params.diagnostics > 0 then
-              local added = diagnostics.add(filename, params.diagnostics)
+              local added = diagnostics.add(filename, params.diagnostics, server.name)
 
               if
                 added and diagnostics.lintplus_found
                 and
                 config.plugins.lsp.show_diagnostics
                 and
-                util.doc_is_open(abs_filename)
+                open_doc ~= nil
               then
-                -- we delay rendering of diagnostics for 2 seconds to prevent
-                -- the constant reporting of errors while typing.
                 diagnostics.lintplus_populate_delayed(filename)
               end
             else
-              diagnostics.clear(filename)
-              diagnostics.lintplus_clear_messages(filename)
+              local remaining = diagnostics.clear(filename, server.name)
+              if diagnostics.lintplus_found then
+                if remaining > 0 and config.plugins.lsp.show_diagnostics and open_doc ~= nil then
+                  diagnostics.lintplus_populate(filename)
+                elseif remaining == 0 then
+                  diagnostics.lintplus_clear_messages(filename, true)
+                end
+              end
             end
           end
         )
@@ -1054,6 +1159,7 @@ function lsp.stop_servers()
   for name, _ in pairs(lsp.servers) do
     if lsp.servers_running[name] then
        lsp.servers_running[name]:exit()
+       diagnostics.clear_server(name)
        core.log("[LSP] stopped %s", name)
        lsp.servers_running = util.table_remove_key(lsp.servers_running, name)
     end
@@ -1117,13 +1223,15 @@ function lsp.open_document(doc)
           server.exit_timer = nil
         end
         if file_info.size / 1024 <= 50 then
+          local open_ver = math.max(doc.lsp_version or 0, doc.clean_change_id or 1)
+          doc.lsp_version = open_ver
           -- file size is in range so push the notification as usual.
           server:push_notification('textDocument/didOpen', {
             params = {
               textDocument = {
                 uri = util.touri(doc_path),
                 languageId = server:get_language_id(doc),
-                version = doc.clean_change_id,
+                version = open_ver,
                 text = table.concat(doc.lines)
               }
             },
@@ -1290,14 +1398,16 @@ function lsp.update_document(doc, request_completion)
           :gsub("\t", "\\t"):gsub('"', '\\"'):gsub('\b', '\\b')
           :gsub('\f', '\\f')
 
+        local doc_uri = util.touri(core.project_absolute_path(doc.filename))
         server:push_raw("textDocument/didChange", {
           overwrite = true,
+          overwrite_key = doc_uri,
           raw_data = '{\n'
           .. '"jsonrpc": "2.0",\n'
           .. '"method": "textDocument/didChange",\n'
           .. '"params": {\n'
           .. '"textDocument": {\n'
-          .. '"uri": "'..util.touri(core.project_absolute_path(doc.filename))..'",\n'
+          .. '"uri": "'..doc_uri..'",\n'
           .. '"version": '..doc.lsp_version .. "\n"
           .. '},\n'
           .. '"contentChanges": [\n'
@@ -1453,6 +1563,13 @@ function lsp.request_completion(doc, line, col, forced)
             local info = server.get_completion_item_kind(symbol.kind)
 
             local desc = symbol.detail or ""
+            if symbol.labelDetails and symbol.labelDetails.description and symbol.labelDetails.description ~= "" then
+              if desc ~= "" then
+                desc = symbol.labelDetails.description .. " — " .. desc
+              else
+                desc = symbol.labelDetails.description
+              end
+            end
 
             -- TODO: maybe we should give priority to insertText above
             if
@@ -1496,9 +1613,27 @@ function lsp.request_completion(doc, line, col, forced)
             desc = desc:gsub("[%s\n]+$", "")
               :gsub("\n\n\n+", "\n\n")
 
+            local is_deprecated = (symbol.deprecated == true)
+            if not is_deprecated and type(symbol.tags) == "table" then
+              for _, tag in ipairs(symbol.tags) do
+                if tag == 1 then is_deprecated = true; break end
+              end
+            end
+            local is_snippet_item = (symbol.insertTextFormat == Server.insert_text_format.Snippet)
+              or (info == "Snippet")
+            local is_auto_imp = (symbol.additionalTextEdits ~= nil and #symbol.additionalTextEdits > 0)
+              or (type(symbol.detail) == "string" and (symbol.detail:lower():find("auto import", 1, true) ~= nil or symbol.detail:match("^%.%.?/") ~= nil))
+
             symbols.items[label] = {
               info = info,
               desc = desc,
+              preselect = (symbol.preselect == true) or nil,
+              deprecated = is_deprecated or nil,
+              sort_text = symbol.sortText,
+              lsp_rank = symbol_count,
+              is_lsp = true,
+              is_snippet = is_snippet_item or nil,
+              is_auto_import = is_auto_imp or nil,
               data = {
                 server = server, completion_item = symbol
               },
@@ -1787,6 +1922,11 @@ end
 function lsp.request_symbol_rename(doc, line, col, new_name)
   if not doc.lsp_open then return end
 
+  -- Flush any pending edits so the server uses the latest buffer contents
+  if doc.lsp_changes and not util.table_empty(doc.lsp_changes) then
+    lsp.update_document(doc)
+  end
+
   local servers_found = false
   for _, name in pairs(lsp.get_active_servers(doc.filename, true)) do
     servers_found = true
@@ -1862,6 +2002,11 @@ end
 function lsp.request_document_symbols(doc)
   if not doc.lsp_open then return end
 
+  -- Flush any pending edits so the server uses the latest buffer contents
+  if doc.lsp_changes and not util.table_empty(doc.lsp_changes) then
+    lsp.update_document(doc)
+  end
+
   local servers_found = false
   local symbols_retrieved = false
   for _, name in pairs(lsp.get_active_servers(doc.filename, true)) do
@@ -1925,6 +2070,11 @@ end
 function lsp.request_document_format(doc)
   if not doc.lsp_open then return end
 
+  -- Flush any pending edits so the server uses the latest buffer contents
+  if doc.lsp_changes and not util.table_empty(doc.lsp_changes) then
+    lsp.update_document(doc)
+  end
+
   local servers_found = false
   local format_executed = false
   for _, name in pairs(lsp.get_active_servers(doc.filename, true)) do
@@ -1963,14 +2113,8 @@ function lsp.request_document_format(doc)
           if response.error and response.error.message then
             log(server, "Error formatting: " .. response.error.message)
           elseif response.result and #response.result > 0 then
-            -- Apply edits in reverse, as the ranges don't consider
-            -- the intermediate states.
-            -- Consider the TextEdits as already sorted.
-            -- If there are servers that don't sort their TextEdits,
-            -- we'll add sorting code.
-            for i=#response.result,1,-1 do
-              apply_edit(server, doc, response.result[i], false, false)
-            end
+            -- Sort and apply edits in reverse order so earlier ranges never shift later ones
+            apply_additional_edits(server, doc, response.result)
             log(server, "Formatted document")
           else
             log(server, "Formatting not required")
@@ -2148,7 +2292,9 @@ end
 core.add_thread(function()
   while true do
     local servers_running = false
+    local any_initializing = false
     for _,server in pairs(lsp.servers_running) do
+      if not server.initialized then any_initializing = true end
       -- Send raw data to server which is usually big and slow in a
       -- non blocking way by creating a coroutine just for it.
       if #server.raw_list > 0 then
@@ -2168,7 +2314,8 @@ core.add_thread(function()
         end
       end
 
-      if not config.plugins.lsp.more_yielding then
+      if not config.plugins.lsp.more_yielding or not server.initialized then
+        -- Batch notifications/requests/responses on initial handshake so LSP cold-start finishes in fewer frames
         server:process_notifications()
         server:process_requests()
         server:process_responses()
@@ -2189,11 +2336,14 @@ core.add_thread(function()
     end
 
     if servers_running then
-      local wait = 0.03
-      if config.plugins.lsp.more_yielding then wait = 0.05 end
+      local wait = any_initializing and 0.008 or (config.plugins.lsp.more_yielding and 0.025 or 0.016)
+      lsp._needs_fast_poll = false
       coroutine.yield(wait)
+    elseif lsp._needs_fast_poll then
+      lsp._needs_fast_poll = false
+      coroutine.yield(0.008)
     else
-      coroutine.yield(2)
+      coroutine.yield(0.25)
     end
   end
 end)
@@ -2281,8 +2431,9 @@ end
 local function add_change(self, text, line1, col1, line2, col2)
   if not self.lsp_changes then
     self.lsp_changes = {}
-    self.lsp_version = 0
   end
+  -- Strictly monotonic version > didOpen version per LSP spec
+  self.lsp_version = math.max(self.lsp_version or 0, self.clean_change_id or 0) + 1
 
   local change = { range = {}, text = text}
   change.range["start"] = {line = line1-1, character = col1-1}
@@ -2294,13 +2445,6 @@ local function add_change(self, text, line1, col1, line2, col2)
       self.lsp_changes[server] = {}
     end
     table.insert(self.lsp_changes[server], change)
-  end
-
-  -- TODO: this should not be needed but changing documents rapidly causes this
-  if type(self.lsp_version) ~= 'nil' then
-    self.lsp_version = self.lsp_version + 1
-  else
-    self.lsp_version = 1
   end
 end
 

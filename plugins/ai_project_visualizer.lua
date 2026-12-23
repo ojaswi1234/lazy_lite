@@ -10387,7 +10387,7 @@ end
 
 function VisualizerView:draw()
   self.hero_rects = {}
-  self:draw_background(style.background or { 24, 24, 28, 255 })
+  self:draw_background((DiagramRenderer and DiagramRenderer.COLORS and DiagramRenderer.COLORS.bg) or { 30, 30, 34, 255 })
   local x, y, w, h = self:get_content_bounds()
   local tb_h   = DiagramRenderer.TOOLBAR_H or 36
   local st_h   = DiagramRenderer.STATUS_H or 28

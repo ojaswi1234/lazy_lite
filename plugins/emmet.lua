@@ -16,8 +16,16 @@ local config = require "core.config"
 local command = require "core.command"
 local keymap = require "core.keymap"
 local DocView = require "core.docview"
-local autocomplete = pcall(require, "plugins.autocomplete") and require("plugins.autocomplete")
-local snippets = pcall(require, "plugins.snippets") and require("plugins.snippets")
+local autocomplete = nil
+if config.plugins.autocomplete ~= false then
+  local ok_ac, ac_mod = pcall(require, "plugins.autocomplete")
+  if ok_ac then autocomplete = ac_mod end
+end
+local snippets = nil
+if config.plugins.snippets ~= false then
+  local ok_sn, sn_mod = pcall(require, "plugins.snippets")
+  if ok_sn then snippets = sn_mod end
+end
 
 local emmet = {}
 

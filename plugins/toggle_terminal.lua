@@ -249,6 +249,303 @@ local node_built = false
 local SENTINEL_BASE = "__LITEXL_DONE_"
 local function make_sentinel(n) return SENTINEL_BASE .. tostring(n) .. "__" end
 
+-- ── Cross-Platform Python Virtualenv & ML Plot Helpers ──────────────────────
+local _VENV_CANDIDATES = {
+  ".venv", "venv", "env", ".env", "myenv", ".virtualenv", "virtualenv"
+}
+local _PLOT_SESS_SEQ = 0
+
+local function get_plot_hook_dir()
+  return USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "python_plot_hook"
+end
+
+local function ensure_dir_recursive(dir_path)
+  if not dir_path or dir_path == "" then return end
+  if common.mkdirp then
+    pcall(common.mkdirp, dir_path)
+  else
+    pcall(system.mkdir, dir_path)
+  end
+end
+
+local function get_session_plots_dir()
+  _PLOT_SESS_SEQ = _PLOT_SESS_SEQ + 1
+  local d = USERDIR .. PATHSEP .. "tempfiles" .. PATHSEP .. "term_plots" .. PATHSEP .. "sess_" .. tostring(math.floor(system.get_time() * 1000)) .. "_" .. tostring(_PLOT_SESS_SEQ)
+  ensure_dir_recursive(d)
+  return d
+end
+
+local function get_shell_family(shell_opts)
+  if not shell_opts then return PLATFORM == "Windows" and "powershell" or "bash" end
+  if shell_opts.is_port_manager then return "port_manager" end
+  local name = (shell_opts.name or ""):lower()
+  local exe  = (shell_opts.cmd and shell_opts.cmd[1] or ""):lower()
+  if exe:find("powershell", 1, true) or exe:find("pwsh", 1, true) or name:find("powershell", 1, true) then
+    return "powershell"
+  elseif exe:find("cmd.exe", 1, true) or name:find("command prompt", 1, true) then
+    return "cmd"
+  elseif name:find("git bash", 1, true) or (exe:find("git", 1, true) and exe:find("bash", 1, true)) then
+    return "gitbash"
+  elseif exe:find("wsl", 1, true) or name:find("wsl", 1, true) then
+    return "wsl"
+  elseif exe:find("zsh", 1, true) or name:find("zsh", 1, true) then
+    return "zsh"
+  elseif exe:find("bash", 1, true) or name:find("bash", 1, true) then
+    return "bash"
+  elseif exe:find("sh", 1, true) or name == "sh" then
+    return "sh"
+  end
+  return (PLATFORM == "Windows") and "powershell" or "bash"
+end
+
+local function to_posix_path(p, for_wsl)
+  if not p or p == "" then return "" end
+  local drive, rest = p:match("^([%a]):[/\\](.*)$")
+  if drive then
+    local dl = drive:lower()
+    local clean_rest = rest:gsub("\\", "/")
+    if for_wsl then
+      return "/mnt/" .. dl .. "/" .. clean_rest
+    else
+      return "/" .. dl .. "/" .. clean_rest
+    end
+  end
+  return p:gsub("\\", "/")
+end
+
+local function probe_venv_dir(venv_dir, shell_family)
+  if not venv_dir or venv_dir == "" then return nil end
+  local dinfo = system.get_file_info(venv_dir)
+  if not dinfo or dinfo.type ~= "dir" then return nil end
+
+  local is_posix_shell = (shell_family == "bash" or shell_family == "zsh" or shell_family == "sh" or shell_family == "wsl")
+  local sep = "/"
+
+  -- Windows native scripts layout: Scripts/Activate.ps1, Scripts/activate.bat, Scripts/activate
+  local win_ps1 = venv_dir .. PATHSEP .. "Scripts" .. PATHSEP .. "Activate.ps1"
+  local win_bat = venv_dir .. PATHSEP .. "Scripts" .. PATHSEP .. "activate.bat"
+  local win_sh  = venv_dir .. PATHSEP .. "Scripts" .. PATHSEP .. "activate"
+  local win_py  = venv_dir .. PATHSEP .. "Scripts" .. PATHSEP .. "python.exe"
+
+  -- Unix / macOS / WSL layout: bin/activate, bin/python(3)
+  local unix_act = venv_dir .. PATHSEP .. "bin" .. PATHSEP .. "activate"
+  local unix_py  = venv_dir .. PATHSEP .. "bin" .. PATHSEP .. "python"
+  local unix_py3 = venv_dir .. PATHSEP .. "bin" .. PATHSEP .. "python3"
+  local has_cfg  = system.get_file_info(venv_dir .. PATHSEP .. "pyvenv.cfg") ~= nil
+
+  if shell_family == "wsl" or (PLATFORM ~= "Windows" and is_posix_shell) then
+    if system.get_file_info(unix_act) and (has_cfg or system.get_file_info(unix_py) or system.get_file_info(unix_py3)) then
+      return {
+        name = venv_dir:match("([^/\\]+)$") or "venv",
+        path = venv_dir,
+        activate = unix_act,
+        kind = "posix",
+      }
+    end
+    return nil
+  end
+
+  if PLATFORM == "Windows" then
+    if shell_family == "powershell" and system.get_file_info(win_ps1) and (has_cfg or system.get_file_info(win_py)) then
+      return { name = venv_dir:match("([^/\\]+)$") or "venv", path = venv_dir, activate = win_ps1, kind = "ps1" }
+    elseif shell_family == "cmd" and system.get_file_info(win_bat) and (has_cfg or system.get_file_info(win_py)) then
+      return { name = venv_dir:match("([^/\\]+)$") or "venv", path = venv_dir, activate = win_bat, kind = "bat" }
+    elseif shell_family == "gitbash" and system.get_file_info(win_sh) and (has_cfg or system.get_file_info(win_py)) then
+      return { name = venv_dir:match("([^/\\]+)$") or "venv", path = venv_dir, activate = win_sh, kind = "posix" }
+    elseif system.get_file_info(win_ps1) and system.get_file_info(win_py) then
+      return { name = venv_dir:match("([^/\\]+)$") or "venv", path = venv_dir, activate = win_ps1, kind = "ps1" }
+    elseif system.get_file_info(win_bat) and system.get_file_info(win_py) then
+      return { name = venv_dir:match("([^/\\]+)$") or "venv", path = venv_dir, activate = win_bat, kind = "bat" }
+    end
+  elseif system.get_file_info(unix_act) and (has_cfg or system.get_file_info(unix_py) or system.get_file_info(unix_py3)) then
+    return { name = venv_dir:match("([^/\\]+)$") or "venv", path = venv_dir, activate = unix_act, kind = "posix" }
+  end
+  return nil
+end
+
+local function detect_python_venv(base_dir, shell_family)
+  -- 0. Honor VS Code / project python.defaultInterpreterPath if configured
+  if core.vscode_python_interpreter and core.vscode_python_interpreter ~= "" then
+    local interp = core.vscode_python_interpreter:gsub("/", PATHSEP):gsub("[/\\]+$", "")
+    local venv_cand = interp:match("^(.+)[/\\][Ss]cripts[/\\]python[^/\\]*$")
+                   or interp:match("^(.+)[/\\]bin[/\\]python[^/\\]*$")
+    if venv_cand then
+      local res = probe_venv_dir(venv_cand, shell_family)
+      if res then return res end
+    end
+  end
+
+  local dir = (base_dir and base_dir ~= "") and base_dir or core.project_dir
+  if not dir or dir == "" then return nil end
+  dir = dir:gsub("[/\\]+$", "")
+
+  -- 1. Check standard priority names first
+  local seen = {}
+  for _, name in ipairs(_VENV_CANDIDATES) do
+    seen[name] = true
+    local res = probe_venv_dir(dir .. PATHSEP .. name, shell_family)
+    if res then return res end
+  end
+
+  -- 2. Scan direct subdirectories containing pyvenv.cfg (catches custom venv names)
+  local entries = system.list_dir(dir)
+  if entries then
+    table.sort(entries)
+    for _, entry in ipairs(entries) do
+      if not seen[entry] and entry ~= ".git" and entry ~= "node_modules" and entry ~= "__pycache__" then
+        local sub = dir .. PATHSEP .. entry
+        if system.get_file_info(sub .. PATHSEP .. "pyvenv.cfg") then
+          local res = probe_venv_dir(sub, shell_family)
+          if res then return res end
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function build_shell_init_cmd(shell_family, venv_info, hook_dir, plots_dir, with_clear, extra_env)
+  local ws_env = extra_env or core.vscode_terminal_env
+  if shell_family == "powershell" then
+    local parts = {}
+    table.insert(parts, "$PSDefaultParameterValues['Out-File:Encoding']='utf8'")
+    table.insert(parts, "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8")
+    table.insert(parts, "$OutputEncoding=[System.Text.Encoding]::UTF8")
+    local p_dir = (plots_dir or ""):gsub("'", "''")
+    local h_dir = (hook_dir or ""):gsub("'", "''")
+    if p_dir ~= "" then
+      table.insert(parts, "$env:LITE_TERM_PLOTS_DIR='" .. p_dir .. "'")
+      table.insert(parts, "$env:MPLBACKEND='Agg'")
+    end
+    if h_dir ~= "" then
+      table.insert(parts, "$env:PYTHONPATH=('" .. h_dir .. "'+$(if($env:PYTHONPATH){';'+$env:PYTHONPATH}else{''}))")
+    end
+    if type(ws_env) == "table" then
+      for k, v in pairs(ws_env) do
+        if type(k) == "string" and k:match("^[%a_][%w_]*$") and v ~= nil then
+          table.insert(parts, "$env:" .. k .. "='" .. tostring(v):gsub("'", "''") .. "'")
+        end
+      end
+    end
+    if venv_info and venv_info.activate then
+      local act = venv_info.activate:gsub("'", "''")
+      table.insert(parts, "Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue")
+      table.insert(parts, "& '" .. act .. "'")
+    end
+    -- Emit OSC 133;D;$code on each prompt return so long command completion triggers editor notifications
+    table.insert(parts, "function global:__lxl_wrap_prompt { if ($global:__lxl_ps_wrapped_fn -eq $function:prompt) { return }; $global:__lxl_op=$function:prompt; function global:prompt { $ok=$?; $ec=$LASTEXITCODE; $c=if(-not $ok){if($ec -and $ec -ne 0){$ec}else{1}}else{0}; [Console]::Write([char]27+']133;D;'+$c+[char]7); if($global:__lxl_op){& $global:__lxl_op}else{'PS> '} }; $global:__lxl_ps_wrapped_fn=$function:prompt }; __lxl_wrap_prompt")
+    if with_clear then
+      table.insert(parts, "Clear-Host")
+    end
+    return table.concat(parts, "; ")
+  elseif shell_family == "cmd" then
+    local parts = {}
+    if plots_dir and plots_dir ~= "" then
+      table.insert(parts, 'set "LITE_TERM_PLOTS_DIR=' .. plots_dir:gsub("/", "\\") .. '"')
+      table.insert(parts, 'set "MPLBACKEND=Agg"')
+    end
+    if hook_dir and hook_dir ~= "" then
+      local h = hook_dir:gsub("/", "\\")
+      table.insert(parts, '(if defined PYTHONPATH (set "PYTHONPATH=' .. h .. ';%PYTHONPATH%") else (set "PYTHONPATH=' .. h .. '"))')
+    end
+    if type(ws_env) == "table" then
+      for k, v in pairs(ws_env) do
+        if type(k) == "string" and k:match("^[%a_][%w_]*$") and v ~= nil then
+          table.insert(parts, 'set "' .. k .. '=' .. tostring(v):gsub('"', '') .. '"')
+        end
+      end
+    end
+    if venv_info and venv_info.activate then
+      table.insert(parts, 'call "' .. venv_info.activate:gsub("/", "\\") .. '"')
+    end
+    if with_clear then
+      table.insert(parts, "cls")
+    end
+    return table.concat(parts, " & ")
+  else
+    local is_wsl = (shell_family == "wsl")
+    local src_kw = (shell_family == "sh") and "." or "source"
+    local parts = {}
+    if plots_dir and plots_dir ~= "" then
+      local p = to_posix_path(plots_dir, is_wsl):gsub("'", "'\\''")
+      table.insert(parts, "export LITE_TERM_PLOTS_DIR='" .. p .. "' MPLBACKEND='Agg'")
+    end
+    if hook_dir and hook_dir ~= "" then
+      local h = to_posix_path(hook_dir, is_wsl):gsub("'", "'\\''")
+      table.insert(parts, "export PYTHONPATH='" .. h .. "'\"${PYTHONPATH:+:$PYTHONPATH}\"")
+    end
+    if type(ws_env) == "table" then
+      for k, v in pairs(ws_env) do
+        if type(k) == "string" and k:match("^[%a_][%w_]*$") and v ~= nil then
+          table.insert(parts, "export " .. k .. "='" .. tostring(v):gsub("'", "'\\''") .. "'")
+        end
+      end
+    end
+    if venv_info and venv_info.activate then
+      local a = to_posix_path(venv_info.activate, is_wsl):gsub("'", "'\\''")
+      table.insert(parts, src_kw .. " '" .. a .. "'")
+    end
+    if shell_family ~= "sh" then
+      table.insert(parts, [[__lxl_done() { local r=$?; printf '\033]133;D;%d\007' "$r"; }; PROMPT_COMMAND="__lxl_done${PROMPT_COMMAND:+;$PROMPT_COMMAND}"]])
+    end
+    if with_clear then
+      table.insert(parts, "clear")
+    end
+    return table.concat(parts, " && ")
+  end
+end
+
+local function build_venv_activate_cmd(shell_family, venv_info)
+  if not venv_info or not venv_info.activate then return nil end
+  if shell_family == "powershell" then
+    local act = venv_info.activate:gsub("'", "''")
+    return "Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue; & '" .. act .. "'; if (Get-Command __lxl_wrap_prompt -ErrorAction SilentlyContinue) { __lxl_wrap_prompt }"
+  elseif shell_family == "cmd" then
+    return 'call "' .. venv_info.activate:gsub("/", "\\") .. '"'
+  else
+    local is_wsl = (shell_family == "wsl")
+    local src_kw = (shell_family == "sh") and "." or "source"
+    local a = to_posix_path(venv_info.activate, is_wsl):gsub("'", "'\\''")
+    return src_kw .. " '" .. a .. "'"
+  end
+end
+
+local function is_venv_create_cmd(cmd_str)
+  if not cmd_str or cmd_str == "" then return false end
+  local lc = cmd_str:lower()
+  return (lc:find("venv", 1, true) ~= nil and (lc:find("-m%s+venv") ~= nil or lc:find("uv%s+venv") ~= nil or lc:find("virtualenv") ~= nil))
+end
+
+local function parse_plot_meta(meta_path)
+  local f = io.open(meta_path, "r")
+  if not f then return nil end
+  local raw = f:read("*a")
+  f:close()
+  if not raw or raw == "" then return nil end
+  local title = raw:match('"title"%s*:%s*"([^"]*)"')
+  local png   = raw:match('"png"%s*:%s*"([^"]*)"')
+  local rects = raw:match('"rects"%s*:%s*"([^"]*)"')
+  if png then png = png:gsub("\\\\", "\\") end
+  if rects then rects = rects:gsub("\\\\", "\\") end
+  return { title = title or "Plot", png = png, rects = rects }
+end
+
+local function resolve_python_for_fallback()
+  if PLATFORM == "Windows" then
+    for _, p in ipairs({
+      "C:\\Python314\\python.exe",
+      "C:\\Python313\\python.exe",
+      "C:\\Python312\\python.exe",
+      "C:\\Python311\\python.exe",
+      "C:\\Python310\\python.exe",
+    }) do
+      if system.get_file_info(p) then return p end
+    end
+    return "python"
+  end
+  return "python3"
+end
+
 function TermView:new()
   TermView.super.new(self)
   self.visible      = false  -- start hidden; first terminal:toggle flips it to true
@@ -263,12 +560,189 @@ function TermView:new()
   self.is_fullscreen = false
   self.dragging_selection = false
   self.hovered_btn_name = nil
-  self:add_session(shells[1])
+  self.plots = {}
+  self.active_plot_idx = 0
+  self.show_plot_drawer = false
+  self.auto_open_plots = true
+  self.plot_zoom = 1.0
+  self.plot_btns = {}
+  self.venv_btn_rect = nil
+  self._seen_plot_stems = {}
+  self._last_plot_scan = 0
+  self._pending_first_shell = shells[1]
   table.insert(TermView.instances, self)
+  if TermView._ensure_bg_poller then
+    TermView._ensure_bg_poller()
+  end
 end
 
 function TermView:state()
   return self.sessions[self.active_idx]
+end
+
+local function is_ignored_notif_cmd(cmd, exit_code)
+  if not cmd then return true end
+  local trimmed = cmd:match("^%s*(.-)%s*$"):lower()
+  if trimmed == "" then return true end
+  local first = trimmed:match("^(%S+)")
+  if first == "clear" or first == "cls" or first == "clear-host" or first == "exit" then
+    return true
+  end
+  local is_fail = (exit_code ~= nil and exit_code ~= 0)
+  if not is_fail and (first == "pwd" or first == "ls" or first == "dir") then
+    return true
+  end
+  return false
+end
+
+local function read_term_row_trimmed(s, row_idx)
+  if not s or not s.term or not s.term.grid or not row_idx or row_idx < 1 then return "" end
+  local row = s.term.grid[row_idx]
+  if not row then return "" end
+  local chars = {}
+  for x = 1, s.term.cols do
+    local c = row[x]
+    if c and c.char then chars[#chars + 1] = c.char end
+  end
+  return table.concat(chars):match("^%s*(.-)%s*$") or ""
+end
+
+local function read_term_abs_line_trimmed(s, abs_idx)
+  if not s or not s.term or not abs_idx or abs_idx < 1 then return "" end
+  local sb_len = s.term.scrollback and #s.term.scrollback or 0
+  if abs_idx <= sb_len then
+    local row = s.term.scrollback[abs_idx]
+    if not row then return "" end
+    local chars = {}
+    for x = 1, math.min(#row, s.term.cols or #row) do
+      local c = row[x]
+      if c and c.char then chars[#chars + 1] = c.char end
+    end
+    return table.concat(chars):match("^%s*(.-)%s*$") or ""
+  end
+  return read_term_row_trimmed(s, abs_idx - sb_len)
+end
+
+local function scan_term_output_for_error(s)
+  if not s or not s.term then return false, nil end
+  local sb_len = s.term.scrollback and #s.term.scrollback or 0
+  local total_abs = sb_len + (s.term.cursor_y or 1)
+  local start_abs = math.max(1, (s._cmd_start_abs_line or math.max(1, total_abs - 30)) + 1)
+  if start_abs > total_abs then start_abs = math.max(1, total_abs - 12) end
+  local first_err = nil
+  for idx = start_abs, math.min(total_abs, start_abs + 120) do
+    local line = read_term_abs_line_trimmed(s, idx)
+    if line ~= "" then
+      local low = line:lower()
+      if low:find("is not recognized as", 1, true)
+         or low:find("commandnotfoundexception", 1, true)
+         or low:find("objectnotfound", 1, true)
+         or low:find("traceback (most recent call last)", 1, true)
+         or low:find("cannot find the path", 1, true)
+         or low:find("cannot find the file", 1, true)
+         or low:find("no such file or directory", 1, true)
+         or low:find("access is denied", 1, true)
+         or low:find("permission denied", 1, true)
+         or low:find("npm err!", 1, true)
+         or low:find("fullyqualifiederrorid", 1, true)
+         or low:find("parsererror", 1, true)
+         or low:match("^syntaxerror:")
+         or low:match("^fatal:")
+         or low:match("^error:")
+         or low:match("exited with code%s+[1-9]")
+         or low:match("exit code%s+[1-9]")
+         or low:match("%f[%a]failed%f[%A]") then
+        first_err = line
+        return true, first_err
+      end
+    end
+  end
+  return false, nil
+end
+
+local function trim_term_prompt_line(s)
+  if not s or not s.term or not s.term.grid or not s.term.cursor_y then return "" end
+  local cur = read_term_row_trimmed(s, s.term.cursor_y)
+  if cur ~= "" then return cur end
+  local prev = read_term_row_trimmed(s, s.term.cursor_y - 1)
+  if prev ~= "" then return prev end
+  return read_term_row_trimmed(s, s.term.cursor_y - 2)
+end
+
+local function looks_like_shell_prompt(line_txt)
+  if not line_txt or line_txt == "" then return false end
+  if line_txt:match("<[^>]*>$") then return false end
+  if line_txt:match("^PS%s+.+>$") then return true end
+  if line_txt:match("^%([^%)]+%)%s+PS%s+.+>$") then return true end
+  if line_txt:match("^%[[^%]]+%]%s+PS%s+.+>$") then return true end
+  if line_txt:match("^[A-Za-z]:\\.*>$") then return true end
+  if line_txt:match("^%([^%)]+%)%s+[A-Za-z]:\\.*>$") then return true end
+  if line_txt:match("^[%w%._@:%-%~/%\\()%[%]]+[%$#>%%]$") then return true end
+  return false
+end
+
+function TermView:_begin_tracked_cmd(s, cmd_str)
+  if not s or not cmd_str then return end
+  local trimmed = cmd_str:match("^%s*(.-)%s*$") or ""
+  if trimmed == "" then return end
+  local first = trimmed:lower():match("^(%S+)")
+  if first ~= "ls" and first ~= "dir" and first ~= "pwd" and is_ignored_notif_cmd(trimmed, nil) then
+    return
+  end
+  s.active_cmd = trimmed
+  s.cmd_started_at = system.get_time()
+  s.last_output_time = s.cmd_started_at
+  local sb_len = (s.term and s.term.scrollback and #s.term.scrollback) or 0
+  local cy = (s.term and s.term.cursor_y) or 1
+  s._cmd_start_abs_line = sb_len + cy
+end
+
+function TermView:_notify_cmd_done(sess, exit_code, err_hint)
+  if not sess or not sess.active_cmd or not sess.cmd_started_at then return end
+  local cmd = sess.active_cmd
+  local started = sess.cmd_started_at
+  sess.active_cmd = nil
+  sess.cmd_started_at = nil
+  if is_ignored_notif_cmd(cmd, exit_code) then return end
+  local elapsed = system.get_time() - started
+  if not core.notify_task_complete then return end
+
+  local ok = (exit_code == nil or exit_code == 0)
+  local short_cmd = (#cmd > 64) and (cmd:sub(1, 61) .. "...") or cmd
+  local msg = short_cmd
+  if not ok then
+    local _, detected_err = scan_term_output_for_error(sess)
+    local hint = err_hint or detected_err
+    if hint and hint ~= "" then
+      if #hint > 90 then hint = hint:sub(1, 87) .. "..." end
+      msg = short_cmd .. " — " .. hint
+    end
+  end
+  local term_ref = self
+  core.notify_task_complete({
+    title = ok and "Terminal Command Finished" or string.format("Command Failed (Code %s)", tostring(exit_code)),
+    message = msg,
+    kind = ok and "success" or "error",
+    is_failure = not ok,
+    force = not ok,
+    source = (sess.shell and sess.shell.name) or "Terminal",
+    category = "terminal",
+    elapsed = elapsed,
+    action = {
+      label = "Focus Terminal",
+      callback = function()
+        local attached = core.root_view and core.root_view.root_node and core.root_view.root_node:get_node_for_view(term_ref)
+        if not attached or not term_ref.visible then
+          if term_ref == instance then
+            command.perform("terminal:focus")
+          else
+            term_ref.visible = true
+          end
+        end
+        core.set_active_view(term_ref)
+      end,
+    },
+  })
 end
 
 function TermView:add_session(shell_opts)
@@ -281,6 +755,9 @@ function TermView:add_session(shell_opts)
       shell_opts = shells[1]
     end
   end
+  local sess_cwd = core.project_dir
+  local shell_fam = get_shell_family(shell_opts)
+  local detected_venv = (not shell_opts.is_port_manager) and detect_python_venv(sess_cwd, shell_fam) or nil
   local s = {
     lines = {},
     input = "",
@@ -296,8 +773,15 @@ function TermView:add_session(shell_opts)
     history_idx = 1,
     selection = nil,
     scroll_to_bottom = true,
-      shell = shell_opts,
-      start_time = system.get_time(),
+    shell = shell_opts,
+    shell_family = shell_fam,
+    cwd = sess_cwd,
+    venv = detected_venv,
+    venv_name = detected_venv and detected_venv.name or nil,
+    venv_activated = false,
+    env_initialized = false,
+    plots_dir = (not shell_opts.is_port_manager) and get_session_plots_dir() or nil,
+    start_time = system.get_time(),
   }
   table.insert(self.sessions, s)
   self.active_idx = #self.sessions
@@ -329,6 +813,21 @@ function TermView:add_session(shell_opts)
     init_rows = math.max(10, init_rows)
     
     s.term = require("plugins.toggle_terminal.vt100_parser").new(init_cols, init_rows)
+    s.term.on_osc = function(payload)
+      if type(payload) ~= "string" then return end
+      local ec = payload:match("^133;D;?(%-?%d*)")
+      if ec ~= nil then
+        s.osc_seen = true
+        if s.active_cmd then
+          local code_num = tonumber(ec)
+          local age = s.cmd_started_at and (system.get_time() - s.cmd_started_at) or 0
+          -- Always report failures immediately regardless of duration; only skip 0-code bounce inside first 50ms
+          if (code_num ~= nil and code_num ~= 0) or age >= 0.05 then
+            self:_notify_cmd_done(s, code_num)
+          end
+        end
+      end
+    end
     local exe_path = USERDIR .. "/plugins/toggle_terminal/lite-pty/lite-pty.exe"
     if not system.get_file_info(exe_path) then
       exe_path = USERDIR .. "/plugins/toggle_terminal/lite-pty/lite-pty"
@@ -523,7 +1022,10 @@ end
 -- Called by the node system when the user drags the resize divider
 function TermView:set_target_size(axis, value)
   if axis == "y" then
-    if self.is_fullscreen then self.is_fullscreen = false end
+    if self.is_fullscreen then
+      self.is_fullscreen = false
+      self._was_fullscreen = false
+    end
     if not self.visible and value > 10 * SCALE then self.visible = true end
     local max_h = core.root_view.root_node.size.y
     local node = core.root_view.root_node:get_node_for_view(self)
@@ -532,6 +1034,12 @@ function TermView:set_target_size(axis, value)
       if parent then max_h = parent.size.y - style.divider_size end
     end
     self.target_size = math.min(max_h, math.max(config.terminal.min_height * SCALE, value))
+    -- Cancel any toggle tween so manual divider drags stay 1:1 with the cursor
+    self._toggle_anim = nil
+    self._anim_target = self.visible and self.target_size or 0
+    if self.visible then
+      self.size.y = self.target_size
+    end
     return true
   end
 end
@@ -648,9 +1156,17 @@ function TermView:_ensure_persistent_proc(s)
 end
 
 function TermView:run(cmd_str)
+  if self._pending_first_shell and #self.sessions == 0 then
+    local pshell = self._pending_first_shell
+    self._pending_first_shell = nil
+    self:add_session(pshell)
+    self.split_indices = { 1 }
+    self.active_idx = 1
+  end
   local s = self:state()
   if not s then return end
   self:_push("cmd", cmd_str)
+  self:_begin_tracked_cmd(s, cmd_str)
   if s.proc and s.proc:running() then
     pcall(function() s.proc:write(cmd_str .. "\n") end)
     return
@@ -681,11 +1197,66 @@ function TermView:update()
       dest = core.root_view.root_node.size.y
     end
   end
-  if math.abs(self.size.y - dest) > 0.5 then
-    self:move_towards(self.size, "y", dest)
+
+  local now = system.get_time()
+  local cur_fs = self.is_fullscreen and true or false
+  local fs_changed = (self._was_fullscreen ~= nil) and (self._was_fullscreen ~= cur_fs)
+  self._was_fullscreen = cur_fs
+
+  if self._anim_target ~= dest then
+    local dist = math.abs(dest - self.size.y)
+    -- Snap window-resize adjustments while fullscreen stays active; tween toggles & fullscreen transitions
+    if self.is_fullscreen and self.visible and not fs_changed and not self._toggle_anim and self._anim_target ~= nil then
+      self.size.y = dest
+      self._anim_target = dest
+    elseif dist > 0.5 then
+      local ref_h = math.max(1, self.target_size)
+      local dur = math.max(0.09, math.min(0.16, 0.16 * (dist / ref_h)))
+      self._toggle_anim = {
+        from = self.size.y,
+        dest = dest,
+        -- Advance start_time by one frame so movement begins immediately on frame 1
+        start_time = now - (1 / math.max(30, config.fps or 60)),
+        duration = dur,
+      }
+      self._anim_target = dest
+      core.redraw = true
+    else
+      self.size.y = dest
+      self._toggle_anim = nil
+      self._anim_target = dest
+    end
+  end
+
+  if self._toggle_anim then
+    local anim = self._toggle_anim
+    local t = (now - anim.start_time) / math.max(0.001, anim.duration)
+    if t >= 1 then
+      self.size.y = anim.dest
+      self._toggle_anim = nil
+    else
+      -- Wall-clock easeOutCubic eliminates framerate-dependent speed jumps and long tail crawl
+      local inv = 1 - t
+      local ease = 1 - (inv * inv * inv)
+      self.size.y = anim.from + (anim.dest - anim.from) * ease
+    end
+    core.redraw = true
+  elseif math.abs(self.size.y - dest) > 0.5 then
+    self.size.y = dest
     core.redraw = true
   else
     self.size.y = dest
+  end
+  local is_animating = self._toggle_anim ~= nil
+
+  -- Spawn initial shell only after the slide-open animation finishes so Frame 1-10 stay 60fps
+  if not is_animating and self.visible and self._pending_first_shell and #self.sessions == 0 then
+    local pshell = self._pending_first_shell
+    self._pending_first_shell = nil
+    self:add_session(pshell)
+    self.split_indices = { 1 }
+    self.active_idx = 1
+    core.redraw = true
   end
   
   if self.dragging_selection then
@@ -719,59 +1290,133 @@ function TermView:update()
     end
   end
   
-  local right_w = 0
-  if self.show_sidebar ~= false then
-    local max_w = 100 * SCALE
-    local num_terms = 0
-    for i, sess in ipairs(self.sessions) do 
-      if not sess.shell.is_port_manager then 
-        num_terms = num_terms + 1 
-        local title_w = style.font:get_width("├─ " .. (sess.shell.name or ("Term " .. i))) + 30 * SCALE
-        if title_w > max_w then max_w = title_w end
-      end 
+  local max_cols, max_rows
+  if self.visible and self.size.x > 0 then
+    local right_w = 0
+    if self.show_sidebar ~= false then
+      local max_w = 100 * SCALE
+      local num_terms = 0
+      for i, sess in ipairs(self.sessions) do
+        if not sess.shell.is_port_manager then
+          num_terms = num_terms + 1
+          local title_w = style.font:get_width("├─ " .. (sess.shell.name or ("Term " .. i))) + 30 * SCALE
+          if title_w > max_w then max_w = title_w end
+        end
+      end
+      if num_terms > 1 then right_w = max_w end
     end
-    if num_terms > 1 then right_w = max_w end
+    local available_w = self.size.x - right_w
+    local col_w = math.floor(available_w / math.max(1, #self.split_indices))
+    local char_w = style.code_font:get_width("W")
+    max_cols = math.floor((col_w - 20 * SCALE) / char_w)
+    max_cols = math.max(40, max_cols)
+
+    local lh = style.code_font:get_height() + 2 * SCALE
+    local out_h = self.target_size - 31 * SCALE
+    max_rows = math.floor((out_h - 10 * SCALE) / lh)
+    max_rows = math.max(10, max_rows)
   end
-  local available_w = self.size.x - right_w
-  local col_w = math.floor(available_w / math.max(1, #self.split_indices))
-  local char_w = style.code_font:get_width("W")
-  local max_cols = math.floor((col_w - 20 * SCALE) / char_w)
-  max_cols = math.max(40, max_cols)
-  
-  local lh = style.code_font:get_height() + 2 * SCALE
-  local out_h = self.target_size - 31 * SCALE
-  local max_rows = math.floor((out_h - 10 * SCALE) / lh)
-  max_rows = math.max(10, max_rows)
+
+  self:_poll_background_sessions(max_cols, max_rows, is_animating)
+end
+
+local _term_bg_poller_started = false
+function TermView._has_any_active_cmd()
+  for _, tv in ipairs(TermView.instances or {}) do
+    for _, s in ipairs(tv.sessions or {}) do
+      if s.active_cmd or (s.proc and s.active_cmd ~= nil) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+function TermView._ensure_bg_poller()
+  if _term_bg_poller_started then return end
+  _term_bg_poller_started = true
+
+  core._notif_bg_monitors = core._notif_bg_monitors or {}
+  if core.notifications and core.notifications.register_bg_monitor then
+    core.notifications.register_bg_monitor(TermView._has_any_active_cmd)
+  else
+    table.insert(core._notif_bg_monitors, TermView._has_any_active_cmd)
+  end
+
+  core.add_thread(function()
+    while true do
+      local now = system.get_time()
+      local has_proc = false
+      local fast_poll = false
+      for _, tv in ipairs(TermView.instances or {}) do
+        for _, s in ipairs(tv.sessions or {}) do
+          if s.proc then
+            has_proc = true
+            if s.active_cmd or (s.last_output_time and (now - s.last_output_time) < 2.0) then
+              fast_poll = true
+            end
+          end
+        end
+        if #tv.sessions > 0 then
+          pcall(tv._poll_background_sessions, tv, nil, nil, false)
+        end
+      end
+      if fast_poll then
+        coroutine.yield(0.05)
+      elseif has_proc then
+        coroutine.yield(0.20)
+      else
+        coroutine.yield(0.35)
+      end
+    end
+  end)
+end
+
+-- Polls PTY output, OSC completion hooks, idle-prompt fallback, and process exit
+-- regardless of whether TermView is visible, collapsed (size.y==0), or detached.
+function TermView:_poll_background_sessions(max_cols, max_rows, is_animating)
+  local cur_frame = core.frame_start
+  if cur_frame ~= nil then
+    if self._last_sess_poll_frame == cur_frame then return end
+    self._last_sess_poll_frame = cur_frame
+  end
 
   for _, s in ipairs(self.sessions) do
     if s.proc then
-        if s.term and (s.term.cols ~= max_cols or s.term.rows ~= max_rows) then
+        if max_cols and s.term and (s.term.cols ~= max_cols or s.term.rows ~= max_rows) then
           if not s.target_cols or s.target_cols ~= max_cols or s.target_rows ~= max_rows then
             s.target_cols = max_cols
             s.target_rows = max_rows
             s.resize_timer = system.get_time() + 0.1
           end
         end
-        
-        if s.term and s.resize_timer and system.get_time() > s.resize_timer then
-          if s.term.cols ~= s.target_cols or s.term.rows ~= s.target_rows then
-            s.term:resize(s.target_cols, s.target_rows)
+
+        -- Defer PTY resize + curl subprocess spawn until the slide animation finishes
+        if s.term and s.resize_timer and not is_animating and system.get_time() > s.resize_timer then
+          if s.needs_ctrl_resize or s.term.cols ~= s.target_cols or s.term.rows ~= s.target_rows then
+            if s.term.cols ~= s.target_cols or s.term.rows ~= s.target_rows then
+              s.term:resize(s.target_cols, s.target_rows)
+            end
             if s.ctrl_port then
               process.start({"curl", "-s", "http://127.0.0.1:" .. s.ctrl_port .. "/resize?cols=" .. s.target_cols .. "&rows=" .. s.target_rows}, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
             end
             core.redraw = true
           end
+          s.needs_ctrl_resize = nil
           s.resize_timer = nil
         end
       if not s.ctrl_port_found then s.out_buf = s.out_buf or "" end
       local budget_start = system.get_time()
       local processed_any = false
+      local bytes_read = 0
       
-      -- Drain stdout
+      -- Drain stdout in bounded 16KB slices with 6ms / 256KB frame budget
+      -- so heavy pip/npm/go/apt output stays smooth without UI hangs
       while true do
-        local chunk = s.proc:read_stdout(65536)
+        local chunk = s.proc:read_stdout(16384)
         if not chunk or #chunk == 0 then break end
         processed_any = true
+        bytes_read = bytes_read + #chunk
         if not s.ctrl_port_found then
           s.out_buf = (s.out_buf or "") .. chunk
           local cport, cport_end = s.out_buf:match("CTRL_PORT=(%d+)\n()")
@@ -796,14 +1441,23 @@ function TermView:update()
               end
             end
             s.out_buf = nil
-            -- Immediately send initial resize now that port is known
+            -- Send initial resize once port is known (defer if currently sliding open)
             if s.term then
-              process.start({"curl", "-s", "http://127.0.0.1:" .. s.ctrl_port .. "/resize?cols=" .. s.term.cols .. "&rows=" .. s.term.rows}, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
+              if is_animating then
+                s.target_cols = s.target_cols or s.term.cols
+                s.target_rows = s.target_rows or s.term.rows
+                s.needs_ctrl_resize = true
+                s.resize_timer = system.get_time()
+              else
+                process.start({"curl", "-s", "http://127.0.0.1:" .. s.ctrl_port .. "/resize?cols=" .. s.term.cols .. "&rows=" .. s.term.rows}, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
+              end
             end
+            self:_schedule_session_init(s)
           elseif #s.out_buf > 1024 then
             s.ctrl_port_found = true
             if s.term then s.term:feed(s.out_buf) end
             s.out_buf = nil
+            self:_schedule_session_init(s)
           end
         else
           if s.term then
@@ -823,20 +1477,46 @@ function TermView:update()
             end
           end
         end
-        if system.get_time() - budget_start > 0.010 then break end
+        if bytes_read >= 262144 or (system.get_time() - budget_start) > 0.006 then break end
       end
       
       if processed_any then 
+        s.last_output_time = system.get_time()
         core.redraw = true 
         if s.clearing then
           s.scroll_y = 0
         elseif s.scroll_to_bottom then
           self:scroll_to_end(s)
         end
+      elseif s.active_cmd and s.cmd_started_at and s.last_output_time then
+        local tnow = system.get_time()
+        local min_d = (config.notifications and tonumber(config.notifications.min_duration_sec)) or 5
+        if (tnow - s.last_output_time) >= 0.75 and looks_like_shell_prompt(trim_term_prompt_line(s)) then
+          local has_err, err_hint = scan_term_output_for_error(s)
+          if has_err then
+            self:_notify_cmd_done(s, 1, err_hint)
+          elseif (tnow - s.cmd_started_at) >= math.max(1.0, min_d) and (tnow - s.last_output_time) >= 1.1 then
+            self:_notify_cmd_done(s, 0)
+          end
+        end
       end
       
       -- Handle unexpected exit / crash
         if not processed_any and not s.proc:running() then 
+          if s.active_cmd then
+            local prc = nil
+            pcall(function() prc = s.proc:returncode() end)
+            if (prc == nil or prc == 0) then
+              local has_err, err_hint = scan_term_output_for_error(s)
+              if has_err then
+                self:_notify_cmd_done(s, 1, err_hint)
+              else
+                self:_notify_cmd_done(s, prc)
+              end
+            else
+              self:_notify_cmd_done(s, prc)
+            end
+          end
           if s.start_time and system.get_time() - s.start_time < 0.5 then
             -- Died instantly. Avoid infinite loop by just cleaning up
             s.proc = nil
@@ -877,9 +1557,420 @@ function TermView:update()
         end
     end
   end
+  self:_scan_plots()
+end
+
+local function resolve_cd_target(cur_cwd, raw_arg)
+  if not raw_arg or raw_arg == "" then return nil end
+  local arg = raw_arg:match("^%s*(.-)%s*$")
+  arg = arg:gsub('^/d%s+', ''):gsub('^"(.-)"$', '%1'):gsub("^'(.-)'$", '%1')
+  if arg == "" or arg == "-" then return nil end
+  if arg == "~" or arg:sub(1, 2) == "~/" or arg:sub(1, 2) == "~\\" then
+    local home = os.getenv("USERPROFILE") or os.getenv("HOME")
+    if not home then return nil end
+    local rest = arg:sub(2):gsub("^[/\\]+", "")
+    arg = (rest == "") and home or (home .. PATHSEP .. rest)
+  end
+  local base = (cur_cwd and cur_cwd ~= "") and cur_cwd or core.project_dir
+  local cand
+  if arg:match("^[%a]:[/\\]") or arg:sub(1, 1) == "/" or arg:sub(1, 1) == "\\" then
+    cand = arg
+  else
+    cand = (base and base ~= "") and (base .. PATHSEP .. arg) or arg
+  end
+  local norm = system.absolute_path(cand) or cand
+  local info = system.get_file_info(norm)
+  if info and info.type == "dir" then
+    return norm
+  end
+  return nil
+end
+
+function TermView:_activate_venv_now(s, venv_info)
+  if not s or not s.proc or not s.proc:running() or not venv_info then return false end
+  local cmd = build_venv_activate_cmd(s.shell_family, venv_info)
+  if not cmd or cmd == "" then return false end
+  s.venv = venv_info
+  s.venv_name = venv_info.name
+  s.venv_activated = true
+  pcall(function() s.proc:write(cmd .. "\r") end)
+  core.log("Terminal activated Python venv: %s", venv_info.name or "venv")
+  core.redraw = true
+  return true
+end
+
+function TermView:_schedule_session_init(s)
+  if not s or s.env_initialized or (s.shell and s.shell.is_port_manager) then return end
+  s.env_initialized = true
+  core.add_thread(function()
+    coroutine.yield(0.30)
+    if not s.proc or not s.proc:running() then return end
+    if not s.venv then
+      s.venv = detect_python_venv(s.cwd or core.project_dir, s.shell_family)
+      s.venv_name = s.venv and s.venv.name or nil
+    end
+    local init_cmd = build_shell_init_cmd(s.shell_family, s.venv, get_plot_hook_dir(), s.plots_dir, true)
+    if init_cmd and init_cmd ~= "" then
+      s.clearing = true
+      s.clearing_countdown = 12
+      s.clearing_until = system.get_time() + 1.2
+      if s.venv then s.venv_activated = true end
+      pcall(function() s.proc:write(init_cmd .. "\r") end)
+      core.redraw = true
+    end
+  end)
+end
+
+function TermView:_sync_viewer_size_hint(avail_w, avail_h)
+  local tw = math.floor(common.clamp(avail_w or 760, 320, 1400))
+  local th = math.floor(common.clamp(avail_h or 480, 200, 900))
+  local prev = self._last_viewer_hint
+  if prev and math.abs(prev.w - tw) < 24 and math.abs(prev.h - th) < 24 then
+    return
+  end
+  self._last_viewer_hint = { w = tw, h = th }
+  local payload = tostring(tw) .. "," .. tostring(th)
+  for _, s in ipairs(self.sessions) do
+    if s.plots_dir then
+      local f = io.open(s.plots_dir .. PATHSEP .. ".viewer_size", "w")
+      if f then f:write(payload); f:close() end
+    end
+  end
+end
+
+function TermView:_ensure_plot_resolution(plot, canvas_w, canvas_h)
+  if not plot or not plot.png_path or not plot.rects_path or not plot._rects_loaded then return end
+  if plot._re_res_proc then return end
+  local zoom = self.plot_zoom or 1.0
+  local pad = 8 * SCALE
+  local avail_w = math.max(120, canvas_w - pad * 2)
+  local avail_h = math.max(90, canvas_h - pad * 2)
+  local src_w = plot.src_w or plot.w or 760
+  local src_h = plot.src_h or plot.h or 480
+  local aspect = math.max(0.1, src_w / math.max(1, src_h))
+
+  local box_w = math.floor(common.clamp(avail_w * zoom, 320, 1500))
+  local box_h = math.floor(common.clamp(avail_h * zoom, 200, 950))
+  box_w = math.min(box_w, src_w)
+  box_h = math.min(box_h, src_h)
+
+  local fit_w, fit_h
+  if (box_w / math.max(1, box_h)) <= aspect then
+    fit_w = box_w
+    fit_h = math.max(1, math.floor(box_w / aspect + 0.5))
+  else
+    fit_h = box_h
+    fit_w = math.max(1, math.floor(box_h * aspect + 0.5))
+  end
+
+  local cur_w = math.max(1, plot.w or 1)
+  local ratio = fit_w / cur_w
+  if math.abs(fit_w - cur_w) >= 48 and (ratio >= 1.18 or ratio <= 0.68) then
+    if not plot._last_req_w or math.abs(plot._last_req_w - fit_w) >= 32 then
+      plot._pending_res = { w = box_w, h = box_h, fit_w = fit_w, due = system.get_time() + 0.18 }
+    end
+  else
+    plot._pending_res = nil
+  end
+end
+
+function TermView:_load_plot_rects_entry(plot, force_reload)
+  if not plot or not plot.rects_path then return end
+  if plot._rects_loaded and not force_reload then return end
+  local info = system.get_file_info(plot.rects_path)
+  if not info or not info.size or info.size <= 0 then
+    if not plot._fallback_started and plot.png_path and system.get_file_info(plot.png_path) then
+      plot._fallback_started = true
+      local img_script = USERDIR .. PATHSEP .. "plugins" .. PATHSEP .. "img_to_rects.py"
+      if system.get_file_info(img_script) then
+        local py = resolve_python_for_fallback()
+        local hint = self._last_viewer_hint
+        local mw = tostring(hint and hint.w or 760)
+        local mh = tostring(hint and hint.h or 480)
+        pcall(process.start, { py, img_script, plot.png_path, plot.rects_path, mw, mh }, {
+          stdin = process.REDIRECT_DISCARD,
+          stdout = process.REDIRECT_DISCARD,
+          stderr = process.REDIRECT_DISCARD,
+        })
+      end
+    end
+    return
+  end
+  local f = io.open(plot.rects_path, "r")
+  if not f then return end
+  local raw = f:read("*a")
+  f:close()
+  if not raw or raw == "" then return end
+  local ok, data
+  if raw:match("^%s*return%s") then
+    local chunk = load(raw, "plot_rects", "t", {})
+    if chunk then ok, data = pcall(chunk) end
+  else
+    local chunk = load("return " .. raw, "plot_rects", "t", {})
+    if chunk then ok, data = pcall(chunk) end
+  end
+  if not ok or type(data) ~= "table" or type(data.rects) ~= "table" then return end
+  local spans = {}
+  for _, r in ipairs(data.rects) do
+    local rx, ry, rw, cr, cg, cb = r[1], r[2], r[3], r[4], r[5], r[6]
+    if rx and ry and rw and cr and cg and cb and not (cr >= 253 and cg >= 253 and cb >= 253) then
+      spans[#spans + 1] = { x = rx, y = ry, w = rw, col = { cr, cg, cb, 255 } }
+    end
+  end
+  plot.w = tonumber(data.w) or plot.w or 760
+  plot.h = tonumber(data.h) or plot.h or 480
+  if data.src_w then plot.src_w = tonumber(data.src_w) end
+  if data.src_h then plot.src_h = tonumber(data.src_h) end
+  plot.rects = spans
+  plot._rects_loaded = true
+  core.redraw = true
+end
+
+function TermView:_scan_plots()
+  local has_pending = false
+  for _, p in ipairs(self.plots) do
+    if not p._rects_loaded or p._re_res_proc or p._pending_res then
+      has_pending = true
+      break
+    end
+  end
+  local now = system.get_time()
+  local min_interval = has_pending and 0.10 or 0.35
+  if now - (self._last_plot_scan or 0) < min_interval then return end
+  self._last_plot_scan = now
+
+  local added = false
+  for _, s in ipairs(self.sessions) do
+    if s.plots_dir then
+      local files = system.list_dir(s.plots_dir)
+      if files then
+        table.sort(files)
+        for _, fname in ipairs(files) do
+          local stem = fname:match("^(.+)%.meta%.json$")
+          if stem and not self._seen_plot_stems[stem] then
+            local meta_path = s.plots_dir .. PATHSEP .. fname
+            local meta = parse_plot_meta(meta_path)
+            if meta then
+              self._seen_plot_stems[stem] = true
+              local entry = {
+                stem = stem,
+                title = meta.title or "Figure",
+                png_path = meta.png,
+                rects_path = meta.rects,
+                rects = nil,
+                w = 760,
+                h = 480,
+                _rects_loaded = false,
+              }
+              self:_load_plot_rects_entry(entry, false)
+              table.insert(self.plots, entry)
+              self.active_plot_idx = #self.plots
+              added = true
+            end
+          end
+        end
+      end
+    end
+  end
+
+  for _, p in ipairs(self.plots) do
+    if not p._rects_loaded then
+      self:_load_plot_rects_entry(p, false)
+    elseif p._re_res_proc then
+      local still_running = false
+      local ok_r, res_r = pcall(function() return p._re_res_proc:running() end)
+      if ok_r and res_r then still_running = true end
+      if not still_running then
+        p._re_res_proc = nil
+        self:_load_plot_rects_entry(p, true)
+      end
+    elseif p._pending_res and now >= p._pending_res.due then
+      local req = p._pending_res
+      p._pending_res = nil
+      local img_script = USERDIR .. PATHSEP .. "plugins" .. PATHSEP .. "img_to_rects.py"
+      if system.get_file_info(img_script) and p.png_path and system.get_file_info(p.png_path) then
+        local py = resolve_python_for_fallback()
+        local ok_s, proc = pcall(process.start, {
+          py, img_script, p.png_path, p.rects_path, tostring(req.w), tostring(req.h)
+        }, {
+          stdin = process.REDIRECT_DISCARD,
+          stdout = process.REDIRECT_DISCARD,
+          stderr = process.REDIRECT_DISCARD,
+        })
+        if ok_s and proc then
+          p._last_req_w = req.fit_w
+          p._re_res_proc = proc
+          core.redraw = true
+        end
+      end
+    end
+  end
+
+  if added then
+    if self.auto_open_plots then
+      self.show_plot_drawer = true
+    end
+    if not self.visible then
+      self.visible = true
+    end
+    core.redraw = true
+  end
+end
+
+function TermView:_clear_plots()
+  for _, p in ipairs(self.plots) do
+    if p.png_path then pcall(os.remove, p.png_path) end
+    if p.rects_path then pcall(os.remove, p.rects_path) end
+    if p.stem then
+      for _, s in ipairs(self.sessions) do
+        if s.plots_dir then
+          pcall(os.remove, s.plots_dir .. PATHSEP .. p.stem .. ".meta.json")
+        end
+      end
+    end
+  end
+  self.plots = {}
+  self.active_plot_idx = 0
+  self._seen_plot_stems = {}
+  self.show_plot_drawer = false
+  core.redraw = true
+end
+
+function TermView:_draw_plots_panel(px, py, pw, ph, is_drawer)
+  self.plot_btns = {}
+  self.plot_canvas_rect = nil
+
+  local panel_bg = (style.mossy and style.mossy.sidebar_bg) or style.background2 or style.background
+  local border = (style.mossy and style.mossy.border) or style.divider or { common.color("#444444") }
+  local accent = style.accent or { common.color("#A9DC76") }
+  local fg = style.text or { common.color("#ffffff") }
+  local dim = style.dim or { common.color("#888888") }
+
+  renderer.draw_rect(px, py, pw, ph, panel_bg)
+  if is_drawer then
+    renderer.draw_rect(px, py, 1 * SCALE, ph, border)
+  end
+
+  local tb_h = 26 * SCALE
+  renderer.draw_rect(px, py + tb_h - 1 * SCALE, pw, 1 * SCALE, border)
+
+  local total = #self.plots
+  local idx = common.clamp(self.active_plot_idx or 0, 0, total)
+  if idx == 0 and total > 0 then idx = total; self.active_plot_idx = idx end
+  local plot = (idx > 0) and self.plots[idx] or nil
+
+  -- Right toolbar buttons
+  local defs = {}
+  if is_drawer then table.insert(defs, { name = "close", label = "×" }) end
+  table.insert(defs, { name = "clear", label = "Clear" })
+  table.insert(defs, { name = "open_ext", label = "PNG" })
+  table.insert(defs, { name = "fit", label = "Fit" })
+  table.insert(defs, { name = "zoom_in", label = "+" })
+  table.insert(defs, { name = "zoom_out", label = "-" })
+  table.insert(defs, { name = "next", label = ">" })
+  table.insert(defs, { name = "prev", label = "<" })
+
+  local bx = px + pw - 6 * SCALE
+  local pad_x = 7 * SCALE
+  for _, d in ipairs(defs) do
+    local lw = style.font:get_width(d.label)
+    local bw = math.max(20 * SCALE, lw + pad_x * 2)
+    bx = bx - bw
+    local bh = 20 * SCALE
+    local by = py + math.floor((tb_h - bh) / 2)
+    local bname = "plot_" .. d.name
+    local is_hov = (self.hovered_btn == bname)
+    local btn_bg = is_hov and (style.background3 or style.line_highlight) or (style.background or panel_bg)
+    renderer.draw_rect(bx, by, bw, bh, btn_bg)
+    renderer.draw_rect(bx, by, bw, 1 * SCALE, border)
+    renderer.draw_rect(bx, by + bh - 1 * SCALE, bw, 1 * SCALE, border)
+    local tc = is_hov and accent or fg
+    renderer.draw_text(style.font, d.label, bx + math.floor((bw - lw) / 2), by + math.floor((bh - style.font:get_height()) / 2), tc)
+    table.insert(self.plot_btns, { name = d.name, hname = bname, x = bx, y = by, w = bw, h = bh })
+    bx = bx - 4 * SCALE
+  end
+
+  -- Title text left of buttons
+  local title_w = math.max(0, bx - (px + 10 * SCALE))
+  if title_w > 10 * SCALE then
+    core.push_clip_rect(px + 8 * SCALE, py, title_w, tb_h)
+    local hd_tag = (plot and plot._re_res_proc) and " · HD..." or ""
+    local res_tag = plot and string.format("%dx%d", plot.w or 0, plot.h or 0) or ""
+    local title_str = plot and string.format("Plot %d/%d: %s · %s (%.0f%%)%s", idx, total, plot.title or "Figure", res_tag, (self.plot_zoom or 1.0) * 100, hd_tag) or "Python ML Plots"
+    renderer.draw_text(style.font, title_str, px + 8 * SCALE, py + math.floor((tb_h - style.font:get_height()) / 2), plot and fg or dim)
+    core.pop_clip_rect()
+  end
+
+  -- Plot canvas
+  local cy = py + tb_h + 2 * SCALE
+  local ch = ph - tb_h - 4 * SCALE
+  local cx = px + 4 * SCALE
+  local cw = pw - 8 * SCALE
+  if ch <= 10 or cw <= 10 then return end
+  self.plot_canvas_rect = { x = cx, y = cy, w = cw, h = ch }
+  self:_sync_viewer_size_hint(cw - 16 * SCALE, ch - 16 * SCALE)
+
+  core.push_clip_rect(cx, cy, cw, ch)
+  if not plot then
+    local msg = "No plots yet — run plt.show(), seaborn, or scikit-learn plot in terminal"
+    local mw = style.font:get_width(msg)
+    local mx = cx + math.max(6 * SCALE, math.floor((cw - mw) / 2))
+    local my = cy + math.floor((ch - style.font:get_height()) / 2)
+    renderer.draw_text(style.font, msg, mx, my, dim)
+  elseif not plot.rects then
+    local msg = "Rendering plot..."
+    local mw = style.font:get_width(msg)
+    renderer.draw_text(style.font, msg, cx + math.max(6 * SCALE, math.floor((cw - mw) / 2)), cy + math.floor((ch - style.font:get_height()) / 2), dim)
+  else
+    self:_ensure_plot_resolution(plot, cw, ch)
+    local pad = 8 * SCALE
+    local fit = math.min((cw - pad * 2) / math.max(1, plot.w), (ch - pad * 2) / math.max(1, plot.h))
+    local sc = math.max(0.15, fit * (self.plot_zoom or 1.0))
+    if math.abs(sc - 1.0) <= 0.03 then sc = 1.0 end
+    local rw = math.max(1, math.floor(plot.w * sc + 0.5))
+    local rh = math.max(1, math.floor(plot.h * sc + 0.5))
+    local ox = cx + math.floor((cw - rw) / 2)
+    local oy = cy + math.floor((ch - rh) / 2)
+
+    renderer.draw_rect(ox - 1, oy - 1, rw + 2, rh + 2, border)
+    renderer.draw_rect(ox, oy, rw, rh, { 255, 255, 255, 255 })
+
+    local rects = plot.rects
+    local cy_bot = cy + ch
+    local cx_right = cx + cw
+    if sc == 1.0 then
+      for i = 1, #rects do
+        local r = rects[i]
+        local ry0 = oy + r.y
+        if ry0 + 1 >= cy and ry0 <= cy_bot then
+          local rx0 = ox + r.x
+          if rx0 + r.w >= cx and rx0 <= cx_right then
+            renderer.draw_rect(rx0, ry0, r.w, 1, r.col)
+          end
+        end
+      end
+    else
+      for i = 1, #rects do
+        local r = rects[i]
+        local ry0 = oy + math.floor(r.y * sc)
+        local ry1 = oy + math.floor((r.y + 1) * sc)
+        if ry1 >= cy and ry0 <= cy_bot then
+          local rx0 = ox + math.floor(r.x * sc)
+          local rx1 = ox + math.floor((r.x + r.w) * sc)
+          if rx1 >= cx and rx0 <= cx_right then
+            local span_w = math.max(1, rx1 - rx0)
+            local span_h = math.max(1, ry1 - ry0)
+            renderer.draw_rect(rx0, ry0, span_w, span_h, r.col)
+          end
+        end
+      end
+    end
+  end
+  core.pop_clip_rect()
 end
 
 function TermView:draw()
+  if self.size.y < 1 or self.size.x < 1 then return end
   core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
   local bg = (style.mossy and style.mossy.terminal_bg) or style.background2 or style.background
   self:draw_background(bg)
@@ -895,20 +1986,22 @@ function TermView:draw()
   local div_color = (style.mossy and style.mossy.border) or style.divider or {common.color("#444444")}
   renderer.draw_rect(x, y + hdr_h - 1 * SCALE, w, 1 * SCALE, div_color)
   
-  -- Draw TERMINAL and PORTS major tabs (bounded by clip rect so they never bleed over buttons)
-  local max_tabs_w = math.max(0, w - 160 * SCALE)
+  -- Draw TERMINAL, PORT MANAGER tabs & Python venv badge (bounded by clip rect so they never bleed over buttons)
+  local max_tabs_w = math.max(0, w - 165 * SCALE)
   core.push_clip_rect(x, y, max_tabs_w, hdr_h)
   local tx = x + 10 * SCALE
-  local is_pm_active = self:state() and self:state().shell.is_port_manager
+  local s_cur = self:state()
+  local is_pm_active = s_cur and s_cur.shell.is_port_manager
+  local is_term_active = not is_pm_active
   
   -- TERMINAL Tab
   local clip_right = x + max_tabs_w
   local term_txt = "TERMINAL"
   local term_w = style.font:get_width(term_txt) + 20 * SCALE
   local fg_text = (style.mossy and style.mossy.terminal_text) or style.text
-  local term_col = not is_pm_active and fg_text or style.dim
+  local term_col = is_term_active and fg_text or style.dim
   renderer.draw_text(style.font, term_txt, tx + 10 * SCALE, y + math.floor((hdr_h - style.font:get_height()) / 2), term_col)
-  if not is_pm_active then
+  if is_term_active then
     renderer.draw_rect(tx, y + hdr_h - 2 * SCALE, term_w, 2 * SCALE, style.accent or {common.color("#A9DC76")})
   end
   local term_rw = math.min(tx + term_w, clip_right) - tx
@@ -925,10 +2018,40 @@ function TermView:draw()
   end
   local ports_rw = math.min(tx + ports_w, clip_right) - tx
   self.ports_tab_rect = (ports_rw > 0) and { x = tx, y = y, w = ports_rw, h = hdr_h } or nil
-  tx = tx + ports_w + 10 * SCALE
+  tx = tx + ports_w + 8 * SCALE
 
   -- Draw vertical separator
   renderer.draw_rect(tx, y + 5 * SCALE, 1 * SCALE, hdr_h - 10 * SCALE, style.divider or {common.color("#444444")})
+  tx = tx + 8 * SCALE
+
+  -- Python Virtualenv Badge (click to activate / rescan venv)
+  self.venv_btn_rect = nil
+  if s_cur and not is_pm_active then
+    local vlabel
+    local vactive = false
+    if s_cur.venv then
+      vactive = s_cur.venv_activated == true
+      vlabel = (vactive and "py:" or "activate:") .. (s_cur.venv.name or "venv")
+    else
+      vlabel = "py:scan venv"
+    end
+    local vpad = 7 * SCALE
+    local vw = style.font:get_width(vlabel) + vpad * 2
+    local vh = 18 * SCALE
+    local vy = y + math.floor((hdr_h - vh) / 2)
+    if tx + vw <= clip_right then
+      local is_vhov = (self.hovered_btn == "venv_badge")
+      local vbg = is_vhov and (style.background3 or style.line_highlight) or (vactive and (style.background or hdr_bg) or hdr_bg)
+      local vtc = vactive and (style.accent or fg_text) or (s_cur.venv and fg_text or style.dim)
+      renderer.draw_rect(tx, vy, vw, vh, vbg)
+      if vactive or is_vhov then
+        renderer.draw_rect(tx, vy, vw, 1 * SCALE, div_color)
+        renderer.draw_rect(tx, vy + vh - 1 * SCALE, vw, 1 * SCALE, div_color)
+      end
+      renderer.draw_text(style.font, vlabel, tx + vpad, vy + math.floor((vh - style.font:get_height()) / 2), vtc)
+      self.venv_btn_rect = { x = tx, y = y, w = vw, h = hdr_h }
+    end
+  end
   core.pop_clip_rect()
 
   -- (Horizontal session tabs removed, moved to right vertical sidebar)
@@ -958,9 +2081,16 @@ function TermView:draw()
   local out_top = y + hdr_h + 3 * SCALE
   local out_bot = y + h - 2 * SCALE
   local out_h   = out_bot - out_top
+  if out_h <= 2 then
+    core.pop_clip_rect()
+    return
+  end
   
   if self:state() and self:state().shell.is_port_manager then
     for _, sess in ipairs(self.sessions) do sess.tab_rect = nil end
+    self._plot_drawer_w = 0
+    self.plot_btns = {}
+    self.plot_canvas_rect = nil
     self:draw_port_manager(x, out_top, w, out_h)
     core.pop_clip_rect()
     return
@@ -986,9 +2116,25 @@ function TermView:draw()
     if num_terms > 1 then right_w = max_w end
   end
   if self:state() and self:state().shell.is_port_manager then right_w = 0 end
+
+  local plot_drawer_w = 0
+  if self.show_plot_drawer and #self.plots > 0 and w >= 380 * SCALE then
+    plot_drawer_w = math.floor(math.max(200 * SCALE, math.min(440 * SCALE, w * 0.38)))
+  end
+  self._plot_drawer_w = plot_drawer_w
   
-  local available_w = w - right_w
-  local col_w = math.floor(available_w / #self.split_indices)
+  local available_w = math.max(80 * SCALE, w - right_w - plot_drawer_w)
+  local col_w = math.floor(available_w / math.max(1, #self.split_indices))
+
+  if #self.sessions == 0 and self._pending_first_shell then
+    local msg = "Initializing shell..."
+    local mw = style.font:get_width(msg)
+    local mh = style.font:get_height()
+    local mcol = (style.mossy and style.mossy.sidebar_muted) or style.dim
+    renderer.draw_text(style.font, msg, x + math.floor((w - mw) / 2), out_top + math.floor((out_h - mh) / 2), mcol)
+    core.pop_clip_rect()
+    return
+  end
   
   local lh = style.code_font:get_height() + 2 * SCALE
   local char_w = style.code_font:get_width("W")
@@ -1013,7 +2159,6 @@ function TermView:draw()
     core.push_clip_rect(col_x + 1 * SCALE, out_top, col_w - 2 * SCALE, out_h)
 
     if s.term then
-      local cx = text_x
       local cw = style.code_font:get_width("A")
       local total_lines = #s.term.scrollback + s.term.rows
       
@@ -1024,79 +2169,99 @@ function TermView:draw()
 
       -- Hoist ANSI palette tables once per theme instead of per draw
       local ansi, ansi_bright = get_ansi_palettes()
-
-      local current_str_parts = {}
-      local cur_fg = nil
-      local cur_bg = nil
-      local str_start_x = cx
-      local cur_cy = 0
-      local function flush_chunk()
-        if #current_str_parts > 0 and cur_fg ~= nil then
-          local str = table.concat(current_str_parts)
-          local str_w = style.code_font:get_width(str)
-          if cur_bg then
-            renderer.draw_rect(str_start_x, cur_cy, str_w, lh, cur_bg)
-          end
-          renderer.draw_text(style.code_font, str, str_start_x, cur_cy, cur_fg)
-        end
-      end
+      local pal_sig = tostring(_ANSI_CACHE_KEY) .. ":" .. tostring(fg)
+      local cols = s.term.cols
 
       for r = start_r, end_r do
         local cy = text_y + (r - 1) * lh
         if cy + lh > out_top and cy < out_top + out_h then
           local row = s.term:get_absolute_line(r)
           if row then
-            current_str_parts = {}
-            cur_fg = nil
-            cur_bg = nil
-            str_start_x = cx
-            cur_cy = cy
-
-            for c = 1, s.term.cols do
-              local cell = row[c]
-              
-              -- Draw selection highlight
-              if sel_l1 then
-                local in_sel = false
-                if r > sel_l1 and r < sel_l2 then in_sel = true
-                elseif r == sel_l1 and r == sel_l2 then in_sel = (c >= sel_c1 and c < sel_c2)
-                elseif r == sel_l1 then in_sel = (c >= sel_c1)
-                elseif r == sel_l2 then in_sel = (c < sel_c2)
-                end
-                if in_sel then
-                  renderer.draw_rect(cx, cy, cw, lh, sel_fallback)
-                end
+            -- Draw one continuous selection rect per selected row instead of per-cell draw_rect calls
+            if sel_l1 and r >= sel_l1 and r <= sel_l2 then
+              local sc = (r == sel_l1) and math.max(1, sel_c1) or 1
+              local ec = (r == sel_l2) and math.min(cols, sel_c2 - 1) or cols
+              if ec >= sc then
+                renderer.draw_rect(text_x + (sc - 1) * cw, cy, (ec - sc + 1) * cw, lh, sel_fallback)
               end
-              
-              if cell then
-                local cell_bold = cell.attr.bold
-                local pal = cell_bold and ansi_bright or ansi
-                local cell_fg = (cell.attr.fg == 7 and not cell_bold) and fg or (pal[cell.attr.fg] or fg)
-                local cell_bg = (cell.attr.bg ~= 0) and ansi[cell.attr.bg] or nil
-                
-                if cur_fg == nil then
-                  cur_fg, cur_bg = cell_fg, cell_bg
-                  table.insert(current_str_parts, cell.char)
-                elseif cur_fg == cell_fg and cur_bg == cell_bg then
-                  table.insert(current_str_parts, cell.char)
-                else
-                  flush_chunk()
-                  str_start_x = cx
-                  cur_fg, cur_bg = cell_fg, cell_bg
-                  current_str_parts = { cell.char }
-                end
-              else
-                flush_chunk()
-                current_str_parts = {}
-                cur_fg, cur_bg = nil, nil
-                str_start_x = cx + cw
-              end
-              cx = cx + cw
             end
-            flush_chunk()
+
+            -- Build & cache trimmed style-run chunks on the row; skip per-cell work on clean rows
+            local chunks = row._draw_chunks
+            if row._dirty ~= false or row._draw_sig ~= pal_sig or not chunks then
+              local last_col = 0
+              for c = cols, 1, -1 do
+                local cell = row[c]
+                if cell and ((cell.char and cell.char ~= ' ' and cell.char ~= '') or ((cell.bg or 0) ~= 0)) then
+                  last_col = c
+                  break
+                end
+              end
+
+              if last_col == 0 then
+                chunks = {}
+              else
+                chunks = {}
+                local cur_fg, cur_bg = nil, nil
+                local run_start = 1
+                local parts = {}
+                for c = 1, last_col do
+                  local cell = row[c]
+                  if cell then
+                    local cell_bold = cell.bold
+                    local cfg_idx = cell.fg or 7
+                    local cbg_idx = cell.bg or 0
+                    local pal = cell_bold and ansi_bright or ansi
+                    local cell_fg = (cfg_idx == 7 and not cell_bold) and fg or (pal[cfg_idx] or fg)
+                    local cell_bg = (cbg_idx ~= 0) and ansi[cbg_idx] or nil
+
+                    if cur_fg == nil then
+                      cur_fg, cur_bg = cell_fg, cell_bg
+                      run_start = c
+                      parts[1] = cell.char or ' '
+                    elseif cur_fg == cell_fg and cur_bg == cell_bg then
+                      parts[#parts + 1] = cell.char or ' '
+                    else
+                      local str = table.concat(parts)
+                      chunks[#chunks + 1] = {
+                        x_off = (run_start - 1) * cw,
+                        text = str,
+                        w = cur_bg and style.code_font:get_width(str) or nil,
+                        fg = cur_fg,
+                        bg = cur_bg,
+                      }
+                      cur_fg, cur_bg = cell_fg, cell_bg
+                      run_start = c
+                      parts = { cell.char or ' ' }
+                    end
+                  end
+                end
+                if #parts > 0 and cur_fg ~= nil then
+                  local str = table.concat(parts)
+                  chunks[#chunks + 1] = {
+                    x_off = (run_start - 1) * cw,
+                    text = str,
+                    w = cur_bg and style.code_font:get_width(str) or nil,
+                    fg = cur_fg,
+                    bg = cur_bg,
+                  }
+                end
+              end
+              row._draw_chunks = chunks
+              row._draw_sig = pal_sig
+              row._dirty = false
+            end
+
+            for k = 1, #chunks do
+              local ch = chunks[k]
+              local dx = text_x + ch.x_off
+              if ch.bg and ch.w then
+                renderer.draw_rect(dx, cy, ch.w, lh, ch.bg)
+              end
+              renderer.draw_text(style.code_font, ch.text, dx, cy, ch.fg)
+            end
           end
         end
-        cx = text_x
       end
       
       if core.active_view == self and sess_idx == self.active_idx then
@@ -1109,6 +2274,13 @@ function TermView:draw()
     end
     core.pop_clip_rect()
     ::continue::
+  end
+
+  if plot_drawer_w > 0 then
+    self:_draw_plots_panel(x + available_w, out_top, plot_drawer_w, out_h, true)
+  else
+    self.plot_btns = {}
+    self.plot_canvas_rect = nil
   end
 
   if right_w > 0 then
@@ -1180,7 +2352,7 @@ function TermView:resolve_position(x, y)
     if num_terms > 1 then right_w = max_w end
   end
   if self:state() and self:state().shell.is_port_manager then right_w = 0 end
-  local available_w = self.size.x - right_w
+  local available_w = math.max(80 * SCALE, self.size.x - right_w - (self._plot_drawer_w or 0))
   local col_w = math.floor(available_w / #self.split_indices)
   local col_idx = math.floor((x - self.position.x) / col_w) + 1
   col_idx = common.clamp(col_idx, 1, #self.split_indices)
@@ -1246,14 +2418,31 @@ function TermView:get_url_at(x, y)
   local txt = ""
   if s.term then
     local row = s.term:get_absolute_line(line)
-    if not row then return nil end
-    local chars = {}
-    -- PTY rows are arrays of cell objects
-    for i = 1, s.term.cols do
-      if not row[i] then break end
-      table.insert(chars, row[i].char)
+    if row then
+      -- Fast exit when cached chunks exist and none contain "http" (saves allocations on mouse move)
+      if row._draw_chunks and row._dirty == false then
+        local maybe_url = false
+        for k = 1, #row._draw_chunks do
+          if row._draw_chunks[k].text:find("http", 1, true) then maybe_url = true; break end
+        end
+        if not maybe_url then return nil end
+      end
+      local last_c = 0
+      for i = s.term.cols, 1, -1 do
+        if row[i] and row[i].char and row[i].char ~= ' ' and row[i].char ~= '' then
+          last_c = i
+          break
+        end
+      end
+      if last_c == 0 then return nil end
+      local chars = {}
+      for i = 1, last_c do
+        chars[i] = row[i] and row[i].char or ' '
+      end
+      txt = table.concat(chars)
+    else
+      return nil
     end
-    txt = table.concat(chars)
   elseif s.lines and s.lines[line] then
     txt = strip_ansi(s.lines[line].text)
   else
@@ -1303,8 +2492,9 @@ function TermView:draw_port_manager(x, y, w, h)
   local pf_btn_w = style.font:get_width("Port Forwarding") + 20*SCALE
   local pf_btn_x = kill_sel_x - pf_btn_w - 10*SCALE
   s.pf_btn_rect = { x = pf_btn_x, y = cy, w = pf_btn_w, h = ref_h }
-  renderer.draw_rect(pf_btn_x, cy, pf_btn_w, ref_h, style.accent or _ACCENT_FALL)
-  renderer.draw_text(style.font, "Port Forwarding", pf_btn_x + 10*SCALE, cy + math.floor((ref_h - style.font:get_height())/2), _COLOR_CACHE_2)
+  local pf_bg = style.accent or _ACCENT_FALL
+  renderer.draw_rect(pf_btn_x, cy, pf_btn_w, ref_h, pf_bg)
+  renderer.draw_text(style.font, "Port Forwarding", pf_btn_x + 10*SCALE, cy + math.floor((ref_h - style.font:get_height())/2), get_contrast_fg(pf_bg))
   
   cy = cy + 40*SCALE
   
@@ -1411,7 +2601,7 @@ function TermView:draw_port_manager(x, y, w, h)
       end
 
       local row_ty = item_y + math.floor((lh - font_h) / 2)
-      local disp_name = ui_smooth.truncate_utf8(tostring(p.name), style.font, max_name_w)
+      local disp_name = ui_smooth.truncate_utf8(style.font, tostring(p.name), max_name_w)
       renderer.draw_text(style.font, tostring(p.port), c_port, row_ty, style.text)
       renderer.draw_text(style.font, disp_name, c_name, row_ty, style.text)
       renderer.draw_text(style.font, tostring(p.pid), c_pid, row_ty, style.dim)
@@ -1465,6 +2655,11 @@ function TermView:on_text_input(text)
     self:scroll_to_end(s)
   elseif s.proc and s.proc:running() then
     s.cmd_buffer = (s.cmd_buffer or "") .. text
+    if text:find("[\r\n]") then
+      local pasted_cmd = (s.cmd_buffer:match("([^\r\n]+)%s*[\r\n]+%s*$") or s.cmd_buffer:match("^%s*(.-)%s*$") or ""):gsub("%s+$", "")
+      s.cmd_buffer = ""
+      self:_begin_tracked_cmd(s, pasted_cmd)
+    end
     s.proc:write(text)
     self:scroll_to_end(s)
   end
@@ -1492,6 +2687,29 @@ function TermView:on_key_pressed(key)
       end
       s.cmd_buffer = ""
 
+      local clean_cmd = (cmd ~= "" and cmd) or (line_txt:match(".*>%s*(.+)$") or line_txt:match(".*[%$#]%s*(.+)$") or "")
+      self:_begin_tracked_cmd(s, clean_cmd)
+      local cd_arg = clean_cmd:match("^cd%s+(.+)$") or clean_cmd:match("^set%-location%s+(.+)$") or clean_cmd:match("^pushd%s+(.+)$")
+      if cd_arg then
+        local new_dir = resolve_cd_target(s.cwd or core.project_dir, cd_arg)
+        if new_dir then s.cwd = new_dir end
+      end
+
+      if is_venv_create_cmd(cmd) or is_venv_create_cmd(line_txt) then
+        local watch_sess = s
+        core.add_thread(function()
+          for _, delay in ipairs({ 0.8, 1.0, 1.4, 1.8 }) do
+            coroutine.yield(delay)
+            if not watch_sess.proc or not watch_sess.proc:running() then return end
+            local found = detect_python_venv(watch_sess.cwd or core.project_dir, watch_sess.shell_family)
+            if found and (not watch_sess.venv or watch_sess.venv.path ~= found.path or not watch_sess.venv_activated) then
+              self:_activate_venv_now(watch_sess, found)
+              return
+            end
+          end
+        end)
+      end
+
       local is_clear = (cmd == "clear" or cmd == "cls" or cmd == "clear-host")
       if not is_clear and line_txt ~= "" then
         if line_txt == "clear" or line_txt == "cls" or line_txt == "clear-host"
@@ -1507,14 +2725,7 @@ function TermView:on_key_pressed(key)
         s.clearing_countdown = 10
         s.clearing_until = system.get_time() + 1.0
         s.selection = nil
-        if s.term then
-          s.term.scrollback = {}
-          for y = 1, s.term.rows do
-            for x = 1, s.term.cols do s.term:clear_cell(x, y) end
-          end
-          s.term.cursor_x = 1
-          s.term.cursor_y = 1
-        end
+        if s.term then s.term:clear_all() end
         if s.lines then s.lines = {} end
         s.scroll_y = 0
         s.scroll_to_bottom = true
@@ -1533,14 +2744,7 @@ function TermView:on_key_pressed(key)
       s.cmd_buffer = ""
       seq = (key == "ctrl+c") and "\3" or "\21"
     elseif key == "ctrl+l" then
-      if s.term then
-        for y = 1, s.term.rows do
-          for x = 1, s.term.cols do s.term:clear_cell(x, y) end
-        end
-        s.term.scrollback = {}
-        s.term.cursor_x = 1
-        s.term.cursor_y = 1
-      end
+      if s.term then s.term:clear_all() end
       if s.lines then s.lines = {} end
       s.scroll_y = 0
       s.scroll_to_bottom = true
@@ -1567,20 +2771,18 @@ function TermView:on_key_pressed(key)
             s.clearing_countdown = 10
             s.clearing_until = system.get_time() + 1.0
             s.selection = nil
-            if s.term then
-              s.term.scrollback = {}
-              for y = 1, s.term.rows do
-                for x = 1, s.term.cols do s.term:clear_cell(x, y) end
-              end
-              s.term.cursor_x = 1
-              s.term.cursor_y = 1
-            end
+            if s.term then s.term:clear_all() end
             if s.lines then s.lines = {} end
             s.scroll_y = 0
             s.scroll_to_bottom = true
           end
         else
           s.cmd_buffer = (s.cmd_buffer or "") .. text:gsub("\r", "")
+          if text:find("\r") then
+            local executed_line = text:match("([^\r]+)%s*\r%s*$") or s.cmd_buffer
+            self:_begin_tracked_cmd(s, executed_line)
+            s.cmd_buffer = ""
+          end
         end
         s.proc:write(text) 
       end
@@ -1769,6 +2971,25 @@ function TermView:on_mouse_pressed(button, x, y, clicks)
           return true
         end
       end
+
+      if self.venv_btn_rect then
+        local r = self.venv_btn_rect
+        if x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then
+          if s and not s.shell.is_port_manager then
+            local found = detect_python_venv(s.cwd or core.project_dir, s.shell_family)
+            if found then
+              self:_activate_venv_now(s, found)
+            else
+              s.venv = nil
+              s.venv_name = nil
+              s.venv_activated = false
+              core.log("No Python virtual environment found in %s", s.cwd or core.project_dir or ".")
+            end
+          end
+          core.redraw = true
+          return true
+        end
+      end
     end
     return true
   end
@@ -1846,6 +3067,43 @@ function TermView:on_mouse_pressed(button, x, y, clicks)
     return true
   end
 
+  local function handle_plot_click()
+    if not self.plot_btns then return false end
+    for _, b in ipairs(self.plot_btns) do
+      if x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
+        if b.name == "prev" and #self.plots > 0 then
+          self.active_plot_idx = ((self.active_plot_idx - 2) % #self.plots) + 1
+        elseif b.name == "next" and #self.plots > 0 then
+          self.active_plot_idx = (self.active_plot_idx % #self.plots) + 1
+        elseif b.name == "zoom_in" then
+          self.plot_zoom = math.min(4.0, (self.plot_zoom or 1.0) + 0.25)
+        elseif b.name == "zoom_out" then
+          self.plot_zoom = math.max(0.3, (self.plot_zoom or 1.0) - 0.25)
+        elseif b.name == "fit" then
+          self.plot_zoom = 1.0
+        elseif b.name == "open_ext" then
+          local plot = self.plots[self.active_plot_idx]
+          if plot and plot.png_path and system.get_file_info(plot.png_path) then
+            if PLATFORM == "Windows" then
+              process.start({"cmd.exe", "/c", "start", "", plot.png_path}, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
+            elseif PLATFORM == "Mac OS X" then
+              process.start({"open", plot.png_path}, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
+            else
+              process.start({"xdg-open", plot.png_path}, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
+            end
+          end
+        elseif b.name == "clear" then
+          self:_clear_plots()
+        elseif b.name == "close" then
+          self.show_plot_drawer = false
+        end
+        core.redraw = true
+        return true
+      end
+    end
+    return false
+  end
+
   if button == "left" then
     if y > out_top then
       local right_w = 0
@@ -1863,10 +3121,15 @@ function TermView:on_mouse_pressed(button, x, y, clicks)
       end
       if self:state() and self:state().shell.is_port_manager then right_w = 0 end
       
-      local available_w = self.size.x - right_w
+      local sidebar_x = self.size.x - right_w
+      local drawer_w = self._plot_drawer_w or 0
+      local available_w = math.max(80 * SCALE, sidebar_x - drawer_w)
       
-      if right_w > 0 and x - self.position.x > available_w then
+      if right_w > 0 and x - self.position.x >= sidebar_x then
         -- Let fall through to sidebar click handler
+      elseif drawer_w > 0 and x - self.position.x >= available_w then
+        handle_plot_click()
+        return true
       else
         local col_w = math.floor(available_w / #self.split_indices)
         local col_idx = math.floor((x - self.position.x) / col_w) + 1
@@ -1907,6 +3170,8 @@ end
 
 
 function TermView:on_mouse_moved(x, y, dx, dy)
+  self._last_mx = x
+  self._last_my = y
   if self.dragging_selection then
     local l, c = self:resolve_position(x, y)
     local st = self:state()
@@ -1940,6 +3205,12 @@ function TermView:on_mouse_moved(x, y, dx, dy)
       core.request_cursor("hand")
       return true
     end
+    if self.venv_btn_rect and x >= self.venv_btn_rect.x and x <= self.venv_btn_rect.x + self.venv_btn_rect.w then
+      if self.hovered_btn ~= "venv_badge" then self.hovered_btn = "venv_badge"; core.redraw = true end
+      self.cursor = "hand"
+      core.request_cursor("hand")
+      return true
+    end
     if (self.terminal_tab_rect and x >= self.terminal_tab_rect.x and x <= self.terminal_tab_rect.x + self.terminal_tab_rect.w) or
        (self.ports_tab_rect and x >= self.ports_tab_rect.x and x <= self.ports_tab_rect.x + self.ports_tab_rect.w) then
       self.cursor = "hand"
@@ -1950,7 +3221,7 @@ function TermView:on_mouse_moved(x, y, dx, dy)
     core.request_cursor("arrow")
     return true
   else
-    if self.hovered_btn then
+    if self.hovered_btn and (self._plot_drawer_w or 0) <= 0 then
       self.hovered_btn = nil
       core.redraw = true
     end
@@ -1973,6 +3244,24 @@ function TermView:on_mouse_moved(x, y, dx, dy)
     return true
   end
 
+  local function update_plot_btn_hover()
+    local hov_p = nil
+    if self.plot_btns then
+      for _, b in ipairs(self.plot_btns) do
+        if x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
+          hov_p = b.hname
+          break
+        end
+      end
+    end
+    if hov_p ~= self.hovered_btn then
+      self.hovered_btn = hov_p
+      core.redraw = true
+    end
+    self.cursor = hov_p and "hand" or "arrow"
+    core.request_cursor(self.cursor)
+  end
+
   if y > out_top then
       local right_w = 0
       if self.show_sidebar ~= false then
@@ -1988,12 +3277,21 @@ function TermView:on_mouse_moved(x, y, dx, dy)
         if num_terms > 1 then right_w = max_w end
       end
 
-      local available_w = self.size.x - right_w
-      if right_w > 0 and x - self.position.x > available_w then
+      local sidebar_x = self.size.x - right_w
+      local drawer_w = self._plot_drawer_w or 0
+      local available_w = math.max(80 * SCALE, sidebar_x - drawer_w)
+      if right_w > 0 and x - self.position.x >= sidebar_x then
         self.cursor = "hand"
         core.request_cursor("hand")
         return true
+      elseif drawer_w > 0 and x - self.position.x >= available_w then
+        update_plot_btn_hover()
+        return true
       else
+        if self.hovered_btn then
+          self.hovered_btn = nil
+          core.redraw = true
+        end
         local col_w = math.floor(available_w / math.max(1, #self.split_indices))
         local col_idx = common.clamp(math.floor((x - self.position.x) / math.max(1, col_w)) + 1, 1, #self.split_indices)
         local target_sess = self.sessions[self.split_indices[col_idx]]
@@ -2029,6 +3327,13 @@ function TermView:on_mouse_left()
 end
 
 function TermView:on_mouse_wheel(dy, dx)
+  local cr = self.plot_canvas_rect
+  local mx, my = self._last_mx, self._last_my
+  if cr and mx and my and mx >= cr.x and mx <= cr.x + cr.w and my >= cr.y and my <= cr.y + cr.h then
+    self.plot_zoom = common.clamp((self.plot_zoom or 1.0) + dy * 0.1, 0.3, 4.0)
+    core.redraw = true
+    return true
+  end
   local s = self:state()
   if s and s.shell and s.shell.is_port_manager then
     local base_s = s.target_scroll_y or s.scroll_y or 0
@@ -2069,6 +3374,10 @@ command.add(nil, {
       instance = TermView()
     end
 
+    if node_built and (not core.root_view or not core.root_view.root_node:get_node_for_view(instance)) then
+      node_built = false
+    end
+
     if not node_built then
       -- First time: insert into node tree via split
       local target = core.root_view:get_active_node_default()
@@ -2077,6 +3386,9 @@ command.add(nil, {
       if new_node then
         new_node.size.y = 0   -- start at 0; update() will animate to target
         instance.size.y = 0
+        if instance.size.x == 0 and target and target.size and target.size.x > 0 then
+          instance.size.x = target.size.x
+        end
       end
       node_built = true
     end
@@ -2084,10 +3396,8 @@ command.add(nil, {
     -- Toggle visibility (size animates to 0 or target_height)
     instance.visible = not instance.visible
     if instance.visible then
-      if #instance.sessions == 0 then
-        instance:add_session(shells[1])
-        instance.split_indices = { 1 }
-        instance.active_idx = 1
+      if #instance.sessions == 0 and not instance._pending_first_shell then
+        instance._pending_first_shell = shells[1]
       end
       core.set_active_view(instance)
     else
@@ -2128,10 +3438,8 @@ command.add(nil, {
     
     if not instance.visible then
       instance.visible = true
-      if #instance.sessions == 0 then
-        instance:add_session(shells[1])
-        instance.split_indices = { 1 }
-        instance.active_idx = 1
+      if #instance.sessions == 0 and not instance._pending_first_shell then
+        instance._pending_first_shell = shells[1]
       end
       core.set_active_view(instance)
     end
@@ -2257,6 +3565,13 @@ function core.quit(force)
       if tv.sessions then
         for _, s in ipairs(tv.sessions) do
           if s.proc then pcall(function() s.proc:kill() end) end
+          if s.plots_dir then
+            local files = system.list_dir(s.plots_dir)
+            if files then
+              for _, fn in ipairs(files) do pcall(os.remove, s.plots_dir .. PATHSEP .. fn) end
+            end
+            pcall(os.remove, s.plots_dir)
+          end
         end
       end
     end
@@ -2397,4 +3712,13 @@ else
   end
 end
 
-return { TermView = TermView, get_instance = function() return instance end }
+return {
+  TermView = TermView,
+  get_instance = function() return instance end,
+  detect_python_venv = detect_python_venv,
+  build_shell_init_cmd = build_shell_init_cmd,
+  build_venv_activate_cmd = build_venv_activate_cmd,
+  get_shell_family = get_shell_family,
+  to_posix_path = to_posix_path,
+  is_venv_create_cmd = is_venv_create_cmd,
+}

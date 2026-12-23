@@ -267,7 +267,7 @@ end
 ---@param dx number
 ---@param dy number
 function RootView:on_mouse_moved(x, y, dx, dy)
-  if core.active_view == core.nag_view then
+  if core.nag_view and core.nag_view.visible and core.active_view == core.nag_view then
     self.mouse.x, self.mouse.y = x, y
     core.request_cursor("arrow")
     core.active_view:on_mouse_moved(x, y, dx, dy)
@@ -368,13 +368,22 @@ end
 
 
 function RootView:on_mouse_wheel(...)
-  if core.active_view == core.nag_view then
+  if core.nag_view and core.nag_view.visible and core.active_view == core.nag_view then
     return true
   end
   local x, y = self.mouse.x, self.mouse.y
   local node = self.root_node:get_child_overlapping_point(x, y)
-  if not node then return false end
-  return node.active_view:on_mouse_wheel(...)
+  if node then
+    self.overlapping_node = node
+    if node.active_view and node.active_view:on_mouse_wheel(...) then
+      return true
+    end
+    return false
+  end
+  if core.active_view and core.active_view ~= self and core.active_view.scrollable then
+    return core.active_view:on_mouse_wheel(...)
+  end
+  return false
 end
 
 
@@ -387,6 +396,8 @@ function RootView:on_ime_text_editing(...)
 end
 
 function RootView:on_focus_lost(...)
+  self.dragged_divider = nil
+  self.dragged_node = nil
   -- We force a redraw so documents can redraw without the cursor.
   core.redraw = true
 end

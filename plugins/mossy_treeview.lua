@@ -14,8 +14,13 @@ local style    = require "core.style"
 local command  = require "core.command"
 local keymap   = require "core.keymap"
 local common   = require "core.common"
-local icons    = require "plugins.mossy_icons"
+local icons    = nil
+if config.plugins.mossy_icons ~= false then
+  local ok_ic, ic_mod = pcall(require, "plugins.mossy_icons")
+  if ok_ic then icons = ic_mod end
+end
 local ui_s     = require "libraries.ui_smooth"
+if config.plugins.treeview == false then return end
 local TreeView = require "plugins.treeview"
 local TreeViewClass = getmetatable(TreeView)
 
@@ -23,14 +28,114 @@ local _CONFLICT_COLOR = { 255, 110, 90, 255 }
 local _DRAG_BG_COLOR  = { 35, 42, 40, 235 }
 local _ICON_CACHE     = {}
 local _ICON_CACHE_N   = 0
+local _TRUNC_CACHE    = {}
+local _TRUNC_CACHE_N  = 0
+local _TRUNC_FONT_REF = nil
+local _DIM_DOT_COL    = { 150, 150, 150, 130 }
 local _tv_instance    = nil
 local HDR_H_BASE      = 28
+
+local function utf8_prefixes(str)
+  local cuts = { 0 }
+  local i, len = 1, #str
+  while i <= len do
+    local b = string.byte(str, i)
+    local step = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
+    i = math.min(len + 1, i + step)
+    cuts[#cuts + 1] = i - 1
+  end
+  return cuts
+end
+
+local function fit_prefix_len(font, str, budget_w)
+  if budget_w <= 0 or str == "" then return 0 end
+  local cuts = utf8_prefixes(str)
+  local lo, hi, best = 1, #cuts, 1
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    local sub = str:sub(1, cuts[mid])
+    if font:get_width(sub) <= budget_w then
+      best = mid
+      lo = mid + 1
+    else
+      hi = mid - 1
+    end
+  end
+  return cuts[best]
+end
+
+local function split_filename_for_width(font, name, is_dir, max_w)
+  if not name or name == "" or max_w <= 0 then
+    return name or "", nil, nil
+  end
+  if font:get_width(name) <= max_w then
+    return name, nil, nil
+  end
+  if _TRUNC_FONT_REF ~= font then
+    _TRUNC_FONT_REF = font
+    _TRUNC_CACHE = {}
+    _TRUNC_CACHE_N = 0
+  end
+  local bucket = math.floor(max_w)
+  local ckey = (is_dir and "D:" or "F:") .. bucket .. ":" .. name
+  local hit = _TRUNC_CACHE[ckey]
+  if hit then
+    return hit[1], hit[2], hit[3]
+  end
+
+  local dots = "..."
+  local dots_w = font:get_width(dots)
+  local prefix, suffix = "", nil
+
+  local stem, ext
+  if not is_dir then
+    stem, ext = name:match("^(.+)(%.[^%.]+)$")
+  end
+
+  if stem and ext and #stem > 0 then
+    local ext_w = font:get_width(ext)
+    if dots_w + ext_w <= max_w then
+      local p_len = fit_prefix_len(font, stem, max_w - dots_w - ext_w)
+      if p_len > 0 or dots_w + ext_w <= max_w then
+        prefix = stem:sub(1, p_len)
+        suffix = ext
+      end
+    end
+  end
+
+  if not suffix then
+    if dots_w >= max_w then
+      prefix = ""
+      dots = "..."
+    else
+      local p_len = fit_prefix_len(font, name, max_w - dots_w)
+      prefix = name:sub(1, p_len)
+    end
+  end
+
+  if _TRUNC_CACHE_N > 1500 then
+    _TRUNC_CACHE = {}
+    _TRUNC_CACHE_N = 0
+  end
+  _TRUNC_CACHE[ckey] = { prefix, dots, suffix }
+  _TRUNC_CACHE_N = _TRUNC_CACHE_N + 1
+  return prefix, dots, suffix
+end
+
+local function get_dim_dot_color(base_col)
+  local col = base_col or style.text
+  _DIM_DOT_COL[1] = col[1] or 180
+  _DIM_DOT_COL[2] = col[2] or 180
+  _DIM_DOT_COL[3] = col[3] or 180
+  _DIM_DOT_COL[4] = math.max(95, math.floor((col[4] or 255) * 0.52))
+  return _DIM_DOT_COL
+end
 
 local function get_cached_icon(name, is_dir, expanded)
   local k = (is_dir and (expanded and "DO:" or "DC:") or "F:") .. tostring(name)
   local hit = _ICON_CACHE[k]
   if hit then return hit end
-  local v = icons.get(name, is_dir, expanded)
+  local v = icons and icons.get and icons.get(name, is_dir, expanded) or ""
   if _ICON_CACHE_N > 1500 then
     _ICON_CACHE = {}
     _ICON_CACHE_N = 0
@@ -57,6 +162,27 @@ local function get_contrast_bg(bg)
     -- Dark theme: lighten by 8%
     return { math.min(255, math.floor(r + (255 - r) * 0.08)), math.min(255, math.floor(g + (255 - g) * 0.08)), math.min(255, math.floor(b + (255 - b) * 0.08)), a }
   end
+end
+
+local _GIT_ADD_LIGHT = { 22, 128, 55, 255 }
+local _GIT_DEL_LIGHT = { 185, 35, 35, 255 }
+local _GIT_MOD_LIGHT = { 165, 102, 8, 255 }
+local _GIT_CNF_LIGHT = { 195, 45, 25, 255 }
+
+local function sidebar_is_light()
+  local sbg = (style.mossy and style.mossy.sidebar_bg) or style.background2 or style.background
+  if type(sbg) ~= "table" then return false end
+  return (0.299 * (sbg[1] or 0) + 0.587 * (sbg[2] or 0) + 0.114 * (sbg[3] or 0)) > 128
+end
+
+local function git_status_color(kind)
+  local light = sidebar_is_light()
+  if kind == "added" then return light and _GIT_ADD_LIGHT or _COLOR_CACHE_0
+  elseif kind == "deleted" then return light and _GIT_DEL_LIGHT or _COLOR_CACHE_3
+  elseif kind == "modified" then return light and _GIT_MOD_LIGHT or _COLOR_CACHE_2
+  elseif kind == "conflict" then return light and _GIT_CNF_LIGHT or _CONFLICT_COLOR
+  end
+  return style.text
 end
 
 -- ── Item draw override ────────────────────────────────────────────────────────
@@ -94,7 +220,18 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
   local base_dim   = (style.mossy and style.mossy.sidebar_muted) or style.dim
   local active_txt = (style.mossy and style.mossy.active_row_text) or base_text
 
-  local icon_color = (is_selected or hovered) and active_txt or base_dim
+  local is_dir = (item.type == "dir")
+  local is_open_dir = is_dir and item.expanded
+
+  local open_accent = (style.mossy and style.mossy.activity_icon_hl) or style.accent or base_text
+  local icon_color
+  if is_selected or hovered then
+    icon_color = active_txt
+  elseif is_open_dir then
+    icon_color = open_accent
+  else
+    icon_color = base_dim
+  end
   local text_color = (is_selected or hovered) and active_txt or base_text
 
   local badge_x = x + depth * step + 6 * SCALE
@@ -102,19 +239,15 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
 
   if item.git_status then
     local badge = ""
-    local badge_color = style.text
+    local badge_color = git_status_color(item.git_status)
     if item.git_status == "added" then
       badge = "A"
-      badge_color = _COLOR_CACHE_0
     elseif item.git_status == "deleted" then
       badge = "D"
-      badge_color = _COLOR_CACHE_3
     elseif item.git_status == "modified" then
       badge = "M"
-      badge_color = _COLOR_CACHE_2
     elseif item.git_status == "conflict" then
       badge = "!"
-      badge_color = _CONFLICT_COLOR
     end
 
     if badge ~= "" then
@@ -131,6 +264,14 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
   end
 
   local icon_x = badge_x + badge_offset
+  -- Crisp 2px open-folder indicator bar beside expanded directory icons (no '>' arrows)
+  if is_open_dir then
+    local bar_w = math.max(2, math.floor(2 * SCALE))
+    local bar_h = math.max(6, h - 10 * SCALE)
+    local bar_x = math.max(x + 1, icon_x - 4 * SCALE)
+    local bar_y = y + math.floor((h - bar_h) / 2)
+    renderer.draw_rect(bar_x, bar_y, bar_w, bar_h, open_accent)
+  end
   renderer.draw_text(
     ifont, icon_str,
     icon_x,
@@ -138,28 +279,34 @@ function TreeView:draw_item(item, active, hovered, x, y, w, h)
     icon_color
   )
 
-  -- Filename with tight icon gap & boundary clipping
-  local extra_gap = (icon_str:sub(-1) == " ") and 0 or (4 * SCALE)
+  -- Filename with tight icon gap, dynamic width ellipsis ("abc....py"), & clipping
+  -- During toggle slide animation, keep truncation width locked at target_size so cache hits every frame
+  local eff_w      = (self._toggle_anim and self.target_size and self.target_size > self.size.x) and self.target_size or self.size.x
+  local extra_gap  = (icon_str:sub(-1) == " ") and 0 or (4 * SCALE)
   local name_x     = icon_x + ifont:get_width(icon_str) + extra_gap
-  local max_name_w = math.max(0, self.position.x + self.size.x - name_x - 6 * SCALE)
+  local max_name_w = math.max(0, self.position.x + eff_w - name_x - 8 * SCALE)
+  local clip_w     = math.max(0, math.min(max_name_w, self.position.x + self.size.x - name_x))
 
-  if item.git_status == "added" then
-    text_color = _COLOR_CACHE_0
-  elseif item.git_status == "deleted" then
-    text_color = _COLOR_CACHE_3
-  elseif item.git_status == "modified" then
-    text_color = _COLOR_CACHE_2
-  elseif item.git_status == "conflict" then
-    text_color = _CONFLICT_COLOR
+  if item.git_status == "added" or item.git_status == "deleted" or item.git_status == "modified" or item.git_status == "conflict" then
+    text_color = git_status_color(item.git_status)
   end
 
-  core.push_clip_rect(name_x, y, max_name_w, h)
-  renderer.draw_text(
-    style.font, item.name,
-    name_x,
-    y + math.floor((h - style.font:get_height()) / 2),
-    text_color
-  )
+  local prefix, dots, suffix = split_filename_for_width(style.font, item.name, item.type == "dir", max_name_w)
+  local text_y = y + math.floor((h - style.font:get_height()) / 2)
+
+  core.push_clip_rect(name_x, y, clip_w, h)
+  if not dots then
+    renderer.draw_text(style.font, prefix, name_x, text_y, text_color)
+  else
+    local cx = name_x
+    if prefix ~= "" then
+      cx = renderer.draw_text(style.font, prefix, cx, text_y, text_color)
+    end
+    cx = renderer.draw_text(style.font, dots, cx, text_y, get_dim_dot_color(text_color))
+    if suffix and suffix ~= "" then
+      renderer.draw_text(style.font, suffix, cx, text_y, text_color)
+    end
+  end
   core.pop_clip_rect()
 end
 
@@ -190,7 +337,8 @@ local function draw_drag_pill_deferred(icon_str2, label)
   renderer.draw_rect(bx, by, box_w, box_h, _DRAG_BG_COLOR)
   ui_s.draw_outline(bx, by, box_w, box_h, bd_pill)
   renderer.draw_text(ifont2, icon_str2, bx + pad_x, by + math.floor((box_h - ifont2:get_height()) / 2), bd_pill)
-  renderer.draw_text(style.font, label, bx + pad_x + icon_w2 + 6 * SCALE, by + math.floor((box_h - style.font:get_height()) / 2), style.text or _COLOR_CACHE_1)
+  local pill_fg = (style.mossy and style.mossy.active_row_text) or (style.mossy and style.mossy.sidebar_text) or style.text or _COLOR_CACHE_1
+  renderer.draw_text(style.font, label, bx + pad_x + icon_w2 + 6 * SCALE, by + math.floor((box_h - style.font:get_height()) / 2), pill_fg)
 end
 
 -- ── Sidebar background + EXPLORER header ─────────────────────────────────────
@@ -198,7 +346,7 @@ local orig_draw = TreeView.draw
 
 function TreeView:draw()
   _tv_instance = self
-  if not self.visible or self.size.x <= 1 then return end
+  if self.size.x <= 1 then return end
 
   local old_bg2 = style.background2
   local old_bg3 = style.background3
@@ -237,14 +385,35 @@ function TreeView:draw()
     (style.mossy and style.mossy.sidebar_text) or style.text
   )
 
-  -- Draw "Open Folder" button icon
+  -- Draw "Refresh" and "Open Folder" header icon buttons
   local btn_w = 24 * SCALE
   local btn_x = self.position.x + self.size.x - btn_w - 4 * SCALE
+  local ref_x = btn_x - btn_w - 2 * SCALE
   local ifont = style.icon_font or style.font
   local icon = ""
+  local ref_icon = "\u{f021}"
 
   local mx, my = core.root_view.mouse.x, core.root_view.mouse.y
-  local hovered = (mx >= btn_x and mx <= btn_x + btn_w and my >= self.position.y and my <= self.position.y + hdr_h and mx >= self.position.x and mx < self.position.x + self.size.x)
+  local in_hdr = (my >= self.position.y and my <= self.position.y + hdr_h and mx >= self.position.x and mx < self.position.x + self.size.x)
+  local hovered = in_hdr and (mx >= btn_x and mx <= btn_x + btn_w)
+  local ref_hovered = in_hdr and (mx >= ref_x and mx <= ref_x + btn_w)
+
+  local hdr_fg_active = (style.mossy and style.mossy.sidebar_text) or style.text
+  local hdr_fg_muted  = (style.mossy and style.mossy.sidebar_muted) or style.dim
+
+  if ref_hovered then
+    renderer.draw_rect(ref_x, self.position.y + 2 * SCALE, btn_w, hdr_h - 4 * SCALE, (style.mossy and style.mossy.hover_row) or style.line_highlight)
+  end
+  local riw = ifont:get_width(ref_icon)
+  local ref_draw_icon = (riw > 0) and ref_icon or "R"
+  local ref_draw_font = (riw > 0) and ifont or style.font
+  local ref_draw_w = ref_draw_font:get_width(ref_draw_icon)
+  renderer.draw_text(
+    ref_draw_font, ref_draw_icon,
+    ref_x + (btn_w - ref_draw_w) / 2,
+    self.position.y + math.floor((hdr_h - ref_draw_font:get_height()) / 2),
+    ref_hovered and hdr_fg_active or hdr_fg_muted
+  )
 
   if hovered then
     renderer.draw_rect(btn_x, self.position.y + 2 * SCALE, btn_w, hdr_h - 4 * SCALE, (style.mossy and style.mossy.hover_row) or style.line_highlight)
@@ -255,7 +424,7 @@ function TreeView:draw()
     ifont, icon,
     btn_x + (btn_w - iw) / 2,
     self.position.y + math.floor((hdr_h - ifont:get_height()) / 2),
-    hovered and style.text or style.dim
+    hovered and hdr_fg_active or hdr_fg_muted
   )
   core.pop_clip_rect()
 
@@ -284,8 +453,12 @@ function TreeView:on_mouse_pressed(button, x, y, clicks)
   if y >= self.position.y and y <= self.position.y + hdr_h then
     local btn_w = 24 * SCALE
     local btn_x = self.position.x + self.size.x - btn_w - 4 * SCALE
+    local ref_x = btn_x - btn_w - 2 * SCALE
     if button == "left" and x >= btn_x and x <= btn_x + btn_w then
       command.perform("core:change-project-folder")
+      return true
+    elseif button == "left" and x >= ref_x and x <= ref_x + btn_w then
+      command.perform("treeview:refresh")
       return true
     end
     return true
@@ -321,7 +494,8 @@ function TreeView:on_mouse_moved(x, y, dx, dy)
   if y >= self.position.y and y <= self.position.y + hdr_h then
     local btn_w = 24 * SCALE
     local btn_x = self.position.x + self.size.x - btn_w - 4 * SCALE
-    if x >= btn_x and x <= btn_x + btn_w then
+    local ref_x = btn_x - btn_w - 2 * SCALE
+    if (x >= btn_x and x <= btn_x + btn_w) or (x >= ref_x and x <= ref_x + btn_w) then
       core.request_cursor("hand")
     else
       core.request_cursor("arrow")
@@ -379,6 +553,7 @@ function TreeView:on_mouse_released(button, x, y)
           local ok, err = os.rename(src_abs, dest_path)
           if ok then
             core.log("Moved %s to %s", self.dnd_item.name, dest_path)
+            if core.update_project_files then core.update_project_files() end
             -- update open docs if moved
             for _, doc in ipairs(core.docs) do
               if doc.abs_filename then
@@ -486,6 +661,7 @@ command.add(
         local res, err = os.rename(item.abs_filename, new_abs_filename)
         if res then
           core.log("Moved %s to %s", item.name, abs_dir)
+          if core.update_project_files then core.update_project_files() end
         else
           core.error("Failed to move %s: %s", item.name, err)
         end
@@ -655,6 +831,284 @@ function RootView:on_mouse_left()
     view.is_dragging = false
     view.hovered_item = nil
   end
+end
+
+-- ── Realtime File Explorer Reconciler & Fallback Sync ───────────────────────
+do
+  local function norm_sep(p)
+    return (p or ""):gsub("[/\\]+$", "")
+  end
+
+  local function compile_ignore_patterns()
+    local ipatterns = config.ignore_files
+    local compiled = {}
+    if type(ipatterns) ~= "table" then ipatterns = { ipatterns } end
+    for _, pattern in ipairs(ipatterns) do
+      if type(pattern) == "string" and pcall(string.match, "a", pattern) then
+        table.insert(compiled, {
+          use_path = pattern:match("/[^/$]"),
+          match_dir = pattern:match(".+/%$?$"),
+          pattern = pattern,
+        })
+      end
+    end
+    return compiled
+  end
+
+  local function entry_allowed(info, ignore_compiled)
+    if not info or not info.type then return false end
+    if info.type ~= "dir" and (info.size or 0) >= (config.file_size_limit or 10) * 1e6 then
+      return false
+    end
+    local basename = common.basename(info.filename)
+    local fullname = "/" .. info.filename:gsub("\\", "/")
+    for _, c in ipairs(ignore_compiled) do
+      local test = c.use_path and fullname or basename
+      if c.match_dir then
+        if info.type == "dir" and string.match(test .. "/", c.pattern) then return false end
+      else
+        if string.match(test, c.pattern) then return false end
+      end
+    end
+    return true
+  end
+
+  local function compare_file_entries(a, b)
+    return system.path_compare(a.filename, a.type, b.filename, b.type)
+  end
+
+  local function reconcile_dir_rel(topdir, rel_dir, ignore_compiled, recurse_new)
+    if not topdir or not topdir.name or not topdir.files then return false end
+    rel_dir = rel_dir or ""
+    local abs_dir = (rel_dir == "") and topdir.name or (topdir.name .. PATHSEP .. rel_dir)
+    local entries = system.list_dir(abs_dir)
+    if not entries then return false end
+
+    ignore_compiled = ignore_compiled or compile_ignore_patterns()
+    local prefix = (rel_dir == "") and "" or (rel_dir .. PATHSEP)
+    local prefix_len = #prefix
+
+    local disk_map = {}
+    for _, fname in ipairs(entries) do
+      local rel = prefix .. fname
+      local info = system.get_file_info(abs_dir .. PATHSEP .. fname)
+      if info and info.type then
+        info.filename = rel
+        if entry_allowed(info, ignore_compiled) then
+          disk_map[rel] = info
+        end
+      end
+    end
+
+    local changed = false
+    local removed_dirs = {}
+    local existing_direct = {}
+
+    for i = #topdir.files, 1, -1 do
+      local it = topdir.files[i]
+      if not it.is_ghost then
+        local fn = it.filename or ""
+        local is_direct = false
+        if prefix_len == 0 then
+          is_direct = (not fn:find("[/\\]"))
+        elseif fn:sub(1, prefix_len) == prefix then
+          local rem = fn:sub(prefix_len + 1)
+          is_direct = (rem ~= "" and not rem:find("[/\\]"))
+        end
+        if is_direct then
+          local d_info = disk_map[fn]
+          if not d_info or d_info.type ~= it.type then
+            changed = true
+            if it.type == "dir" then
+              table.insert(removed_dirs, fn .. PATHSEP)
+              if topdir.watch and topdir.watch.unwatch then
+                pcall(topdir.watch.unwatch, topdir.watch, topdir.name .. PATHSEP .. fn)
+              end
+            end
+            table.remove(topdir.files, i)
+          else
+            existing_direct[fn] = true
+          end
+        end
+      end
+    end
+
+    if #removed_dirs > 0 then
+      for i = #topdir.files, 1, -1 do
+        local fn = topdir.files[i].filename or ""
+        for _, rp in ipairs(removed_dirs) do
+          if fn:sub(1, #rp) == rp then
+            if topdir.files[i].type == "dir" and topdir.watch and topdir.watch.unwatch then
+              pcall(topdir.watch.unwatch, topdir.watch, topdir.name .. PATHSEP .. fn)
+            end
+            table.remove(topdir.files, i)
+            break
+          end
+        end
+      end
+    end
+
+    local new_dirs = {}
+    for rel, d_info in pairs(disk_map) do
+      if not existing_direct[rel] then
+        table.insert(topdir.files, d_info)
+        changed = true
+        if d_info.type == "dir" then
+          table.insert(new_dirs, rel)
+          if topdir.watch and topdir.watch.watch then
+            pcall(topdir.watch.watch, topdir.watch, topdir.name .. PATHSEP .. rel)
+          end
+        end
+      end
+    end
+
+    if #new_dirs > 0 and (recurse_new ~= false) then
+      local tv_cache = TreeView and TreeView.cache and TreeView.cache[topdir.name]
+      for _, nd_rel in ipairs(new_dirs) do
+        local cached = tv_cache and tv_cache[nd_rel]
+        if (not topdir.files_limit) or (cached and cached.expanded) or (topdir.shown_subdir and topdir.shown_subdir[nd_rel]) then
+          reconcile_dir_rel(topdir, nd_rel, ignore_compiled, true)
+        end
+      end
+    end
+
+    if changed then
+      table.sort(topdir.files, compare_file_entries)
+      topdir.is_dirty = true
+      topdir._rt_gen = (topdir._rt_gen or 0) + 1
+      if core.project_directories[1] == topdir then
+        core.project_files = topdir.files
+      end
+      core.redraw = true
+    end
+    return changed
+  end
+
+  local function collect_targets_for_dir(topdir)
+    local seen = { [""] = true }
+    local targets = { "" }
+    local tv_cache = TreeView and TreeView.cache and TreeView.cache[topdir.name]
+    if tv_cache then
+      for _, cached in pairs(tv_cache) do
+        if cached.type == "dir" and cached.expanded and (cached.depth or 0) > 0 and cached.filename and not seen[cached.filename] then
+          seen[cached.filename] = true
+          table.insert(targets, cached.filename)
+        end
+      end
+    end
+    return targets
+  end
+
+  local function sync_project_directories(force_scan, target_abs_dir)
+    local ignore_compiled = compile_ignore_patterns()
+    local any_changed = false
+    local norm_target = target_abs_dir and norm_sep(target_abs_dir):lower() or nil
+
+    for _, topdir in ipairs(core.project_directories or {}) do
+      if topdir.files then
+        topdir._rt_mtimes = topdir._rt_mtimes or {}
+        if norm_target then
+          local top_low = norm_sep(topdir.name):lower()
+          if norm_target == top_low then
+            if reconcile_dir_rel(topdir, "", ignore_compiled, true) then any_changed = true end
+          elseif norm_target:sub(1, #top_low + 1) == (top_low .. PATHSEP:lower()) then
+            local rel = norm_sep(target_abs_dir):sub(#top_low + 2)
+            if reconcile_dir_rel(topdir, rel, ignore_compiled, true) then any_changed = true end
+          end
+        else
+          local targets = collect_targets_for_dir(topdir)
+          local scan_all = force_scan or (#targets <= 12)
+          if not scan_all then
+            topdir._rt_rr_idx = ((topdir._rt_rr_idx or 0) % #targets) + 1
+          end
+          for idx, rel in ipairs(targets) do
+            local abs_d = (rel == "") and topdir.name or (topdir.name .. PATHSEP .. rel)
+            local info = system.get_file_info(abs_d)
+            local mtime = info and info.modified
+            local prev_m = topdir._rt_mtimes[abs_d]
+            local periodic_rr = (not scan_all) and (idx == topdir._rt_rr_idx)
+            if scan_all or prev_m == nil or prev_m ~= mtime or periodic_rr then
+              topdir._rt_mtimes[abs_d] = mtime
+              if reconcile_dir_rel(topdir, rel, ignore_compiled, true) then
+                any_changed = true
+              end
+            end
+          end
+        end
+      end
+    end
+    return any_changed
+  end
+
+  function core.update_project_files(target_abs_dir)
+    return sync_project_directories(target_abs_dir == nil, target_abs_dir)
+  end
+
+  -- Reconcile any folder as soon as the user expands it, even outside files_limit mode
+  local orig_toggle_expand = TreeView.toggle_expand
+  function TreeView:toggle_expand(toggle)
+    if orig_toggle_expand then
+      orig_toggle_expand(self, toggle)
+    end
+    local item = self.selected_item
+    if item and item.type == "dir" and item.expanded then
+      local hovered_dir = core.project_dir_by_name and core.project_dir_by_name(item.dir_name)
+      if hovered_dir and hovered_dir.files then
+        local rel = (item.depth == 0) and "" or item.filename
+        reconcile_dir_rel(hovered_dir, rel, nil, true)
+      end
+    end
+  end
+
+  -- Refresh explorer on Doc:save (new files saved inside project or Save As)
+  local Doc = require "core.doc"
+  local orig_doc_save = Doc.save
+  function Doc:save(...)
+    local res = { orig_doc_save(self, ...) }
+    if self.abs_filename and core.update_project_files then
+      core.update_project_files(common.dirname(self.abs_filename))
+    end
+    return table.unpack(res)
+  end
+
+  command.add(nil, {
+    ["treeview:refresh"] = function()
+      local changed = sync_project_directories(true, nil)
+      core.redraw = true
+      core.log_quiet(changed and "[Explorer] Refreshed file tree (changes found)." or "[Explorer] Refreshed file tree.")
+    end,
+  })
+
+  -- Register gentle background wakeup when TreeView is visible & window not minimized
+  core._notif_idle_monitors = core._notif_idle_monitors or {}
+  local idle_fn = function()
+    if TreeView and TreeView.visible and (not system.get_window_mode or system.get_window_mode() ~= "minimized") then
+      return 0.85
+    end
+    return nil
+  end
+  if core.notifications and core.notifications.register_slow_monitor then
+    core.notifications.register_slow_monitor(idle_fn)
+  else
+    table.insert(core._notif_idle_monitors, idle_fn)
+  end
+
+  -- Background reconciliation thread + immediate refresh on focus regain
+  core.add_thread(function()
+    local was_focused = system.window_has_focus and system.window_has_focus()
+    while true do
+      local focused = system.window_has_focus and system.window_has_focus()
+      local regained = (focused == true and was_focused == false)
+      was_focused = focused
+      local minimized = system.get_window_mode and system.get_window_mode() == "minimized"
+      if regained or (not minimized and TreeView and TreeView.visible) then
+        pcall(sync_project_directories, regained, nil)
+        coroutine.yield(focused and 0.6 or 0.9)
+      else
+        coroutine.yield(1.5)
+      end
+    end
+  end)
 end
 
 

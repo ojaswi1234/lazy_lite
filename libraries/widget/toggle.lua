@@ -95,13 +95,12 @@ function Toggle:update()
     or
     self.position.x + self.toggle_x + (BORDER * SCALE)
 
+  local color = self.enabled and style.caret or style.line_number
   if not self.animate_switch then
     self.switch_x = switch_x
-    self.toggle_bg = {}
-    local color = self.enabled and style.caret or style.line_number
+    self.toggle_bg = self.toggle_bg or {}
     for i=1, 4, 1 do self.toggle_bg[i] = color[i] end
   else
-    local color = self.enabled and style.caret or style.line_number
     self:move_towards(self, "switch_x", switch_x, 0.2)
     for i=1, 4, 1 do
       self:move_towards(self.toggle_bg, i, color[i], 0.2)

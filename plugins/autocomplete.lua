@@ -25,6 +25,16 @@ local translate = require "core.doc.translate"
 local RootView = require "core.rootview"
 local DocView = require "core.docview"
 local Doc = require "core.doc"
+local ml_ranker = nil
+if config.plugins.intellisense_ranker ~= false then
+  local ok_ml, ml_mod = pcall(require, "plugins.intellisense_ranker")
+  if ok_ml then ml_ranker = ml_mod end
+end
+local import_ac = nil
+if config.plugins.import_autocomplete ~= false then
+  local ok_imp, imp_mod = pcall(require, "plugins.import_autocomplete")
+  if ok_imp then import_ac = imp_mod end
+end
 
 config.plugins.autocomplete = common.merge({
   min_len = 1,
@@ -32,6 +42,33 @@ config.plugins.autocomplete = common.merge({
   max_suggestions = 100,
   max_symbols = 4000,
   desc_font_size = 12,
+  ml_ranking = true,
+  ml_stars = true,
+  import_autocomplete = true,
+  config_spec = {
+    name = "Autocomplete",
+    {
+      label = "Lightweight ML Ranking",
+      description = "Re-rank IntelliSense suggestions using a tiny on-device Naive Bayes / n-gram + recency learner (<50 KB).",
+      path = "ml_ranking",
+      type = "toggle",
+      default = true,
+    },
+    {
+      label = "Star Top ML Suggestions",
+      description = "Show a ★ indicator next to your top learned completions in context.",
+      path = "ml_stars",
+      type = "toggle",
+      default = true,
+    },
+    {
+      label = "Project Import Autocomplete",
+      description = "Suggest project files, exports, auto-imports, and import templates for Python and JS/TS.",
+      path = "import_autocomplete",
+      type = "toggle",
+      default = true,
+    },
+  },
 }, config.plugins.autocomplete)
 
 local autocomplete = {}
@@ -75,7 +112,15 @@ function autocomplete.add(t, manually_triggered)
             color = info.color,
             onhover = info.onhover,
             onselect = info.onselect,
-            data = info.data
+            data = info.data,
+            preselect = info.preselect,
+            deprecated = info.deprecated,
+            sort_text = info.sort_text,
+            lsp_rank = info.lsp_rank,
+            is_lsp = info.is_lsp,
+            is_snippet = info.is_snippet,
+            is_auto_import = info.is_auto_import,
+            _is_import = info._is_import,
           },
           mt
         )
@@ -208,8 +253,21 @@ local function get_partial_symbol()
   local line, col = doc:get_selection()
   local line_text = doc.lines[line] or ""
   local before = line_text:sub(1, col - 1)
-  local sym = before:match("([%a_!%$][%w_%-%:%$]*)$") or before:match("([%w_%-%:%$]+)$") or ""
+  local sym = before:match("([%a_!%$][%w_%-%$]*)$") or before:match("([%w_%-%$]+)$") or ""
   return sym
+end
+
+local function is_member_access_at(doc, line, col, partial_str)
+  local before = (doc.lines[line] or ""):sub(1, math.max(0, col - 1))
+  local prefix = before:sub(1, math.max(0, #before - #(partial_str or "")))
+  if prefix:match("%.%s*$") or prefix:match("->%s*$") or prefix:match("::%s*$") then
+    return true
+  end
+  local syn = (doc.syntax and doc.syntax.name or ""):lower()
+  if syn == "lua" and prefix:match("[%w_%)%]]%s*:$") then
+    return true
+  end
+  return false
 end
 
 local function reset_suggestions()
@@ -252,15 +310,21 @@ local function matches_filter(filename, syntax_name, pattern)
     
     -- Map common file extensions directly to their strict syntax names
     if pat:find("html") and syn == "html" then return true end
-    if pat:find("css") and syn == "css" then return true end
-    if (pat:find("js") or pat:find("javascript")) and syn == "javascript" then return true end
-    if (pat:find("ts") or pat:find("typescript")) and syn == "typescript" then return true end
+    if (pat:find("css") or pat:find("scss") or pat:find("less") or pat:find("sass")) and (syn == "css" or syn == "scss" or syn == "less" or syn == "sass") then return true end
+    if pat:find("json") and (syn == "json" or syn == "jsonc") then return true end
+    if (pat:find("js") or pat:find("javascript")) and (syn == "javascript" or syn == "javascriptreact") then return true end
+    if (pat:find("ts") or pat:find("typescript")) and (syn == "typescript" or syn == "typescriptreact") then return true end
     if pat:find("vue") and syn == "vue" then return true end
     if pat:find("svelte") and syn == "svelte" then return true end
     if pat:find("java") and syn == "java" then return true end
     if pat:find("py") and syn == "python" then return true end
     if pat:find("go") and syn == "go" then return true end
     if pat:find("rs") and syn == "rust" then return true end
+    if pat:find("lua") and syn == "lua" then return true end
+    if pat:find("php") and syn == "php" then return true end
+    if (pat:find("sh") or pat:find("bash")) and (syn == "sh" or syn == "bash" or syn == "shell") then return true end
+    if pat:find("cs") and (syn == "c#" or syn == "csharp") then return true end
+    if pat:find("xml") and syn == "xml" then return true end
     if pat:find("sql") and syn == "sql" then return true end
     if pat:find("docker") and syn == "docker" then return true end
     if pat:find("ya?ml") and syn == "yaml" then return true end
@@ -280,30 +344,66 @@ local function update_suggestions()
   local filename = doc.filename or ""
   local syntax_name = doc.syntax and doc.syntax.name or ""
 
+  -- Detect member access (`.`, `->`, `::`, Lua `:`) and import contexts
+  local line, col = doc:get_selection()
+  local import_ctx = (import_ac and config.plugins.autocomplete.import_autocomplete ~= false)
+    and import_ac.detect_context(doc, line, col) or nil
+  local is_strict_import = import_ctx ~= nil and import_ctx.strict == true
+  if import_ctx and import_ctx.partial ~= nil then
+    partial = import_ctx.partial
+  end
+  local is_member_access = (not import_ctx) and is_member_access_at(doc, line, col, partial)
+
   local all_items = {}
+  local has_lsp_items = false
 
-  -- 1. Direct syntax keyword symbols for instantaneous matching
-  if doc.syntax and doc.syntax.symbols then
-    for sym, sym_type in pairs(doc.syntax.symbols) do
-      local label = (type(sym_type) == "string" and #sym_type > 0) and sym_type or "Keyword"
-      table.insert(all_items, setmetatable({ text = sym, info = label }, mt))
+  -- 0. Project-local import & export helper (instant, works before LSP warms up)
+  if import_ac and config.plugins.autocomplete.import_autocomplete ~= false then
+    local imp_items, _ = import_ac.get_suggestions(doc, line, col, import_ctx)
+    for _, it in ipairs(imp_items) do
+      table.insert(all_items, it)
     end
   end
 
-  -- 2. Registered plugins, snippets, and open-docs symbols
-  for _, v in pairs(autocomplete.map) do
-    if matches_filter(filename, syntax_name, v.files) then
-      for _, item in pairs(v.items) do
-        table.insert(all_items, item)
-      end
-    end
-  end
-
-  -- 3. LSP completions when active
+  -- 1. LSP completions first (authoritative semantic results from Pyright / TSServer / etc.)
   for _, v in pairs(autocomplete.map_manually) do
     if matches_filter(filename, syntax_name, v.files) then
       for _, item in pairs(v.items) do
         table.insert(all_items, item)
+        has_lsp_items = true
+      end
+    end
+  end
+
+  if is_strict_import then
+    -- In import statements (`from X import `, `import { } from "./X"`, `"./"`), never mix keywords or buffer noise
+    if #all_items == 0 then
+      suggestions = {}
+      core.redraw = true
+      return
+    end
+  elseif is_member_access then
+    -- After '.', never fall back to syntax keywords (dict/list/str) or arbitrary buffer words
+    if not has_lsp_items then
+      suggestions = {}
+      core.redraw = true
+      return
+    end
+  else
+    -- 2. Direct syntax keyword symbols for instantaneous matching
+    if doc.syntax and doc.syntax.symbols then
+      for sym, sym_type in pairs(doc.syntax.symbols) do
+        local label = (type(sym_type) == "string" and #sym_type > 0) and sym_type or "Keyword"
+        table.insert(all_items, setmetatable({ text = sym, info = label }, mt))
+      end
+    end
+
+    -- 3. Registered plugins, snippets, and open-docs symbols
+    for _, v in pairs(autocomplete.map) do
+      if matches_filter(filename, syntax_name, v.files) then
+        for _, item in pairs(v.items) do
+          table.insert(all_items, item)
+        end
       end
     end
   end
@@ -314,12 +414,21 @@ local function update_suggestions()
     return
   end
 
+  local use_ml = ml_ranker ~= nil and config.plugins.autocomplete.ml_ranking ~= false
+  local ml_ctx = use_ml and ml_ranker.extract_context(doc, line, col, partial, {
+    is_import = is_strict_import or (import_ctx ~= nil),
+    is_member = is_member_access,
+  }) or nil
+
   local needle = partial or ""
   local max_sug = config.plugins.autocomplete.max_suggestions or 100
   local filtered = {}
 
   if #needle == 0 then
     filtered = all_items
+    if use_ml then
+      ml_ranker.rank(filtered, ml_ctx)
+    end
   else
     local lower_needle = needle:lower()
     local exact = {}
@@ -345,16 +454,22 @@ local function update_suggestions()
       end
     end
 
-    local function sort_snippets_first(a, b)
-      local a_is_snip = (a.info == "Snippet" or a.info == "Tailwind") and 1 or 0
-      local b_is_snip = (b.info == "Snippet" or b.info == "Tailwind") and 1 or 0
-      if a_is_snip ~= b_is_snip then return a_is_snip > b_is_snip end
-      return (a._ltext or tostring(a.text):lower()) < (b._ltext or tostring(b.text):lower())
-    end
+    if use_ml then
+      ml_ranker.rank(exact, ml_ctx)
+      ml_ranker.rank(prefix, ml_ctx)
+      ml_ranker.rank(substr, ml_ctx)
+    else
+      local function sort_snippets_first(a, b)
+        local a_is_snip = (a.info == "Snippet" or a.info == "Tailwind") and 1 or 0
+        local b_is_snip = (b.info == "Snippet" or b.info == "Tailwind") and 1 or 0
+        if a_is_snip ~= b_is_snip then return a_is_snip > b_is_snip end
+        return (a._ltext or tostring(a.text):lower()) < (b._ltext or tostring(b.text):lower())
+      end
 
-    table.sort(exact, sort_snippets_first)
-    table.sort(prefix, sort_snippets_first)
-    table.sort(substr, sort_snippets_first)
+      table.sort(exact, sort_snippets_first)
+      table.sort(prefix, sort_snippets_first)
+      table.sort(substr, sort_snippets_first)
+    end
 
     for _, it in ipairs(exact) do table.insert(filtered, it) end
     for _, it in ipairs(prefix) do table.insert(filtered, it) end
@@ -414,8 +529,12 @@ local function get_suggestions_rect(av)
     if s then
       local text = tostring(s.text or s)
       local item_w = font:get_width(text) + (s.color and 18 * SCALE or 0)
-      if s.info and #tostring(s.info) > 0 then
-        item_w = item_w + style.font:get_width(tostring(s.info)) + (style.padding.x * 4) + (10 * SCALE)
+      local info_lbl = s.info and tostring(s.info) or ""
+      if s._ml_star then
+        info_lbl = (#info_lbl > 0) and ("★ " .. info_lbl) or "★"
+      end
+      if #info_lbl > 0 then
+        item_w = item_w + style.font:get_width(info_lbl) + (style.padding.x * 4) + (10 * SCALE)
       else
         item_w = item_w + (style.padding.x * 3) + (8 * SCALE)
       end
@@ -608,6 +727,9 @@ local function draw_suggestions_box(av)
     if not suggestions[i] then break end
     local s = suggestions[i]
     local info_text = s.info or ""
+    if s._ml_star then
+      info_text = (#info_text > 0) and ("★ " .. info_text) or "★"
+    end
     local info_size = #info_text > 0 and (style.font:get_width(info_text) + style.padding.x * 2) or style.padding.x
     local is_selected = (i == suggestions_idx)
     local color = is_selected and (style.accent or _COLOR_CACHE_6) or style.text
@@ -624,7 +746,7 @@ local function draw_suggestions_box(av)
     if s.color then
       local swatch_size = 11 * SCALE
       local swatch_y = y + (lh - swatch_size) / 2
-      renderer.draw_rect(item_start_x - 1, swatch_y - 1, swatch_size + 2, swatch_size + 2, _COLOR_CACHE_0)
+      renderer.draw_rect(item_start_x - 1, swatch_y - 1, swatch_size + 2, swatch_size + 2, style.divider or _COLOR_CACHE_0)
       renderer.draw_rect(item_start_x, swatch_y, swatch_size, swatch_size, s.color)
       item_start_x = item_start_x + swatch_size + 6 * SCALE
     end
@@ -643,7 +765,9 @@ local function draw_suggestions_box(av)
 
     if #info_text > 0 then
       local badge_color = style.dim
-      if info_text:lower():find("snippet") then
+      if s._ml_star then
+        badge_color = style.warn or _COLOR_CACHE_2
+      elseif info_text:lower():find("snippet") then
         badge_color = is_selected and (style.accent or _COLOR_CACHE_6) or _COLOR_CACHE_7
       elseif info_text:lower():find("tailwind") or info_text:lower():find("color") then
         badge_color = _COLOR_CACHE_9
@@ -702,7 +826,22 @@ end
 local function show_autocomplete()
   local av = get_active_view()
   if av and av.doc and not is_command_view_active() and not is_assessment_active() then
+    local line, col = av.doc:get_selection()
+    local import_ctx = (import_ac and config.plugins.autocomplete.import_autocomplete ~= false)
+      and import_ac.detect_context(av.doc, line, col) or nil
+    if import_ctx and import_ctx.strict then
+      partial = import_ctx.partial or ""
+      update_suggestions()
+      last_line, last_col = av.doc:get_selection()
+      return
+    end
     partial = get_partial_symbol()
+    local is_member_access = is_member_access_at(av.doc, line, col, partial)
+    if is_member_access and not triggered_manually then
+      -- Clear stale non-LSP popup; LSP completion will reopen with real member symbols
+      reset_suggestions()
+      return
+    end
     local min_len = config.plugins.autocomplete.min_len or 1
 
     if #partial >= min_len or triggered_manually then
@@ -923,7 +1062,14 @@ function autocomplete.complete(completions, on_close)
 end
 
 function autocomplete.can_complete()
-  return #partial >= (config.plugins.autocomplete.min_len or 1)
+  if #partial >= (config.plugins.autocomplete.min_len or 1) then return true end
+  local av = get_active_view()
+  if av and av.doc and import_ac and config.plugins.autocomplete.import_autocomplete ~= false then
+    local line, col = av.doc:get_selection()
+    local ctx = import_ac.detect_context(av.doc, line, col)
+    if ctx and ctx.strict then return true end
+  end
+  return false
 end
 
 -- Key Commands
@@ -943,7 +1089,19 @@ command.add(nil, {
         command.perform("lsp:complete")
       end
     end
-  end
+  end,
+  ["autocomplete:reset-ml-model"] = function()
+    if ml_ranker and ml_ranker.reset then
+      ml_ranker.reset()
+      core.log("[IntelliSense ML] Model cleared.")
+    end
+  end,
+  ["autocomplete:ml-stats"] = function()
+    if ml_ranker and ml_ranker.stats then
+      local st = ml_ranker.stats()
+      core.log("[IntelliSense ML] %d languages, %d symbols, %d contexts (dirty=%s)", st.langs, st.symbols, st.contexts, tostring(st.dirty))
+    end
+  end,
 })
 
 command.add(predicate, {
@@ -951,6 +1109,11 @@ command.add(predicate, {
     local doc = dv.doc
     local item = suggestions[suggestions_idx]
     if not item then return end
+    if ml_ranker and config.plugins.autocomplete.ml_ranking ~= false then
+      local ml_line, ml_col = doc:get_selection()
+      local ml_ctx = ml_ranker.extract_context(doc, ml_line, ml_col, get_partial_symbol())
+      ml_ranker.record(item.text, ml_ctx)
+    end
     local inserted = false
     if item.onselect then
       inserted = item.onselect(suggestions_idx, item)

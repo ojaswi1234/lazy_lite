@@ -11,18 +11,32 @@ local json = require "plugins.lsp.json"
 
 local util = {}
 
+local function normalize_key(path)
+  if not path or path == "" then return "" end
+  local p = (common.normalize_path(path) or path):gsub("\\", "/")
+  if PLATFORM == "Windows" then p = p:lower() end
+  return p
+end
+
+---Get the open core.doc matching an absolute filename (case-insensitive on Windows).
+---@param abs_filename string
+---@return core.doc|nil
+function util.get_open_doc(abs_filename)
+  local target = normalize_key(abs_filename)
+  if target == "" then return nil end
+  for _, doc in ipairs(core.docs) do
+    ---@cast doc core.doc
+    if doc.abs_filename and normalize_key(doc.abs_filename) == target then
+      return doc
+    end
+  end
+  return nil
+end
+
 ---Check if the given file is currently opened on the editor.
 ---@param abs_filename string
 function util.doc_is_open(abs_filename)
-  -- Normalize path format to the one used by normal docs
-  abs_filename = common.normalize_path(abs_filename) or abs_filename
-  for _, doc in ipairs(core.docs) do
-    ---@cast doc core.doc
-    if doc.abs_filename == abs_filename then
-      return true;
-    end
-  end
-  return false
+  return util.get_open_doc(abs_filename) ~= nil
 end
 
 ---Converts a utf-8 column position into the equivalent utf-16 position.
@@ -235,6 +249,11 @@ function util.toselection(range, doc)
   local col2 = range['end'].character + 1
 
   if doc then
+    local max_line = doc.lines and #doc.lines or line1
+    if max_line > 0 then
+      line1 = common.clamp(line1, 1, max_line)
+      line2 = common.clamp(line2, 1, max_line)
+    end
     col1 = util.doc_utf16_to_utf8(doc, line1, col1)
     col2 = util.doc_utf16_to_utf8(doc, line2, col2)
   end

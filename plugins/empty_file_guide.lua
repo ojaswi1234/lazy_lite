@@ -326,41 +326,53 @@ end
 
 local function get_theme_palette()
   local bg = style.background or _COLOR_CACHE_19
+  local fg = style.text
+  local dm = style.dim
+  local ac = style.accent
   local lum = 0.299 * (bg[1] or 0) + 0.587 * (bg[2] or 0) + 0.114 * (bg[3] or 0)
   local is_dark = lum < 128
 
+  local function with_a(col, a, fb)
+    local c = col or fb
+    return { c[1] or 128, c[2] or 128, c[3] or 128, a }
+  end
+
   if is_dark then
+    local card = style.background2 or { math.max(0, bg[1] - 4), math.max(0, bg[2] - 4), math.max(0, bg[3] - 4) }
+    local acc = ac or _COLOR_CACHE_1
     return {
-      card_bg      = { math.max(0, bg[1] - 4), math.max(0, bg[2] - 4), math.max(0, bg[3] - 4), 220 },
-      border_col   = _COLOR_CACHE_18,
-      badge_bg     = { (style.accent and style.accent[1] or 104), (style.accent and style.accent[2] or 193), (style.accent and style.accent[3] or 113), 35 },
-      badge_text   = style.accent or _COLOR_CACHE_1,
-      title_col    = _COLOR_CACHE_17,
-      desc_col     = _COLOR_CACHE_14,
-      sec_hdr_col  = style.accent or _COLOR_CACHE_22,
-      key_bg       = _COLOR_CACHE_3,
-      key_border   = _COLOR_CACHE_20,
-      key_text     = _COLOR_CACHE_6,
-      label_col    = _COLOR_CACHE_21,
-      hint_col     = _COLOR_CACHE_16,
-      divider_col  = _COLOR_CACHE_11
+      card_bg      = with_a(card, 232),
+      border_col   = style.divider or _COLOR_CACHE_18,
+      badge_bg     = with_a(acc, 40),
+      badge_text   = acc,
+      title_col    = fg or _COLOR_CACHE_17,
+      desc_col     = dm or _COLOR_CACHE_14,
+      sec_hdr_col  = acc,
+      key_bg       = style.background3 or _COLOR_CACHE_3,
+      key_border   = style.divider or _COLOR_CACHE_20,
+      key_text     = fg or _COLOR_CACHE_6,
+      label_col    = fg or _COLOR_CACHE_21,
+      hint_col     = dm or _COLOR_CACHE_16,
+      divider_col  = style.divider or _COLOR_CACHE_11
     }
   else
-    -- Light Theme
+    -- Light Theme: derive crisp high-contrast ink & subtle warm card from active light style
+    local card = style.background2 or { math.max(0, bg[1] - 8), math.max(0, bg[2] - 8), math.max(0, bg[3] - 8) }
+    local acc = ac or _COLOR_CACHE_7
     return {
-      card_bg      = { math.min(255, bg[1] + 6), math.min(255, bg[2] + 6), math.min(255, bg[3] + 6), 230 },
-      border_col   = _COLOR_CACHE_15,
-      badge_bg     = { (style.accent and style.accent[1] or 60), (style.accent and style.accent[2] or 130), (style.accent and style.accent[3] or 90), 30 },
-      badge_text   = style.accent or _COLOR_CACHE_7,
-      title_col    = _COLOR_CACHE_8,
-      desc_col     = _COLOR_CACHE_4,
-      sec_hdr_col  = style.accent or _COLOR_CACHE_9,
-      key_bg       = _COLOR_CACHE_2,
-      key_border   = _COLOR_CACHE_0,
-      key_text     = _COLOR_CACHE_13,
-      label_col    = _COLOR_CACHE_10,
-      hint_col     = _COLOR_CACHE_12,
-      divider_col  = _COLOR_CACHE_5
+      card_bg      = with_a(card, 240),
+      border_col   = style.divider or _COLOR_CACHE_15,
+      badge_bg     = with_a(acc, 32),
+      badge_text   = acc,
+      title_col    = fg or _COLOR_CACHE_8,
+      desc_col     = dm or _COLOR_CACHE_4,
+      sec_hdr_col  = acc,
+      key_bg       = style.background3 or _COLOR_CACHE_2,
+      key_border   = style.divider or _COLOR_CACHE_0,
+      key_text     = fg or _COLOR_CACHE_13,
+      label_col    = fg or _COLOR_CACHE_10,
+      hint_col     = dm or _COLOR_CACHE_12,
+      divider_col  = style.divider or _COLOR_CACHE_5
     }
   end
 end

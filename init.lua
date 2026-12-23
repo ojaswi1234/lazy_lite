@@ -1,3 +1,4 @@
+-- [[ LazyLite Configuration ]]
 -- ~/.config/lite-xl/init.lua
 -- Dynamic theme and layout configuration for Lite-XL
 -- Load order is critical — do NOT reorder these blocks.
@@ -12,7 +13,7 @@ local common  = require "core.common"
 -- Idempotency guard: plugins.settings invokes core.load_user_directory() during core.run()
 if core._mossy_init_loaded then
   config.fps = config.fps or 60
-  config.animation_rate = 2.2
+  config.animation_rate = config.animation_rate or 2.2
   return
 end
 core._mossy_init_loaded = true
@@ -355,7 +356,7 @@ config.file_size_limit        = 10
 config.ignore_files           = {
   "^%.git$", "^node_modules$", "^__pycache__$", "^%.DS_Store$",
   "^venv$", "^%.venv$", "^build$", "^dist$", "^%.next$", "^vendor$",
-  "^%.gemini$", "^AppData$", "^%.config$", "^%.cache$", "^%.vscode$",
+  "^%.gemini$", "^AppData$", "^%.config$", "^%.cache$",
   "^%.npm$", "^%.rustup$", "^%.cargo$", "^%.antigravity$", "^tempfiles$",
   "^NTUSER%.DAT", "^ntuser%.dat", "%.tmp$", "%.log$", "%.cache$"
 }
@@ -401,8 +402,134 @@ function Node:draw_tabs(...)
   return res
 end
 
-local TreeView_ok, TreeView = pcall(require, "plugins.treeview")
-if TreeView_ok then
+-- Universal user_settings.lua pre-hydration BEFORE any plugin is required from init.lua.
+-- Guarantees disabled_plugins AND all saved toggles/dropdowns/numbers/strings are already
+-- in `config` from line 1 of every plugin (instead of waiting until core.run() merge_settings).
+do
+  local SKIP_ROOT_KEYS = {
+    disabled_plugins = true,
+    enabled_plugins = true,
+    custom_keybindings = true,
+    theme = true,
+  }
+  local function is_font_spec(tbl)
+    return type(tbl) == "table" and type(tbl.fonts) == "table" and type(tbl.options) == "table"
+  end
+  local function deep_hydrate(dst, src, is_plugins_map)
+    for k, v in pairs(src) do
+      if is_plugins_map then
+        -- Never overwrite disabled plugins (config.plugins.<name> == false)
+        if dst[k] ~= false and type(v) == "table" and not is_font_spec(v) then
+          if type(dst[k]) ~= "table" then dst[k] = {} end
+          deep_hydrate(dst[k], v, false)
+        elseif dst[k] ~= false and type(v) ~= "table" then
+          dst[k] = v
+        end
+      else
+        if type(v) == "table" and not is_font_spec(v) then
+          -- Only recurse into config maps; replace arrays (e.g. list_strings) wholesale
+          if #v > 0 then
+            dst[k] = v
+          else
+            if type(dst[k]) ~= "table" then dst[k] = {} end
+            deep_hydrate(dst[k], v, false)
+          end
+        elseif not is_font_spec(v) then
+          dst[k] = v
+        end
+      end
+    end
+  end
+
+  local ok_us, us_tbl = pcall(dofile, USERDIR .. "/user_settings.lua")
+  if ok_us and type(us_tbl) == "table" and type(us_tbl.config) == "table" then
+    local disabled = us_tbl.config.disabled_plugins
+    if type(disabled) == "table" then
+      for name, is_disabled in pairs(disabled) do
+        if is_disabled and name ~= "settings" and not package.loaded["plugins." .. name] then
+          config.plugins[name] = false
+        end
+      end
+    end
+    for k, v in pairs(us_tbl.config) do
+      if not SKIP_ROOT_KEYS[k] and not is_font_spec(v) then
+        if k == "plugins" and type(v) == "table" then
+          deep_hydrate(config.plugins, v, true)
+        elseif type(v) == "table" then
+          if #v > 0 then
+            config[k] = v
+          else
+            if type(config[k]) ~= "table" then config[k] = {} end
+            deep_hydrate(config[k], v, false)
+          end
+        else
+          config[k] = v
+        end
+      end
+    end
+  end
+end
+
+-- Diagnostic command to audit all registered Settings options at runtime
+command.add(nil, {
+  ["settings:audit"] = function()
+    local ok_s, s = pcall(require, "plugins.settings")
+    if not ok_s or type(s) ~= "table" then
+      core.warn("[Settings Audit] plugins.settings not available.")
+      return
+    end
+    local total, issues = 0, {}
+    local function check_opt(scope, opt, pname)
+      total = total + 1
+      local full_path = pname and ("plugins." .. pname .. "." .. tostring(opt.path)) or tostring(opt.path)
+      local t = (type(opt.type) == "string") and s.type[opt.type:upper()] or opt.type
+      if type(t) ~= "number" then
+        issues[#issues + 1] = string.format("%s [%s]: invalid type %s", full_path, scope, tostring(opt.type))
+        return
+      end
+      if t ~= s.type.BUTTON and (not opt.path or opt.path == "") then
+        issues[#issues + 1] = string.format("[%s]: missing path for '%s'", scope, tostring(opt.label))
+        return
+      end
+      local cur = config
+      for seg in full_path:gmatch("[^%.]+") do
+        cur = (type(cur) == "table") and cur[seg] or nil
+      end
+      if cur == nil then cur = opt.default end
+      if t == s.type.TOGGLE and cur ~= nil and type(cur) ~= "boolean" then
+        issues[#issues + 1] = string.format("%s: expected boolean, got %s", full_path, type(cur))
+      elseif t == s.type.SELECTION and type(opt.values) == "table" then
+        local matched = false
+        for _, pair in ipairs(opt.values) do
+          if pair[2] == cur then matched = true; break end
+        end
+        if not matched then
+          issues[#issues + 1] = string.format("%s: dropdown value %q not in options", full_path, tostring(cur))
+        end
+      end
+    end
+    for _, sec in ipairs(s.sections or {}) do
+      for _, opt in ipairs((s.core and s.core[sec]) or {}) do check_opt("Core/" .. sec, opt, nil) end
+    end
+    for _, sec in ipairs(s.plugin_sections or {}) do
+      for pname, opts in pairs((s.plugins and s.plugins[sec]) or {}) do
+        for _, opt in ipairs(opts) do check_opt("Plugin/" .. sec, opt, pname) end
+      end
+    end
+    if #issues == 0 then
+      core.log("[Settings Audit] OK — %d options checked, 0 issues.", total)
+    else
+      core.warn("[Settings Audit] %d/%d issues found (see log).", #issues, total)
+      for _, iss in ipairs(issues) do core.log_quiet("[Settings Audit] " .. iss) end
+    end
+  end,
+})
+
+local TreeView_ok, TreeView = false, nil
+if config.plugins.treeview ~= false then
+  TreeView_ok, TreeView = pcall(require, "plugins.treeview")
+end
+if TreeView_ok and TreeView then
   local old_tv_draw = TreeView.draw
   function TreeView:draw(...)
     local old_bg2 = style.background2
@@ -447,8 +574,11 @@ if TitleView_ok then
   end
 end
 
-local ToolbarView_ok, ToolbarView = pcall(require, "plugins.toolbarview")
-if ToolbarView_ok then
+local ToolbarView_ok, ToolbarView = false, nil
+if config.plugins.toolbarview ~= false then
+  ToolbarView_ok, ToolbarView = pcall(require, "plugins.toolbarview")
+end
+if ToolbarView_ok and ToolbarView then
   local old_toolbar_draw = ToolbarView.draw
   function ToolbarView:draw(...)
     local old_bg2 = style.background2
@@ -473,6 +603,12 @@ end
 -- ── 6. Custom plugins ─────────────────────────────────────────────────────────
 -- mossy_icons must load before mossy_treeview (dependency order)
 local function safe_require(mod)
+  if type(mod) == "string" then
+    local plugin_name = mod:match("^plugins%.(.+)$")
+    if plugin_name and config.plugins[plugin_name] == false then
+      return
+    end
+  end
   local ok, err = pcall(require, mod)
   if not ok then
     core.warn("Failed to load %s: %s", mod, tostring(err))
@@ -592,19 +728,107 @@ end
 -- When switching themes, Lua doesn't delete unknown keys from the style table.
 -- We hook module reloading to explicitly wipe custom theme override properties
 -- so colors from previous themes don't permanently bleed into newly selected themes.
+local function remap_widget_theme_tree(w, old_map, visited)
+  if type(w) ~= "table" or visited[w] then return end
+  visited[w] = true
+  for k, old_tbl in pairs(old_map) do
+    local new_tbl = style[k]
+    if old_tbl and new_tbl and old_tbl ~= new_tbl then
+      if w.foreground_color == old_tbl then w.foreground_color = new_tbl end
+      if w.background_color == old_tbl then w.background_color = new_tbl end
+      if w.hover_text == old_tbl then w.hover_text = nil end
+      if w.hover_back == old_tbl then w.hover_back = nil end
+      if type(w.border) == "table" and w.border.color == old_tbl then
+        w.border.color = new_tbl
+      end
+    end
+  end
+  if type(w.panes) == "table" then
+    for _, pane in ipairs(w.panes) do
+      if type(pane) == "table" and pane.tab then
+        pane.tab.background_color = style.background
+        pane.tab.foreground_color = (pane == w.active_pane) and style.accent or style.text
+      end
+    end
+  end
+  if type(w.childs) == "table" then
+    for _, c in ipairs(w.childs) do
+      remap_widget_theme_tree(c, old_map, visited)
+    end
+  end
+end
+
+local function refresh_theme_dependents(old_map)
+  local bg = style.background
+  if type(bg) == "table" then
+    local is_light = (0.299 * (bg[1] or 0) + 0.587 * (bg[2] or 0) + 0.114 * (bg[3] or 0)) > 128
+    style.scrollbar_track = style.scrollbar_track or style.background2
+    style.good     = style.good     or { common.color(is_light and "#1E7E34" or "#72b886") }
+    style.warn     = style.warn     or { common.color(is_light and "#B45309" or "#FFA94D") }
+    style.error    = style.error    or { common.color(is_light and "#C81E1E" or "#FF5555") }
+    style.modified = style.modified or { common.color(is_light and "#0369A1" or "#38BDF8") }
+    style.nagbar   = style.nagbar   or { common.color(is_light and "#DC2626" or "#E03131") }
+    style.nagbar_text = style.nagbar_text or { common.color("#FFFFFF") }
+    style.nagbar_dim  = style.nagbar_dim  or { 0, 0, 0, 115 }
+    style.drag_overlay = style.drag_overlay or { is_light and 0 or 255, is_light and 0 or 255, is_light and 0 or 255, 25 }
+    style.drag_overlay_tab = style.drag_overlay_tab or style.accent
+  end
+
+  local s_mod = package.loaded["plugins.settings"]
+  if type(s_mod) == "table" and s_mod.ui then
+    remap_widget_theme_tree(s_mod.ui, old_map, {})
+    if s_mod.ui.update then pcall(s_mod.ui.update, s_mod.ui) end
+  end
+  local w_ok, Widget = pcall(require, "libraries.widget")
+  if w_ok and Widget and type(Widget.floating_widgets) == "table" then
+    for _, fw in ipairs(Widget.floating_widgets) do
+      remap_widget_theme_tree(fw, old_map, {})
+    end
+  end
+end
+
 local old_reload = core.reload_module
 function core.reload_module(name)
-  if type(name) == "string" and name:match("^colors%.") then
+  local is_color = type(name) == "string" and name:match("^colors%.")
+  local old_map
+  if is_color then
+    old_map = {
+      text = style.text,
+      dim = style.dim,
+      accent = style.accent,
+      background = style.background,
+      background2 = style.background2,
+      background3 = style.background3,
+      divider = style.divider,
+      caret = style.caret,
+      line_highlight = style.line_highlight,
+    }
     style.mossy = nil
+    style.theme_fx = nil
     style.tab_bar_background = nil
     style.titlebar_background = nil
     style.titlebar_text = nil
+    style.scrollbar_track = nil
+    style.good = nil
+    style.warn = nil
+    style.error = nil
+    style.modified = nil
+    style.nagbar = nil
+    style.nagbar_text = nil
+    style.nagbar_dim = nil
+    style.drag_overlay = nil
+    style.drag_overlay_tab = nil
   end
-  return old_reload(name)
+  local res = old_reload(name)
+  if is_color then
+    refresh_theme_dependents(old_map)
+  end
+  return res
 end
 
 function core.set_theme(theme_name)
   style.mossy = nil
+  style.theme_fx = nil
   style.tab_bar_background = nil
   style.titlebar_background = nil
   style.titlebar_text = nil
@@ -729,10 +953,114 @@ config.animation_rate = 2.2
 collectgarbage("setpause", 150)
 collectgarbage("setstepmul", 160)
 
--- Disable LSP autostart
-if not config.plugins.lsp then config.plugins.lsp = {} end
-config.plugins.lsp.autostart_server = false
+-- Disable LSP autostart by default unless overridden in user_settings.lua
+if config.plugins.lsp ~= false then
+  if not config.plugins.lsp then config.plugins.lsp = {} end
+  if config.plugins.lsp.autostart_server == nil then
+    config.plugins.lsp.autostart_server = false
+  end
+end
 
 -- [[ LazyLite API Fallback ]]
 config.ai_sidebar = config.ai_sidebar or {}
-config.ai_sidebar.active_tool = "cloud_api"
+if not config.ai_sidebar.active_tool then
+  config.ai_sidebar.active_tool = "cloud_api"
+end
+
+-- ── 16. Global Touchpad & MouseWheel Scroll Reliability Guard ─────────────────
+do
+  local last_win_focus = system.window_has_focus and system.window_has_focus()
+
+  local function clear_all_modkeys()
+    if type(keymap.modkeys) == "table" then
+      for k, _ in pairs(keymap.modkeys) do
+        keymap.modkeys[k] = false
+      end
+    end
+  end
+
+  local suppress_altgr_text_until = 0
+  local orig_core_on_event = core.on_event
+  function core.on_event(ev_type, ...)
+    if ev_type == "keypressed" then
+      local mods = keymap.modkeys
+      if mods and (mods["altgr"] or (mods["ctrl"] and mods["alt"])) then
+        -- Windows sends a paired AltGr textinput (e.g. U+0325 '̥' on Ctrl+Alt+L); suppress it briefly
+        suppress_altgr_text_until = system.get_time() + 0.08
+      end
+    elseif ev_type == "textinput" then
+      local txt = ...
+      if txt == "\u{0325}" or (system.get_time() <= suppress_altgr_text_until) then
+        local mods = keymap.modkeys
+        if txt == "\u{0325}" or (mods and (mods["altgr"] or (mods["ctrl"] and mods["alt"]))) then
+          suppress_altgr_text_until = 0
+          return true
+        end
+      end
+    end
+    if system.window_has_focus then
+      local has_focus = system.window_has_focus()
+      if has_focus ~= last_win_focus then
+        last_win_focus = has_focus
+        clear_all_modkeys()
+        if core.root_view then
+          core.root_view.dragged_divider = nil
+          core.root_view.dragged_node = nil
+        end
+      end
+      if not has_focus and (ev_type == "mousewheel" or ev_type == "mousemoved") then
+        clear_all_modkeys()
+      end
+    end
+    return orig_core_on_event(ev_type, ...)
+  end
+
+  local orig_keymap_on_mouse_wheel = keymap.on_mouse_wheel
+  function keymap.on_mouse_wheel(delta_y, delta_x, ...)
+    local res = orig_keymap_on_mouse_wheel(delta_y, delta_x, ...)
+    if not res and type(keymap.modkeys) == "table" then
+      -- Recover cleanly if alt / altgr got stuck from OS shortcuts (e.g. Alt+Tab / 3-finger swipe)
+      if keymap.modkeys["alt"] or keymap.modkeys["altgr"] then
+        keymap.modkeys["alt"] = false
+        keymap.modkeys["altgr"] = false
+        res = orig_keymap_on_mouse_wheel(delta_y, delta_x, ...)
+      end
+    end
+    return res
+  end
+
+  local function resolve_scrollable_target()
+    local rv = core.root_view
+    local ov = rv and rv.overlapping_node and rv.overlapping_node.active_view
+    if ov and ov.scrollable and not (ov == core.nag_view and not (core.nag_view and core.nag_view.visible)) then
+      return ov
+    end
+    if not rv or not rv.overlapping_node
+       or (rv.mouse and rv.mouse.x == 0 and rv.mouse.y == 0)
+       or (ov == core.nag_view and not (core.nag_view and core.nag_view.visible)) then
+      local av = core.active_view
+      if av and av.scrollable then return av end
+    end
+    return ov or core.active_view
+  end
+
+  command.add(nil, {
+    ["root:scroll"] = function(delta)
+      local view = resolve_scrollable_target()
+      if view and view.scrollable and delta and delta ~= 0 then
+        view.scroll.to.y = view.scroll.to.y + delta * -config.mouse_wheel_scroll
+        return true
+      end
+      return false
+    end,
+    ["root:horizontal-scroll"] = function(delta)
+      local view = resolve_scrollable_target()
+      if view and view.scrollable and delta and delta ~= 0 then
+        view.scroll.to.x = view.scroll.to.x + delta * -config.mouse_wheel_scroll
+        return true
+      end
+      return false
+    end,
+  })
+end
+-- [[ End LazyLite Configuration ]]

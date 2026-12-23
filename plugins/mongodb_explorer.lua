@@ -1257,11 +1257,31 @@ function store.start_server(callback)
         local f = io.open(mp, "r")
         if f or mp == "mongod.exe" then
           if f then f:close() end
-          local ok, p = pcall(process.start, { mp, "--dbpath", data_dir, "--logpath", log_file, "--logappend", "--bind_ip", "127.0.0.1", "--port", "27017" })
+          -- Always launch mongod.exe completely detached via WMI Win32_Process.Create
+          -- so it survives Lite XL exiting when `autostop_on_exit` is OFF (even if toggled after launch).
+          local cmd_line = string.format(
+            '"%s" --dbpath "%s" --logpath "%s" --logappend --bind_ip 127.0.0.1 --port 27017',
+            mp, data_dir, log_file
+          )
+          local esc_cmd = cmd_line:gsub("'", "''")
+          local ps_cmd = string.format(
+            "$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ShowWindow=[uint16]0} -ClientOnly; "
+              .. "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '%s'; ProcessStartupInformation = $si }; "
+              .. "if ($r -and $r.ReturnValue -eq 0) { exit 0 } else { exit 1 }",
+            esc_cmd
+          )
+          local ok, p = pcall(process.start, { "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd })
           if ok and p then
-            store.mongod_proc = p
-            started = true
-            break
+            local t0 = system.get_time()
+            while p:running() and (system.get_time() - t0) < 4 do
+              coroutine.yield(0.05)
+            end
+            if not p:running() and p:returncode() == 0 then
+              store.mongod_proc = nil
+              store.mongod_detached_started = true
+              started = true
+              break
+            end
           end
         end
       end
@@ -3308,12 +3328,21 @@ if (__targetDb && typeof db !== 'undefined' && db.getSiblingDB) {
 })
 
 -- ============================================================================
--- Auto-Stop Server on Lite XL Exit (Never Autostarts on Open)
+-- Optional Autostart & Auto-Stop Server on Lite XL Lifecycle
 -- ============================================================================
+core.add_thread(function()
+  coroutine.yield(1.0)
+  if config.plugins.mongodb_explorer and config.plugins.mongodb_explorer.autostart_server == true then
+    if store.server_status ~= "running" then
+      command.perform("mongodb_explorer:start-server")
+    end
+  end
+end)
+
 local old_core_quit = core.quit
 function core.quit(force)
   if config.plugins.mongodb_explorer.autostop_on_exit ~= false then
-    if store.server_status == "running" then
+    if store.server_status == "running" or store.server_status == "starting" or store.mongod_detached_started then
       pcall(function()
         local is_windows = (PLATFORM == "Windows" or os.getenv("OS") == "Windows_NT" or package.config:sub(1,1) == "\\")
         if is_windows then
@@ -3459,9 +3488,20 @@ if ok_cm and menu and menu.register then
   local ok_core_cm, ContextMenu = pcall(require, "core.contextmenu")
   local DIVIDER = (ok_core_cm and ContextMenu.DIVIDER) or {}
 
+  local function mongo_node_type(x, y, expected_type)
+    if not explorer_view or core.active_view ~= explorer_view then return false end
+    if not x or not y then return false end
+    local hit = explorer_view:hit_test_row(x, y)
+    if hit then
+      store.selected_node = hit
+      return hit.type == expected_type
+    end
+    return false
+  end
+
   -- Database context menu
   menu:register(function(x, y)
-    return store.selected_node and store.selected_node.type == "database"
+    return mongo_node_type(x, y, "database")
   end, {
     { text = "+ Create Collection", command = "mongodb_explorer:create-collection" },
     { text = "⚡ Open Scratchpad", command = "mongodb_explorer:new-scratchpad" },
@@ -3471,7 +3511,7 @@ if ok_cm and menu and menu.register then
 
   -- Collection context menu
   menu:register(function(x, y)
-    return store.selected_node and store.selected_node.type == "collection"
+    return mongo_node_type(x, y, "collection")
   end, {
     { text = "📊 View Documents (Table)", command = "mongodb_explorer:view-documents" },
     { text = "➕ Insert Document", command = "mongodb_explorer:insert-document" },
@@ -3485,7 +3525,7 @@ if ok_cm and menu and menu.register then
 
   -- Document / Record context menu
   menu:register(function(x, y)
-    return store.selected_node and store.selected_node.type == "document"
+    return mongo_node_type(x, y, "document")
   end, {
     { text = "✏️ Edit Record", command = "mongodb_explorer:open-document-editor" },
     { text = "🗑 Delete Record", command = "mongodb_explorer:delete-document" },
@@ -3495,7 +3535,7 @@ if ok_cm and menu and menu.register then
 
   -- Connection context menu
   menu:register(function(x, y)
-    return store.selected_node and store.selected_node.type == "connection"
+    return mongo_node_type(x, y, "connection")
   end, {
     { text = "Connect / Disconnect", command = "mongodb_explorer:toggle-connect" },
     { text = "🔄 Refresh", command = "mongodb_explorer:refresh" },

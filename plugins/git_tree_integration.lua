@@ -8,6 +8,8 @@ local _COLOR_CACHE_1 = { 220, 180, 80, 255 }
 local _COLOR_CACHE_2 = { 220, 100, 100, 255 }
 local style = require "core.style"
 local common = require "core.common"
+local config = require "core.config"
+if config.plugins.treeview == false then return end
 local treeview = require "plugins.treeview"
 
 -- Global state for git file statuses
@@ -91,13 +93,19 @@ end
 -- Force ghost files into dir.files dynamically
 local old_check_cache = treeview.check_cache
 function treeview:check_cache()
+    -- Capture dirty state before old_check_cache resets dir.is_dirty = false
+    local dirty_dirs = {}
+    for _, dir in ipairs(core.project_directories) do
+      if dir.is_dirty then dirty_dirs[dir] = true end
+    end
     old_check_cache(self)
     
     -- Inject ghost files into core.project_directories
     for _, dir in ipairs(core.project_directories) do
       if dir.files then
         local current_version = core.git_ghost_status_version or 0
-        if dir._git_ghost_table == dir.files and dir._git_ghost_version == current_version then
+        local rt_gen = dir._rt_gen or 0
+        if not dirty_dirs[dir] and dir._git_ghost_table == dir.files and dir._git_ghost_version == current_version and dir._git_last_rt_gen == rt_gen then
           goto skip_injection
         end
         
@@ -205,6 +213,7 @@ function treeview:check_cache()
         
         dir._git_ghost_table = dir.files
         dir._git_ghost_version = current_version
+        dir._git_last_rt_gen = rt_gen
         ::skip_injection::
       end
     end

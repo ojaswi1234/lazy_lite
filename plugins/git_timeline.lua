@@ -7,11 +7,16 @@ local common   = require "core.common"
 local command  = require "core.command"
 local style    = require "core.style"
 local View     = require "core.view"
-local treeview = require "plugins.treeview"
+local config   = require "core.config"
+local treeview = nil
+if config.plugins.treeview ~= false then
+  local ok_tv, tv_mod = pcall(require, "plugins.treeview")
+  if ok_tv then treeview = tv_mod end
+end
 local git_core = require "libraries.git_core"
 
 -- Read-only cached color palette (never mutate these tables!)
-local C = {
+local C_DARK = {
   red       = { 240, 100, 100, 255 },
   red_bg    = { 220,  75,  75,  45 },
   purple    = { 175, 130, 245, 255 },
@@ -32,6 +37,46 @@ local C = {
   pill_hov  = { 255, 255, 255,  36 },
   black     = {   0,   0,   0, 255 },
 }
+
+local C_LIGHT = {
+  red       = { 185,  32,  32, 255 },
+  red_bg    = { 220,  55,  55,  32 },
+  purple    = { 112,  52, 178, 255 },
+  purple_bg = { 130,  70, 195,  30 },
+  orange    = { 175,  88,   8, 255 },
+  orange_bg = { 205, 115,  20,  32 },
+  cyan      = {  12, 115, 132, 255 },
+  yellow    = { 145, 105,   0, 255 },
+  blue      = {  16,  92, 178, 255 },
+  blue_bg   = {  45, 120, 205,  30 },
+  green     = {  24, 126,  58, 255 },
+  green_bg  = {  40, 155,  80,  32 },
+  muted     = {  82,  92, 108, 255 },
+  white     = {  24,  30,  40, 255 },
+  row_hover = {   0,   0,   0,  14 },
+  row_div   = {   0,   0,   0,  26 },
+  pill_bg   = {   0,   0,   0,  18 },
+  pill_hov  = {   0,   0,   0,  36 },
+  black     = { 255, 255, 255, 255 },
+}
+
+-- Mutable view colors synchronized automatically with active theme luminance
+local C = {}
+for k, v in pairs(C_DARK) do
+  C[k] = { v[1], v[2], v[3], v[4] }
+end
+local _last_gt_is_light = nil
+local function sync_git_timeline_palette()
+  local bg = style.background2 or style.background
+  local is_light = type(bg) == "table" and (0.299 * (bg[1] or 0) + 0.587 * (bg[2] or 0) + 0.114 * (bg[3] or 0)) > 128
+  if is_light == _last_gt_is_light then return end
+  _last_gt_is_light = is_light
+  local src = is_light and C_LIGHT or C_DARK
+  for k, v in pairs(src) do
+    local dst = C[k]
+    dst[1], dst[2], dst[3], dst[4] = v[1], v[2], v[3], v[4]
+  end
+end
 
 local BRANCH_COLORS = {
   C.blue, C.green, C.orange, C.purple, C.red, C.cyan, C.yellow,
@@ -606,6 +651,7 @@ function GitTimelineView:get_scrollable_size()
 end
 
 function GitTimelineView:draw()
+  sync_git_timeline_palette()
   self:draw_background(style.background2 or style.background)
   self.hit_rects = {}
   self.fh = self.sf:get_height()
@@ -1801,7 +1847,7 @@ command.add(nil, {
       timeline_view = nil
     else
       timeline_view = GitTimelineView()
-      local node = core.root_view.root_node:get_node_for_view(treeview)
+      local node = treeview and core.root_view.root_node:get_node_for_view(treeview) or nil
       if node then
         node:split("down", timeline_view, { y = true }, true)
       else

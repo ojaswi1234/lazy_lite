@@ -5,6 +5,7 @@
 -- auggie, openhands, hermes, junie, cortex + more.
 
 local process = require "process"
+local system = require "system"
 
 local M = {}
 
@@ -258,7 +259,8 @@ M.REGISTRY = {
         a[#a+1] = "--no-editor-automation"
       end
 
-      local pdir = (require "core").project_dir or (os.getenv("PWD") or os.getenv("CD") or "")
+      local pdir = (cfg.project_dir and cfg.project_dir ~= "" and cfg.project_dir)
+                or (require "core").project_dir or (os.getenv("PWD") or os.getenv("CD") or "")
       if pdir ~= "" then
         a[#a+1] = "--workspace"; a[#a+1] = pdir
       end
@@ -1043,70 +1045,69 @@ M.REGISTRY = {
   },
 }
 
--- ── Detection (must be called inside a coroutine) ─────────────────────────────
+-- ── Detection (fast zero-subprocess PATH + extra_paths lookup) ──────────────
 function M.detect_all()
   local found = {}
-  local pending_probes = {}
-  local probe_cmd = PLATFORM == "Windows" and "where.exe" or "which"
+  local is_win = (PLATFORM == "Windows")
+  local sep = is_win and ";" or ":"
+  local path_dirs = {}
+  local path_env = os.getenv("PATH") or ""
+  for dir in (path_env .. sep):gmatch("([^" .. sep .. "]+)" .. sep) do
+    dir = dir:gsub('^"(.*)"$', "%1"):gsub("[/\\]+$", "")
+    if #dir > 0 then path_dirs[#path_dirs + 1] = dir end
+  end
+
+  local pathext = { "" }
+  if is_win then
+    local pe = os.getenv("PATHEXT") or ".COM;.EXE;.BAT;.CMD;.PS1"
+    for ext in (pe .. ";"):gmatch("([^;]+);") do
+      ext = ext:lower()
+      if #ext > 0 then pathext[#pathext + 1] = ext end
+    end
+  end
+
+  local function find_in_path(name)
+    local has_ext = is_win and (name:match("%.[%w]+$") ~= nil)
+    for _, dir in ipairs(path_dirs) do
+      if has_ext or not is_win then
+        local cand = dir .. PATHSEP .. name
+        local info = system.get_file_info(cand)
+        if info and info.type == "file" then return cand end
+      else
+        for _, ext in ipairs(pathext) do
+          if ext ~= "" then
+            local cand = dir .. PATHSEP .. name .. ext
+            local info = system.get_file_info(cand)
+            if info and info.type == "file" then return cand end
+          end
+        end
+        local bare = dir .. PATHSEP .. name
+        local binfo = system.get_file_info(bare)
+        if binfo and binfo.type == "file" then return bare end
+      end
+    end
+    return nil
+  end
 
   for _, tool in ipairs(M.REGISTRY) do
     local bin_path = nil
 
-    -- Check extra_paths first (no subprocess)
+    -- Check extra_paths first
     local paths = type(tool.extra_paths) == "function" and tool.extra_paths() or {}
     for _, p in ipairs(paths) do
-      local f = io.open(p, "rb")
-      if f then f:close(); bin_path = p; break end
+      local info = system.get_file_info(p)
+      if info and info.type == "file" then bin_path = p; break end
+    end
+
+    if (not bin_path or #bin_path == 0) and tool.bins then
+      for _, name in ipairs(tool.bins) do
+        local hit = find_in_path(name)
+        if hit then bin_path = hit; break end
+      end
     end
 
     if bin_path and #bin_path > 0 then
       found[tool.id] = { bin = bin_path }
-    elseif tool.bins and #tool.bins > 0 then
-      -- Spawn all candidate bin probes concurrently in parallel instead of waiting sequentially
-      local handles = {}
-      for idx, name in ipairs(tool.bins) do
-        local ok, p2 = pcall(process.start, { probe_cmd, name }, {
-          stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_DISCARD, stdin = process.REDIRECT_DISCARD
-        })
-        if ok and p2 then
-          handles[#handles + 1] = { idx = idx, proc = p2, chunks = {} }
-        end
-      end
-      if #handles > 0 then
-        pending_probes[#pending_probes + 1] = { id = tool.id, handles = handles }
-      end
-    end
-  end
-
-  -- Wait once concurrently across all spawned probes (bounded ~1s max)
-  if #pending_probes > 0 then
-    local deadline = system.get_time() + 1.2
-    while system.get_time() < deadline do
-      local any_running = false
-      for _, entry in ipairs(pending_probes) do
-        for _, h in ipairs(entry.handles) do
-          local chunk = h.proc:read_stdout(512)
-          if chunk and #chunk > 0 then h.chunks[#h.chunks + 1] = chunk end
-          if h.proc:returncode() == nil then any_running = true end
-        end
-      end
-      if not any_running then break end
-      coroutine.yield(0.03)
-    end
-    for _, entry in ipairs(pending_probes) do
-      for _, h in ipairs(entry.handles) do
-        local chunk = h.proc:read_stdout(512)
-        if chunk and #chunk > 0 then h.chunks[#h.chunks + 1] = chunk end
-        if h.proc:returncode() == nil then pcall(function() h.proc:kill() end) end
-        local line = table.concat(h.chunks):match("^([^\r\n]+)")
-        if line then
-          local trimmed = line:match("^%s*(.-)%s*$")
-          if trimmed and #trimmed > 0 then
-            found[entry.id] = { bin = trimmed }
-            break
-          end
-        end
-      end
     end
   end
 

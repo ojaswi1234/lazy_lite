@@ -36,9 +36,9 @@ if (-not $LiteXlPath -or -not (Test-Path $LiteXlPath)) {
 Write-Host "Using Lite-XL executable: $LiteXlPath"
 
 # 2. Clear previous test results
-$resultPath = "C:\Users\ojasw\Documents\LiteXL-Mossy-Setup\e2e_test_results.json"
-$errorsLog = "C:\Users\ojasw\Documents\LiteXL-Mossy-Setup\init_errors.log"
-$debugLog = "C:\Users\ojasw\Documents\LiteXL-Mossy-Setup\e2e_debug_run.log"
+$resultPath = Join-Path $PSScriptRoot "e2e_test_results.json"
+$errorsLog = Join-Path $PSScriptRoot "init_errors.log"
+$debugLog = Join-Path $PSScriptRoot "e2e_debug_run.log"
 if (Test-Path $resultPath) {
     Write-Host "Removing old test results..."
     Remove-Item $resultPath -Force
@@ -51,9 +51,9 @@ if (Test-Path $debugLog) {
 }
 
 # 3. Launch Lite-XL with e2e userdir and redirect outputs
-$userdir = "C:\Users\ojasw\Documents\LiteXL-Mossy-Setup\e2e_test_env"
-$stdoutLog = "C:\Users\ojasw\Documents\LiteXL-Mossy-Setup\lite_xl_stdout.log"
-$stderrLog = "C:\Users\ojasw\Documents\LiteXL-Mossy-Setup\lite_xl_stderr.log"
+$userdir = Join-Path $PSScriptRoot "e2e_test_env"
+$stdoutLog = Join-Path $PSScriptRoot "lite_xl_stdout.log"
+$stderrLog = Join-Path $PSScriptRoot "lite_xl_stderr.log"
 if (Test-Path $stdoutLog) { Remove-Item $stdoutLog -Force }
 if (Test-Path $stderrLog) { Remove-Item $stderrLog -Force }
 

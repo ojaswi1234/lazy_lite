@@ -60,6 +60,11 @@ end
 function TreeView:set_target_size(axis, value)
   if axis == "x" then
     self.target_size = value
+    self._toggle_anim = nil
+    self._anim_target = self.visible and value or 0
+    if self.visible then
+      self.size.x = value
+    end
     return true
   end
 end
@@ -240,13 +245,53 @@ end
 
 
 function TreeView:update()
-  -- update width
+  -- update width (wall-clock easeOutCubic for stutter-free toggling)
   local dest = self.visible and self.target_size or 0
   if self.init_size then
     self.size.x = dest
+    self._anim_target = dest
+    self._toggle_anim = nil
     self.init_size = false
   else
-    self:move_towards(self.size, "x", dest, nil, "treeview")
+    local now = system.get_time()
+    if self._anim_target ~= dest then
+      local dist = math.abs(dest - self.size.x)
+      if dist > 0.5 then
+        local ref_w = math.max(1, self.target_size or 1)
+        local dur = math.max(0.09, math.min(0.16, 0.16 * (dist / ref_w)))
+        self._toggle_anim = {
+          from = self.size.x,
+          dest = dest,
+          start_time = now - (1 / math.max(30, config.fps or 60)),
+          duration = dur,
+        }
+        self._anim_target = dest
+        core.redraw = true
+      else
+        self.size.x = dest
+        self._toggle_anim = nil
+        self._anim_target = dest
+      end
+    end
+
+    if self._toggle_anim then
+      local anim = self._toggle_anim
+      local t = (now - anim.start_time) / math.max(0.001, anim.duration)
+      if t >= 1 then
+        self.size.x = anim.dest
+        self._toggle_anim = nil
+      else
+        local inv = 1 - t
+        local ease = 1 - (inv * inv * inv)
+        self.size.x = anim.from + (anim.dest - anim.from) * ease
+      end
+      core.redraw = true
+    elseif math.abs(self.size.x - dest) > 0.5 then
+      self.size.x = dest
+      core.redraw = true
+    else
+      self.size.x = dest
+    end
   end
 
   if not self.visible then
@@ -379,7 +424,7 @@ end
 
 
 function TreeView:draw()
-  if not self.visible then return end
+  if self.size.x <= 1 then return end
   self:draw_background(style.background2)
   local _y, _h = self.position.y, self.size.y
 
@@ -518,7 +563,19 @@ end
 
 function RootView:on_mouse_wheel(...)
   if menu.show_context_menu then
-    return true
+    if not menu.items or not menu.position then
+      menu:hide()
+    else
+      local mx, my = self.mouse.x or 0, self.mouse.y or 0
+      local w = menu.items.width or 0
+      local h = menu.height or menu.items.height or 0
+      if mx >= menu.position.x and mx <= menu.position.x + w
+         and my >= menu.position.y and my <= menu.position.y + h then
+        return true
+      else
+        menu:hide()
+      end
+    end
   end
   return on_mouse_wheel(self, ...)
 end
@@ -754,6 +811,7 @@ command.add(
               return
             end
           end
+          if core.update_project_files then core.update_project_files(common.dirname(filename)) end
           core.log("Deleted \"%s\"", filename)
         end
       end
@@ -780,6 +838,7 @@ command.add(
             end
           end
           core.log("Renamed \"%s\" to \"%s\"", old_filename, filename)
+          if core.update_project_files then core.update_project_files(common.dirname(abs_filename)) end
         else
           core.error("Error while renaming \"%s\" to \"%s\": %s", old_abs_filename, abs_filename, err)
         end
@@ -808,6 +867,7 @@ command.add(
         local file = io.open(doc_filename, "a+")
         file:write("")
         file:close()
+        if core.update_project_files then core.update_project_files(common.dirname(doc_filename)) end
         core.root_view:open_doc(core.open_doc(doc_filename))
         core.log("Created %s", doc_filename)
       end,
@@ -832,6 +892,7 @@ command.add(
       submit = function(filename)
         local dir_path = item.dir_name .. PATHSEP .. filename
         common.mkdirp(dir_path)
+        if core.update_project_files then core.update_project_files(common.dirname(dir_path)) end
         core.log("Created %s", dir_path)
       end,
       suggest = function(text)

@@ -10,6 +10,8 @@ local common   = require 'core.common'
 local Doc      = require 'core.doc'
 local system   = require 'system'
 local regex    = require 'regex'
+local config   = require 'core.config'
+if config.plugins.snippets == false then return end
 local snippets = require 'plugins.snippets'
 
 local json do

@@ -5,8 +5,9 @@ Reads JSON commands from stdin, writes JSON responses to stdout.
 """
 
 import sys, os, json, time, re, threading, math
-import urllib.request, urllib.error, ssl
+import urllib.request, urllib.error, urllib.parse, ssl
 import csv, io
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 USERDIR = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/.config/lite-xl")
 SESSION_FILE = os.path.join(USERDIR, "leetcode_session.json")
@@ -41,7 +42,7 @@ try:
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     _requests_session = requests.Session()
-    _adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
+    _adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=1)
     _requests_session.mount("https://", _adapter)
     _requests_session.mount("http://", _adapter)
 except ImportError:
@@ -186,44 +187,107 @@ def strip_html(html):
 
 # ── Update DB helpers ─────────────────────────────────────────────────────────
 
-_GH_TOKEN = None  # optional GitHub PAT
+_GH_TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None  # optional GitHub PAT
 
 def _gh_headers():
-    h = {"User-Agent": "LiteXL-LeetCode-Plugin/1.0",
+    h = {"User-Agent": "LiteXL-LeetCode-Plugin/2.0",
          "Accept": "application/vnd.github.v3+json"}
     if _GH_TOKEN:
         h["Authorization"] = f"token {_GH_TOKEN}"
     return h
 
-def http_get_text(url, timeout=12):
-    """Fetch URL and return response body as text, or None on error."""
+def _encode_url_path(url):
+    """Percent-encode unescaped spaces/special characters in URL path safely without touching jsDelivr '@branch'."""
     try:
-        req = urllib.request.Request(url, headers={**_gh_headers(),
-            "Accept": "text/plain,*/*"})
-        with urllib.request.urlopen(req, context=_ctx, timeout=timeout) as r:
+        p = urllib.parse.urlsplit(url)
+        parts = [urllib.parse.quote(urllib.parse.unquote(seg), safe="@~:") for seg in p.path.split("/")]
+        return urllib.parse.urlunsplit((p.scheme, p.netloc, "/".join(parts), p.query, p.fragment))
+    except Exception:
+        return url.replace(" ", "%20")
+
+def _to_jsdelivr_url(url):
+    """Convert raw.githubusercontent.com/<user>/<repo>/<branch>/<path> to fast jsDelivr CDN URL."""
+    m = re.match(r"^https?://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$", url)
+    if not m:
+        return None
+    owner, repo, branch, path = m.groups()
+    enc_path = "/".join(urllib.parse.quote(urllib.parse.unquote(seg), safe="") for seg in path.split("/"))
+    return f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{enc_path}"
+
+def _fetch_url_raw(url, timeout=10, extra_headers=None):
+    safe_url = _encode_url_path(url)
+    hdrs = {"User-Agent": "LiteXL-LeetCode-Plugin/2.0", "Accept": "application/json,text/plain,*/*"}
+    if extra_headers:
+        hdrs.update(extra_headers)
+    if _requests_session is not None:
+        try:
+            r = _requests_session.get(safe_url, headers=hdrs, timeout=timeout, verify=False)
+            if r.status_code == 200:
+                return r.text
+            return None
+        except Exception:
+            pass
+    try:
+        req = urllib.request.Request(safe_url, headers=hdrs)
+        with _opener.open(req, timeout=timeout) as r:
             return r.read().decode("utf-8", errors="replace")
     except Exception:
         return None
 
+def http_get_text(url, timeout=10):
+    """Fetch URL via fast CDN mirror when applicable, falling back to direct raw URL."""
+    cdn_url = _to_jsdelivr_url(url)
+    if cdn_url:
+        txt = _fetch_url_raw(cdn_url, timeout=timeout)
+        if txt is not None:
+            return txt
+        return _fetch_url_raw(url, timeout=timeout)
+    return _fetch_url_raw(url, timeout=timeout)
+
 KNOWN_COMPANY_DIRS = [
-    "Amazon", "Google", "Facebook", "Microsoft", "Apple", "Uber", "Bloomberg", "Adobe",
+    "Amazon", "Google", "Meta", "Facebook", "Microsoft", "Apple", "Uber", "Bloomberg", "Adobe",
     "Netflix", "Goldman Sachs", "Salesforce", "Oracle", "ByteDance", "Twitter", "LinkedIn",
     "Snap", "Airbnb", "Spotify", "Cisco", "Nvidia", "Walmart", "Palantir", "Stripe",
     "Intuit", "eBay", "Pinterest", "Robinhood", "Square", "Lyft", "VMware", "Atlassian",
-    "TikTok", "DoorDash", "Coinbase", "Snapchat", "Yahoo", "PayPal", "Twilio", "Dropbox"
+    "TikTok", "DoorDash", "Coinbase", "Snapchat", "Yahoo", "PayPal", "Twilio", "Dropbox",
+    "Citadel", "Two Sigma", "Jane Street", "Databricks", "Snowflake", "Roblox", "Anthropic",
+    "OpenAI", "DE Shaw", "JPMorgan Chase", "IBM", "AMD", "Qualcomm", "Capital One", "ServiceNow"
 ]
 
-def fetch_github_dir(api_url):
-    """Return list of {name, type} from a GitHub contents API URL."""
+def _fetch_jsdelivr_tree(owner, repo, branch="main"):
+    """Fetch complete repo directory/file listing from data.jsdelivr.com with zero GitHub API rate limit."""
+    tree_url = f"https://data.jsdelivr.com/v1/package/gh/{owner}/{repo}@{branch}"
+    txt = _fetch_url_raw(tree_url, timeout=10)
+    if not txt:
+        return None
+    try:
+        data = json.loads(txt)
+        entries = data.get("files") if isinstance(data, dict) else None
+        if isinstance(entries, list) and entries:
+            return [
+                {"name": e.get("name"), "type": "dir" if e.get("type") == "directory" else "file"}
+                for e in entries if e.get("name")
+            ]
+    except Exception:
+        pass
+    return None
+
+def fetch_github_dir(api_url, branch="main"):
+    """Return list of {name, type} from a GitHub repo via jsDelivr tree first, GitHub API fallback, then known list."""
+    m = re.search(r"api\.github\.com/repos/([^/]+)/([^/]+)/contents", api_url)
+    if m:
+        owner, repo = m.groups()
+        jsd = _fetch_jsdelivr_tree(owner, repo, branch=branch)
+        if jsd:
+            return jsd
     try:
         req = urllib.request.Request(api_url, headers=_gh_headers())
-        with urllib.request.urlopen(req, context=_ctx, timeout=10) as r:
+        with _opener.open(req, timeout=8) as r:
             data = json.loads(r.read().decode())
         if isinstance(data, list) and len(data) > 0:
             return data
     except Exception:
         pass
-    # Fallback to known company directories if rate-limited
     return [{"name": c, "type": "dir"} for c in KNOWN_COMPANY_DIRS]
 
 def fetch_raw_csv(url):
@@ -232,6 +296,7 @@ def fetch_raw_csv(url):
     if not text:
         return []
     try:
+        text = text.lstrip("\ufeff")
         reader = csv.DictReader(io.StringIO(text))
         return list(reader)
     except Exception:
@@ -251,10 +316,29 @@ def url_to_slug(url):
         return None
     return slug
 
+_COMPANY_ACRONYMS = {
+    "ibm": "IBM", "tcs": "TCS", "hsbc": "HSBC", "hrt": "HRT", "sap": "SAP",
+    "amd": "AMD", "ey": "EY", "geico": "GEICO", "okx": "OKX", "ola": "OLA",
+    "oyo": "OYO", "aqr": "AQR Capital Management", "openai": "OpenAI",
+    "de shaw": "DE Shaw", "d. e. shaw": "DE Shaw", "jpmorgan": "JPMorgan",
+    "jpmorgan chase": "JPMorgan Chase", "jpmorganchase": "JPMorgan Chase",
+    "bny mellon": "BNY Mellon", "epam systems": "EPAM Systems",
+    "linkedin": "LinkedIn", "paypal": "PayPal", "ebay": "eBay",
+    "tiktok": "TikTok", "doordash": "DoorDash", "bytedance": "ByteDance",
+    "youtube": "YouTube", "github": "GitHub", "mongodb": "MongoDB",
+    "servicenow": "ServiceNow", "vmware": "VMware",
+}
+
 def normalize_company(name):
-    """Normalize company folder name to a clean display name."""
-    # replace dashes/underscores with spaces, title-case
-    return re.sub(r'[-_]+', ' ', name).strip().title()
+    """Normalize company folder/display name consistently to prevent casing duplicates."""
+    raw = urllib.parse.unquote(str(name or ""))
+    clean = re.sub(r'[-_]+', ' ', raw).strip()
+    if not clean:
+        return ""
+    low = re.sub(r'\s+', ' ', clean.lower())
+    if low in _COMPANY_ACRONYMS:
+        return _COMPANY_ACRONYMS[low]
+    return clean if any(ch.isupper() for ch in clean) else clean.title()
 
 def reconcile_and_verify_problem_bank(scores_map=None):
     """
@@ -294,23 +378,47 @@ def reconcile_and_verify_problem_bank(scores_map=None):
         except Exception:
             scores_db = {}
 
-    # 2. Integrate newly harvested scores if provided
+    # 2. Integrate newly harvested scores if provided (case-insensitive dedup)
     if scores_map:
         for slug, co_dict in scores_map.items():
             clean_s = url_to_slug(f"https://leetcode.com/problems/{slug}") or slug
             if not clean_s or clean_s in ("description", "solution", "solutions", "discuss", "submissions", "editorial"):
                 continue
-            scores_db.setdefault(clean_s, {})
+            existing_co = scores_db.setdefault(clean_s, {})
+            by_low = {k.lower(): k for k in existing_co.keys()}
             for co, sc in co_dict.items():
-                scores_db[clean_s][co] = max(scores_db[clean_s].get(co, 0.0), float(sc))
+                nco = normalize_company(co)
+                if not nco:
+                    continue
+                canonical_k = by_low.get(nco.lower(), nco)
+                by_low[nco.lower()] = canonical_k
+                existing_co[canonical_k] = max(float(existing_co.get(canonical_k, 0.0)), float(sc))
 
-    # 3. Clean invalid slugs from comp_db
+    # 3. Clean invalid slugs & deduplicate casing in comp_db
     cleaned_comp_db = {}
     for slug, cos in comp_db.items():
         clean_s = url_to_slug(f"https://leetcode.com/problems/{slug}") or slug
         if clean_s and clean_s not in ("description", "solution", "solutions", "discuss", "submissions", "editorial"):
             if re.search(r"[a-z]", clean_s):
-                cleaned_comp_db[clean_s] = cos
+                dedup = []
+                seen_co = set()
+                for c in (cos or []):
+                    nc = normalize_company(c)
+                    if nc and nc.lower() not in seen_co:
+                        seen_co.add(nc.lower())
+                        dedup.append(nc)
+                cleaned_comp_db[clean_s] = dedup
+
+    # Clean casing duplicates in scores_db too
+    for slug in list(scores_db.keys()):
+        raw_map = scores_db.get(slug) or {}
+        fixed_map = {}
+        for c, sc in raw_map.items():
+            nc = normalize_company(c)
+            if nc:
+                prev_k = next((k for k in fixed_map if k.lower() == nc.lower()), nc)
+                fixed_map[prev_k] = max(float(fixed_map.get(prev_k, 0.0)), float(sc))
+        scores_db[slug] = fixed_map
 
     # 4. Bootstrap / synchronize scores_db if empty
     if not scores_db:
@@ -382,16 +490,112 @@ def cmd_verify_db(params):
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
+def _match_title_to_slug(title, title_to_slug, tags_db):
+    if not title:
+        return None
+    tl = re.sub(r"\s+", " ", str(title)).strip().lower()
+    if tl in title_to_slug:
+        return title_to_slug[tl]
+    guess = re.sub(r"[^a-z0-9]+", "-", tl).strip("-")
+    if guess in tags_db:
+        return guess
+    return None
+
+def cmd_check_sources(params=None):
+    """Check HTTP reachability, latency, and last commit freshness across all configured sources."""
+    sources = [
+        {"id": "trueinterview_live", "name": "TrueInterview Live API (Real-Time OA)", "type": "api",
+         "url": "https://trueinterview.io/api/v1/questions?limit=5&page=1", "cadence": "Real-time / Live API"},
+        {"id": "kevin_tech_oa", "name": "kevin-2023-code/Tech-OA-Questions (GitHub Actions Hourly)", "type": "github",
+         "url": "https://cdn.jsdelivr.net/gh/kevin-2023-code/Tech-OA-Questions@main/data/questions.jsonl",
+         "atom": "https://github.com/kevin-2023-code/Tech-OA-Questions/commits/main.atom", "cadence": "Hourly (cron 41 * * * *)"},
+        {"id": "leetcode_graphql", "name": "LeetCode Official GraphQL Catalog", "type": "graphql",
+         "url": "https://leetcode.com/graphql", "cadence": "Official / Live"},
+        {"id": "soham_2026", "name": "Soham-0047/leetcode-company-wise-problems-2026", "type": "github",
+         "url": "https://cdn.jsdelivr.net/gh/Soham-0047/leetcode-company-wise-problems-2026@main/data/top_problems_by_frequency.json",
+         "atom": "https://github.com/Soham-0047/leetcode-company-wise-problems-2026/commits/main.atom", "cadence": "2026 Curated Snapshot"},
+        {"id": "br8ny_index", "name": "Br8ny/company-wise-problem (Companies JSON)", "type": "github",
+         "url": "https://cdn.jsdelivr.net/gh/Br8ny/company-wise-problem@main/index/companies.json",
+         "atom": "https://github.com/Br8ny/company-wise-problem/commits/main.atom", "cadence": "Monthly / Index Export"},
+        {"id": "liquidslr", "name": "liquidslr/leetcode-company-wise-problems (via jsDelivr CDN)", "type": "github",
+         "url": "https://cdn.jsdelivr.net/gh/liquidslr/leetcode-company-wise-problems@main/Google/1.%20Thirty%20Days.csv",
+         "atom": "https://github.com/liquidslr/leetcode-company-wise-problems/commits/main.atom", "cadence": "Sporadic (~2 months)"},
+        {"id": "snehasishroy", "name": "snehasishroy/leetcode-companywise-interview-questions (via jsDelivr CDN)", "type": "github",
+         "url": "https://cdn.jsdelivr.net/gh/snehasishroy/leetcode-companywise-interview-questions@master/google/thirty-days.csv",
+         "atom": "https://github.com/snehasishroy/leetcode-companywise-interview-questions/commits/master.atom", "cadence": "Manual (~4 months)"},
+    ]
+
+    def _probe(src):
+        t0 = time.time()
+        ok = False
+        err = None
+        bytes_len = 0
+        last_commit = None
+        try:
+            if src["type"] == "graphql":
+                q = '{"query":"{ problemsetQuestionList: questionList(categorySlug: \\"\\", limit: 1, skip: 0, filters: {}) { total: totalNum } }"}'
+                hdrs = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0", "Referer": "https://leetcode.com/"}
+                if _requests_session:
+                    r = _requests_session.post(src["url"], data=q, headers=hdrs, timeout=8, verify=False)
+                    ok = (r.status_code == 200 and "total" in r.text)
+                    bytes_len = len(r.content)
+                    if not ok:
+                        err = f"HTTP {r.status_code}"
+                else:
+                    req = urllib.request.Request(src["url"], data=q.encode(), headers=hdrs)
+                    with _opener.open(req, timeout=8) as r:
+                        body = r.read().decode("utf-8", errors="replace")
+                        ok = ("total" in body)
+                        bytes_len = len(body)
+            else:
+                txt = _fetch_url_raw(src["url"], timeout=8)
+                if txt:
+                    ok = True
+                    bytes_len = len(txt)
+                else:
+                    err = "Fetch failed / empty"
+            if src.get("atom"):
+                atom_txt = _fetch_url_raw(src["atom"], timeout=6)
+                if atom_txt:
+                    m = re.search(r"<updated>([^<]+)</updated>", atom_txt)
+                    if m:
+                        last_commit = m.group(1)
+        except Exception as e:
+            err = str(e)
+        return {
+            "id": src["id"],
+            "name": src["name"],
+            "cadence": src["cadence"],
+            "ok": ok,
+            "latency_ms": int((time.time() - t0) * 1000),
+            "bytes": bytes_len,
+            "last_commit": last_commit,
+            "error": err,
+        }
+
+    results = []
+    with ThreadPoolExecutor(max_workers=7) as ex:
+        futs = [ex.submit(_probe, s) for s in sources]
+        by_id = {}
+        for f in as_completed(futs):
+            res = f.result()
+            by_id[res["id"]] = res
+        for s in sources:
+            if s["id"] in by_id:
+                results.append(by_id[s["id"]])
+    return {"ok": True, "data": {"sources": results, "healthy": sum(1 for r in results if r["ok"]), "total": len(results)}}
+
 def cmd_update_data(params, req_id):
     """
-    Generator: fetch company-problem data from multiple GitHub sources,
-    merge with existing local DB, execute Middleman reconciliation & integrity checks,
-    stream progress events, and return comprehensive audit metrics.
+    Generator: fetch live OA feeds, LeetCode GraphQL catalog deltas, and multi-source
+    GitHub company-problem datasets via rate-limit-free jsDelivr CDN + URL-encoded paths,
+    merge with existing local DB, reconcile & deduplicate, and return audit telemetry.
     """
     threshold = int(params.get("threshold", 1))
-    db_path   = os.path.join(USERDIR, "plugins", "company_tags.json")
+    db_path      = os.path.join(USERDIR, "plugins", "company_tags.json")
+    tags_path    = os.path.join(USERDIR, "plugins", "problem_tags.json")
+    oa_feed_path = os.path.join(USERDIR, "plugins", "recent_oa_feed.json")
 
-    # Load existing DB
     existing = {}
     if os.path.exists(db_path):
         try:
@@ -400,59 +604,296 @@ def cmd_update_data(params, req_id):
         except Exception:
             existing = {}
 
-    # scores[slug][company] = confidence float
+    tags_db = {}
+    if os.path.exists(tags_path):
+        try:
+            with open(tags_path, "r", encoding="utf-8") as f:
+                tags_db = json.load(f)
+        except Exception:
+            tags_db = {}
+
+    title_to_slug = {
+        re.sub(r"\s+", " ", (v.get("title") or k.replace("-", " "))).strip().lower(): k
+        for k, v in tags_db.items()
+    }
+
     scores = {}
+    scores_lock = threading.Lock()
+    source_stats = {}
+
+    def add_score(slug, company, weight):
+        clean_s = url_to_slug(f"https://leetcode.com/problems/{slug}") or (slug or "").strip().lower()
+        nco = normalize_company(company)
+        if not clean_s or not nco:
+            return
+        with scores_lock:
+            scores.setdefault(clean_s, {})
+            scores[clean_s][nco] = max(scores[clean_s].get(nco, 0.0), float(weight))
 
     def emit(msg, pct):
         return {"id": req_id, "progress": True, "msg": msg, "pct": pct}
 
-    # ── Source 1: liquidslr ───────────────────────────────────────────────────
-    yield emit("Fetching company list from liquidslr...", 2)
+    # ── Tier 1: Hourly Auto-Updated Tech-OA Feed (kevin-2023-code + TrueInterview live API) ──
+    yield emit("Syncing hourly Tech-OA feed & TrueInterview live API...", 5)
+    oa_records = []
+    oa_seen_links = set()
+    jsonl_txt = _fetch_url_raw("https://cdn.jsdelivr.net/gh/kevin-2023-code/Tech-OA-Questions@main/data/questions.jsonl", timeout=10)
+    kev_count = 0
+    if jsonl_txt:
+        for ln in jsonl_txt.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+                oa_records.append(rec)
+                if rec.get("link"):
+                    oa_seen_links.add(rec["link"])
+                kev_count += 1
+            except Exception:
+                pass
+    source_stats["kevin_tech_oa"] = kev_count
+
+    # Also pull newest live pages from trueinterview.io/api/v1/questions (sub-hour freshness)
+    ti_live_added = 0
+    for pg in range(1, 5):
+        ti_txt = _fetch_url_raw(f"https://trueinterview.io/api/v1/questions?limit=50&page={pg}", timeout=8)
+        if not ti_txt:
+            break
+        try:
+            tj = json.loads(ti_txt)
+            qs = tj.get("data", {}).get("questions", [])
+            if not qs:
+                break
+            for q in qs:
+                q_link = f"https://trueinterview.io/questions/{q.get('slug', '')}" if q.get("slug") else ""
+                if q_link and q_link in oa_seen_links:
+                    continue
+                if q_link:
+                    oa_seen_links.add(q_link)
+                rec = {
+                    "title": q.get("title", ""),
+                    "company": q.get("companies") or ([q["company"]] if q.get("company") else []),
+                    "difficulty": (q.get("difficulty") or "Medium").title(),
+                    "format": q.get("typeLabel") or q.get("type") or "Coding",
+                    "level": q.get("seniority") or [],
+                    "role": q.get("roles") or [],
+                    "last_reported": q.get("lastReported") or "",
+                    "rounds": q.get("rounds") or [],
+                    "link": q_link,
+                }
+                oa_records.append(rec)
+                ti_live_added += 1
+        except Exception:
+            break
+    source_stats["trueinterview_live_delta"] = ti_live_added
+
+    oa_lc_matched = 0
+    for rec in oa_records:
+        matched_slug = _match_title_to_slug(rec.get("title"), title_to_slug, tags_db)
+        if matched_slug:
+            rec["lc_slug"] = matched_slug
+        lr = str(rec.get("last_reported") or "")
+        w = 4.5 if lr >= "2026" else (2.8 if lr >= "2025" else 1.5)
+        for co in (rec.get("company") or []):
+            if matched_slug and co:
+                add_score(matched_slug, co, w)
+                oa_lc_matched += 1
+    source_stats["oa_lc_matched"] = oa_lc_matched
+
+    try:
+        tmp_oa = oa_feed_path + ".tmp"
+        with open(tmp_oa, "w", encoding="utf-8") as f:
+            json.dump({"updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "count": len(oa_records), "questions": oa_records}, f, ensure_ascii=False)
+        os.replace(tmp_oa, oa_feed_path)
+    except Exception:
+        pass
+
+    # ── Tier 2: Sync Newest Problems from LeetCode Official GraphQL Catalog ──
+    yield emit("Syncing newest problems from LeetCode Official GraphQL...", 16)
+    new_lc_problems = 0
+    try:
+        skip = max(0, len(tags_db) - 50)
+        for _ in range(5):
+            q = '''
+            query problemsetQuestionList($skip: Int, $limit: Int) {
+              problemsetQuestionList: questionList(categorySlug: "", limit: $limit, skip: $skip, filters: {}) {
+                total: totalNum
+                questions: data { title titleSlug difficulty isPaidOnly topicTags { slug } }
+              }
+            }
+            '''
+            resp_gql = None
+            hdrs = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0", "Referer": "https://leetcode.com/"}
+            payload = {"query": q, "variables": {"skip": skip, "limit": 100}}
+            if _requests_session:
+                r = _requests_session.post("https://leetcode.com/graphql", json=payload, headers=hdrs, timeout=10, verify=False)
+                if r.status_code == 200:
+                    resp_gql = r.json()
+            if not resp_gql:
+                break
+            pdata = resp_gql.get("data", {}).get("problemsetQuestionList", {})
+            qs = pdata.get("questions") or []
+            if not qs:
+                break
+            for item in qs:
+                sl = (item.get("titleSlug") or "").strip().lower()
+                if not sl:
+                    continue
+                topics_l = [t.get("slug") for t in (item.get("topicTags") or []) if t.get("slug")]
+                if sl not in tags_db:
+                    tags_db[sl] = {
+                        "title": item.get("title") or sl.replace("-", " ").title(),
+                        "difficulty": (item.get("difficulty") or "MEDIUM").upper(),
+                        "topics": topics_l,
+                        "paid": bool(item.get("isPaidOnly")),
+                    }
+                    title_to_slug[re.sub(r"\s+", " ", tags_db[sl]["title"]).strip().lower()] = sl
+                    new_lc_problems += 1
+            total_remote = int(pdata.get("total") or 0)
+            skip += len(qs)
+            if skip >= total_remote or len(qs) < 100:
+                break
+        if new_lc_problems > 0:
+            tmp_t = tags_path + ".tmp"
+            with open(tmp_t, "w", encoding="utf-8") as f:
+                json.dump(tags_db, f, ensure_ascii=False)
+            os.replace(tmp_t, tags_path)
+    except Exception:
+        pass
+    source_stats["leetcode_graphql_new"] = new_lc_problems
+
+    # ── Tier 3: Bulk Company Aggregators (Soham-0047 + Br8ny JSON Index) ──
+    yield emit("Fetching Soham-0047 (2026) & Br8ny company JSON indexes...", 28)
+    soham_hits = 0
+    soham_txt = _fetch_url_raw("https://cdn.jsdelivr.net/gh/Soham-0047/leetcode-company-wise-problems-2026@main/data/top_problems_by_frequency.json", timeout=12)
+    if soham_txt:
+        try:
+            sdata = json.loads(soham_txt)
+            for item in (sdata if isinstance(sdata, list) else []):
+                sl = url_to_slug(item.get("link", "")) or _match_title_to_slug(item.get("title"), title_to_slug, tags_db)
+                if not sl:
+                    continue
+                freq_v = float(item.get("frequency") or 50.0)
+                w = 1.5 + min(3.0, freq_v / 35.0)
+                for co in (item.get("companies_asking") or []):
+                    add_score(sl, co, w)
+                    soham_hits += 1
+        except Exception:
+            pass
+    source_stats["soham_2026_edges"] = soham_hits
+
+    br8ny_hits = 0
+    br8ny_txt = _fetch_url_raw("https://cdn.jsdelivr.net/gh/Br8ny/company-wise-problem@main/index/companies.json", timeout=12)
+    if br8ny_txt:
+        try:
+            bdata = json.loads(br8ny_txt)
+            for cname, cinfo in (bdata.get("companies") or {}).items():
+                for top_p in (cinfo.get("top") or []):
+                    sl = url_to_slug(top_p.get("link", "")) or _match_title_to_slug(top_p.get("title"), title_to_slug, tags_db)
+                    if sl:
+                        freq_v = float(top_p.get("frequency") or 50.0)
+                        add_score(sl, cname, 1.5 + min(2.5, freq_v / 40.0))
+                        br8ny_hits += 1
+        except Exception:
+            pass
+    source_stats["br8ny_index_edges"] = br8ny_hits
+
+    # ── Tier 4: Fixed & Accelerated liquidslr (URL-encoded + 5. All.csv + CDN + Parallel) ──
+    yield emit("Discovering liquidslr company directories via CDN...", 42)
     liq_base_api = "https://api.github.com/repos/liquidslr/leetcode-company-wise-problems/contents/"
-    liq_dirs = [e for e in fetch_github_dir(liq_base_api)
-                if e.get("type") == "dir"]
-    total1 = max(1, len(liq_dirs))
-    for i, entry in enumerate(liq_dirs):
-        cname = entry["name"]
-        pct = int(2 + (i / total1) * 38)
-        yield emit(f"liquidslr: {cname} ({i+1}/{total1})", pct)
-        for fname, weight in [("1. Thirty Days.csv", 3), ("4. All Time.csv", 1)]:
-            raw_url = (f"https://raw.githubusercontent.com/liquidslr/"
-                       f"leetcode-company-wise-problems/main/{cname}/{fname}")
+    liq_dirs = [e for e in fetch_github_dir(liq_base_api, branch="main") if e.get("type") == "dir" and not str(e.get("name", "")).startswith(".")]
+    liq_rows_total = 0
+
+    def _fetch_liquidslr_company(cname):
+        cnt = 0
+        # 1. Thirty Days (weight 4.0) & 2. Three Months (weight 2.5) & 5. All (weight 1.0)
+        for fname, weight in [("1. Thirty Days.csv", 4.0), ("2. Three Months.csv", 2.5), ("5. All.csv", 1.0)]:
+            raw_url = f"https://raw.githubusercontent.com/liquidslr/leetcode-company-wise-problems/main/{cname}/{fname}"
             rows = fetch_raw_csv(raw_url)
             for row in rows:
                 slug = url_to_slug(row.get("Link", "") or row.get("link", ""))
-                if not slug:
-                    continue
-                company = normalize_company(cname)
-                scores.setdefault(slug, {})
-                scores[slug][company] = scores[slug].get(company, 0) + weight
-        time.sleep(0.25)
+                if slug:
+                    add_score(slug, cname, weight)
+                    cnt += 1
+        return cnt
 
-    # ── Source 2: snehasishroy ────────────────────────────────────────────────
-    yield emit("Fetching company list from snehasishroy...", 42)
+    total1 = max(1, len(liq_dirs))
+    done1 = 0
+    with ThreadPoolExecutor(max_workers=20) as ex:
+        futs = {ex.submit(_fetch_liquidslr_company, e["name"]): e["name"] for e in liq_dirs}
+        for fut in as_completed(futs):
+            done1 += 1
+            try:
+                liq_rows_total += fut.result()
+            except Exception:
+                pass
+            if done1 % 25 == 0 or done1 == total1:
+                pct = int(42 + (done1 / total1) * 24)
+                yield emit(f"liquidslr CDN: {done1}/{total1} companies ({liq_rows_total} links)", pct)
+    source_stats["liquidslr_rows"] = liq_rows_total
+
+    # ── Tier 5: Fixed snehasishroy (Lowercase hyphenated slugs + thirty-days.csv + flat fallback) ──
+    yield emit("Syncing snehasishroy company pools via CDN...", 68)
     sne_base_api = "https://api.github.com/repos/snehasishroy/leetcode-companywise-interview-questions/contents/"
-    sne_dirs = [e for e in fetch_github_dir(sne_base_api)
-                if e.get("type") == "dir"]
-    total2 = max(1, len(sne_dirs))
-    for i, entry in enumerate(sne_dirs):
-        cname = entry["name"]
-        pct = int(42 + (i / total2) * 38)
-        yield emit(f"snehasishroy: {cname} ({i+1}/{total2})", pct)
-        raw_url = (f"https://raw.githubusercontent.com/snehasishroy/"
-                   f"leetcode-companywise-interview-questions/master/{cname}/all.csv")
-        rows = fetch_raw_csv(raw_url)
-        for row in rows:
-            slug = url_to_slug(row.get("URL", "") or row.get("url", ""))
-            if not slug:
-                continue
-            company = normalize_company(cname)
-            scores.setdefault(slug, {})
-            scores[slug][company] = scores[slug].get(company, 0) + 2
-        time.sleep(0.25)
+    sne_entries = fetch_github_dir(sne_base_api, branch="master")
+    sne_slugs = set()
+    sne_flat_set = set()
+    for e in sne_entries:
+        nm = str(e.get("name") or "")
+        if not nm or nm.startswith(".") or nm in ("src", "target"):
+            continue
+        if nm.endswith(".csv"):
+            cs = nm[:-4].lower()
+            sne_slugs.add(cs)
+            sne_flat_set.add(cs)
+        elif e.get("type") == "dir":
+            sne_slugs.add(re.sub(r"\s+", "-", nm.strip().lower()))
+    for c in KNOWN_COMPANY_DIRS:
+        sne_slugs.add(re.sub(r"\s+", "-", c.strip().lower()))
+
+    sne_list = sorted(sne_slugs)
+    sne_rows_total = 0
+
+    def _fetch_sne_company(cslug):
+        cnt = 0
+        got_any = False
+        for fname, weight in [("thirty-days.csv", 3.5), ("all.csv", 1.5)]:
+            raw_url = f"https://raw.githubusercontent.com/snehasishroy/leetcode-companywise-interview-questions/master/{cslug}/{fname}"
+            rows = fetch_raw_csv(raw_url)
+            if rows:
+                got_any = True
+            for row in rows:
+                slug = url_to_slug(row.get("URL", "") or row.get("url", "") or row.get("Link", ""))
+                if slug:
+                    add_score(slug, cslug, weight)
+                    cnt += 1
+        if not got_any and (cslug in sne_flat_set or not sne_flat_set):
+            flat_url = f"https://raw.githubusercontent.com/snehasishroy/leetcode-companywise-interview-questions/master/{cslug}.csv"
+            for row in fetch_raw_csv(flat_url):
+                slug = url_to_slug(row.get("URL", "") or row.get("url", "") or row.get("Link", ""))
+                if slug:
+                    add_score(slug, cslug, 1.5)
+                    cnt += 1
+        return cnt
+
+    total2 = max(1, len(sne_list))
+    done2 = 0
+    with ThreadPoolExecutor(max_workers=20) as ex:
+        futs = {ex.submit(_fetch_sne_company, cs): cs for cs in sne_list}
+        for fut in as_completed(futs):
+            done2 += 1
+            try:
+                sne_rows_total += fut.result()
+            except Exception:
+                pass
+            if done2 % 25 == 0 or done2 == total2:
+                pct = int(68 + (done2 / total2) * 18)
+                yield emit(f"snehasishroy CDN: {done2}/{total2} companies ({sne_rows_total} links)", pct)
+    source_stats["snehasishroy_rows"] = sne_rows_total
 
     # ── Merge ──────────────────────────────────────────────────────────────────
-    yield emit("Merging with existing database...", 82)
+    yield emit("Merging & deduplicating with existing database...", 88)
     new_entries = 0
     updated_entries = 0
     for slug, company_scores in scores.items():
@@ -463,13 +904,18 @@ def cmd_update_data(params, req_id):
             existing[slug] = companies_for_slug
             new_entries += 1
         else:
-            before = set(existing[slug])
-            merged = list(before | set(companies_for_slug))
-            if len(merged) > len(before):
+            before_low = {c.lower() for c in existing[slug]}
+            merged = list(existing[slug])
+            added = False
+            for c in companies_for_slug:
+                if c.lower() not in before_low:
+                    before_low.add(c.lower())
+                    merged.append(c)
+                    added = True
+            if added:
                 existing[slug] = merged
                 updated_entries += 1
 
-    # Write merged company_tags.json initially
     try:
         tmp = db_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -480,11 +926,10 @@ def cmd_update_data(params, req_id):
         return
 
     # ── Middleman Reconciliation & Bank Fitting ────────────────────────────────
-    yield emit("Middleman checking & reconciling problem bank...", 90)
+    yield emit("Reconciling problem bank & invalidating ML caches...", 94)
     audit = reconcile_and_verify_problem_bank(scores_map=scores)
 
     yield emit("Done!", 100)
-    # Final response with comprehensive audit metrics
     yield {"id": req_id, "ok": True, "data": {
         "new_entries": new_entries,
         "updated_entries": updated_entries,
@@ -494,6 +939,8 @@ def cmd_update_data(params, req_id):
         "scores_tracked": audit.get("total_scores_tracked", 0),
         "integrity_status": audit.get("status", "HEALTHY"),
         "orphans": audit.get("orphan_count", 0),
+        "oa_feed_total": len(oa_records),
+        "source_stats": source_stats,
     }}
 
 # ── 50 DSA Algorithmic Patterns Catalog & Classifier ──────────────────────────
@@ -3053,6 +3500,7 @@ HANDLERS = {
     "run_code":          cmd_run_code,
     "submit":            cmd_submit,
     "daily_challenge":   cmd_daily_challenge,
+    "check_sources":     cmd_check_sources,
     "update_data":       cmd_update_data,       # generator handler
     "analyze_trends":    cmd_analyze_trends,
     "trending_problems": cmd_trending_problems,  # assessment picker

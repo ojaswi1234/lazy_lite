@@ -84,6 +84,7 @@ local function is_sidebar_view(view)
       or name:find("^LeetCode") ~= nil
       or name == "MongoDB Explorer"
       or name == "MongoDB"
+      or name == "SQL Studio"
       or name == "Antigravity"
       or name == "Aether"
       or name == "YouTube Player"
@@ -105,6 +106,7 @@ function ActivityBar:new()
     { id = "podman",     icon = "\u{f308}", command = "podman:toggle",                tooltip = "Podman" },
     { id = "leetcode",   icon = "\u{e653}", command = "leetcode:toggle",               tooltip = "LeetCode" },
     { id = "mongodb",    icon = "\u{e7a4}", command = "mongodb_explorer:toggle",      tooltip = "MongoDB" },
+    { id = "sql_studio", icon = "\u{f1c0}", command = "sql-studio:toggle",            tooltip = "SQL Studio" },
     { id = "yt_player",  icon = "\u{f167}", command = "youtube-player:toggle",        tooltip = "YouTube Audio" },
   }
   -- Bottom-anchored auth button
@@ -154,6 +156,8 @@ function ActivityBar:update()
       self.active_id = "leetcode"
     elseif vname == "MongoDB Explorer" or vname == "MongoDB" then
       self.active_id = "mongodb"
+    elseif vname == "SQL Studio" then
+      self.active_id = "sql_studio"
     elseif vname == "YouTube Player" then
       self.active_id = "yt_player"
     elseif vname == "Antigravity" or vname == "Aether" then

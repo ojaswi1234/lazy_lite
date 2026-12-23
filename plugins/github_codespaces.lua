@@ -229,9 +229,26 @@ local function stop_codespace(cs)
   modal.state = "fetching"
   modal.loading_msg = "Shutting down " .. cs.name .. "..."
   core.redraw = true
+  local stop_start = system.get_time()
+  if core.notifications and core.notifications.begin_bg_task then
+    core.notifications.begin_bg_task()
+  end
   
   run_gh_async({"gh", "cs", "stop", "-c", cs.name}, function(success, out)
+    if core.notifications and core.notifications.end_bg_task then
+      core.notifications.end_bg_task()
+    end
     if success or (out and out:find("is not running")) then
+      if core.notify_task_complete then
+        core.notify_task_complete({
+          title = "Codespace Stopped",
+          message = cs.name .. " stopped.",
+          kind = "success",
+          source = "Codespaces",
+          category = "background",
+          elapsed = system.get_time() - stop_start,
+        })
+      end
       if core.active_codespace and core.active_codespace.name == cs.name then
         local orig = core.active_codespace.original_dir
         core.active_codespace = nil
@@ -623,8 +640,12 @@ local function connect_codespace(cs)
 
   local repo_name = cs.repo:match("[^/]+$") or cs.repo
   local original_dir = core.project_dir
+  if core.notifications and core.notifications.begin_bg_task then
+    core.notifications.begin_bg_task()
+  end
 
   core.add_thread(function()
+    local conn_start = system.get_time()
     -- Step 0: Get remote workspace directory.
     -- This is the ONLY initial SSH probe — it also acts as the wake-up call
     -- for sleeping codespaces. Timeout is 240s so cold starts (60s+ wake time)
@@ -709,6 +730,19 @@ local function connect_codespace(cs)
         end
         
         if loader then loader.stop() end
+        if core.notifications and core.notifications.end_bg_task then
+          core.notifications.end_bg_task()
+        end
+        if core.notify_task_complete then
+          core.notify_task_complete({
+            title = success and "Codespace Rebuilt" or "Codespace Rebuild Failed",
+            message = success and (cs.name .. " rebuilt. Ready to reconnect.") or tostring(out or "Rebuild failed"),
+            kind = success and "success" or "error",
+            source = "Codespaces",
+            category = "background",
+            elapsed = system.get_time() - conn_start,
+          })
+        end
         modal.active = false
         core.redraw = true
         return
@@ -766,6 +800,19 @@ local function connect_codespace(cs)
     core.log_quiet("Connected to codespace: %s", cs.name)
     core.log_quiet("Remote directory: %s", remote_dir)
     core.log_quiet("Local directory: %s (Virtual FS active)", local_dir)
+    if core.notifications and core.notifications.end_bg_task then
+      core.notifications.end_bg_task()
+    end
+    if core.notify_task_complete then
+      core.notify_task_complete({
+        title = "Codespace Connected",
+        message = cs.name .. " (" .. repo_name .. ") is ready.",
+        kind = "success",
+        source = "Codespaces",
+        category = "background",
+        elapsed = system.get_time() - conn_start,
+      })
+    end
 
     -- Make treeview visible and force a full refresh so it shows the new files
     core.add_thread(function()

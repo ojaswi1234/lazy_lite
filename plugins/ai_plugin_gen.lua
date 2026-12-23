@@ -585,10 +585,46 @@ function AIPluginGen:new()
 end
 
 function AIPluginGen:run_ai(prompt, on_done)
+  local started = system.get_time()
+  if core.notifications and core.notifications.begin_bg_task then
+    core.notifications.begin_bg_task()
+  end
+  local ended = false
+  local wrapped_done = function(res, err)
+    if not ended then
+      ended = true
+      if core.notifications and core.notifications.end_bg_task then
+        core.notifications.end_bg_task()
+      end
+    end
+    local elapsed = system.get_time() - started
+    if core.notify_task_complete then
+      if err then
+        core.notify_task_complete({
+          title = "Plugin Generation Failed",
+          message = tostring(err):gsub("[\r\n]+", " "):sub(1, 140),
+          kind = "error",
+          source = "Plugin Gen",
+          category = "background",
+          elapsed = elapsed,
+        })
+      else
+        core.notify_task_complete({
+          title = "Plugin AI Step Complete",
+          message = "AI response finished for plugin generator.",
+          kind = "success",
+          source = "Plugin Gen",
+          category = "background",
+          elapsed = elapsed,
+        })
+      end
+    end
+    if on_done then return on_done(res, err) end
+  end
   if self.engine == "cloud_api" then
-    return run_cloud_api(prompt, self.cloud_provider, self.cloud_model, on_done)
+    return run_cloud_api(prompt, self.cloud_provider, self.cloud_model, wrapped_done)
   else
-    return run_agy(prompt, self.agy_conv_id, self.agy_model, on_done)
+    return run_agy(prompt, self.agy_conv_id, self.agy_model, wrapped_done)
   end
 end
 
@@ -611,7 +647,8 @@ local function complexity_bar(x, y, w, val)
   -- braille overlay
   local bars = ""
   for i=1,10 do bars = bars .. (i<=val and "▓" or "░") end
-  renderer.draw_text(style.code_font, bars, x + sp(4), y, _C_PG_BAR_TXT)
+  local bar_txt = style.text or _C_PG_BAR_TXT
+  renderer.draw_text(style.code_font, bars, x + sp(4), y, bar_txt)
   renderer.draw_text(style.font, val .. "/10", x + w + sp(8), y, style.text)
   return y + bar_h + sp(4)
 end
@@ -1679,7 +1716,11 @@ function AIPluginGen:on_mouse_wheel(dy, dx)
     local my = core.root_view and core.root_view.mouse and core.root_view.mouse.y or 0
     local r = self.input_rect
     if mx >= r.x and mx <= r.x + r.w and my >= r.y and my <= r.y + r.h then
-      self.doc_view:on_mouse_wheel(dy, dx)
+      local dv = self.doc_view
+      if dv and dv.scrollable and dy and dy ~= 0 then
+        dv.scroll.to.y = (dv.scroll.to.y or 0) + dy * -(config.mouse_wheel_scroll or 50 * SCALE)
+        core.redraw = true
+      end
       return true
     end
     self.scroll.to.y = math.max(0, math.min(math.max(0, self:get_scrollable_size() - self.size.y), (self.scroll.to.y or 0) - dy * sp(45)))

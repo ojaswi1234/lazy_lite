@@ -107,19 +107,128 @@ func resolveApiKeysPath() string {
 	return "ai_api_keys.json"
 }
 
-func resolvePythonExe() string {
+type ytdlpRunner struct {
+	exe      string
+	baseArgs []string
+}
+
+var (
+	ytdlpMu     sync.Mutex
+	cachedRunner *ytdlpRunner
+)
+
+func canRunCmd(exe string, args ...string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	cmd := hideCmd(exec.CommandContext(ctx, exe, args...))
+	return cmd.Run() == nil
+}
+
+func appendUniquePath(list []string, seen map[string]bool, p string) []string {
+	if p == "" {
+		return list
+	}
+	clean := filepath.Clean(p)
+	key := strings.ToLower(clean)
+	if seen[key] {
+		return list
+	}
+	if _, err := os.Stat(clean); err == nil {
+		seen[key] = true
+		return append(list, clean)
+	}
+	return list
+}
+
+func gatherPythonCandidates() []string {
+	var cands []string
+	seen := map[string]bool{}
+
 	if exe, err := os.Executable(); err == nil {
-		bundled := filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "python_runtime", "python.exe"))
-		if _, err := os.Stat(bundled); err == nil {
-			return bundled
-		}
+		bundled := filepath.Join(filepath.Dir(exe), "..", "python_runtime", "python.exe")
+		cands = appendUniquePath(cands, seen, bundled)
 	}
 	for _, name := range []string{"python", "python3"} {
 		if p, err := exec.LookPath(name); err == nil && !strings.Contains(strings.ToLower(p), "windowsapps") {
-			return p
+			cands = appendUniquePath(cands, seen, p)
 		}
 	}
-	return "python"
+	for _, fixed := range []string{
+		`C:\Python314\python.exe`,
+		`C:\Python313\python.exe`,
+		`C:\Python312\python.exe`,
+		`C:\Python311\python.exe`,
+		`C:\Python310\python.exe`,
+		"/usr/bin/python3",
+		"/usr/local/bin/python3",
+		"/opt/homebrew/bin/python3",
+	} {
+		cands = appendUniquePath(cands, seen, fixed)
+	}
+	if localApp := os.Getenv("LocalAppData"); localApp != "" {
+		if matches, err := filepath.Glob(filepath.Join(localApp, "Programs", "Python", "Python3*", "python.exe")); err == nil {
+			for _, m := range matches {
+				cands = appendUniquePath(cands, seen, m)
+			}
+		}
+	}
+	return cands
+}
+
+func resolveYtdlpRunner() ytdlpRunner {
+	ytdlpMu.Lock()
+	defer ytdlpMu.Unlock()
+	if cachedRunner != nil {
+		return *cachedRunner
+	}
+
+	// 1. Check Python candidates (bundled first, then PATH & standard installs) for importable yt_dlp
+	pyCands := gatherPythonCandidates()
+	for _, py := range pyCands {
+		if canRunCmd(py, "-c", "import yt_dlp") {
+			r := ytdlpRunner{exe: py, baseArgs: []string{"-m", "yt_dlp"}}
+			cachedRunner = &r
+			return r
+		}
+	}
+
+	// 2. Check standalone yt-dlp binary on PATH or inside Python Scripts / user dirs
+	for _, name := range []string{"yt-dlp", "yt-dlp.exe"} {
+		if p, err := exec.LookPath(name); err == nil && canRunCmd(p, "--version") {
+			r := ytdlpRunner{exe: p, baseArgs: nil}
+			cachedRunner = &r
+			return r
+		}
+	}
+	for _, py := range pyCands {
+		for _, binName := range []string{"yt-dlp.exe", "yt-dlp"} {
+			cand := filepath.Join(filepath.Dir(py), "Scripts", binName)
+			if canRunCmd(cand, "--version") {
+				r := ytdlpRunner{exe: cand, baseArgs: nil}
+				cachedRunner = &r
+				return r
+			}
+		}
+	}
+
+	// 3. Auto-heal last resort: install yt-dlp via pip into the first working Python with pip
+	for _, py := range pyCands {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		cmd := hideCmd(exec.CommandContext(ctx, py, "-m", "pip", "install", "--quiet", "yt-dlp"))
+		err := cmd.Run()
+		cancel()
+		if err == nil && canRunCmd(py, "-c", "import yt_dlp") {
+			r := ytdlpRunner{exe: py, baseArgs: []string{"-m", "yt_dlp"}}
+			cachedRunner = &r
+			return r
+		}
+	}
+
+	// Uncached fallback so subsequent retries re-probe if user installs yt-dlp manually later
+	if len(pyCands) > 0 {
+		return ytdlpRunner{exe: pyCands[0], baseArgs: []string{"-m", "yt_dlp"}}
+	}
+	return ytdlpRunner{exe: "python", baseArgs: []string{"-m", "yt_dlp"}}
 }
 
 var (
@@ -175,7 +284,12 @@ func sendInfo(msg string) { send(Event{"event": "info", "message": msg}) }
 func sendErr(msg string)  { send(Event{"event": "error", "message": msg}) }
 
 func ytdlp(ctx context.Context, args ...string) *exec.Cmd {
-	return hideCmd(exec.CommandContext(ctx, resolvePythonExe(), append([]string{"-m", "yt_dlp", "--no-warnings", "--quiet", "--extractor-args", "youtube:player_client=mweb,default"}, args...)...))
+	runner := resolveYtdlpRunner()
+	fullArgs := make([]string, 0, len(runner.baseArgs)+5+len(args))
+	fullArgs = append(fullArgs, runner.baseArgs...)
+	fullArgs = append(fullArgs, "--no-warnings", "--quiet", "--extractor-args", "youtube:player_client=mweb,default")
+	fullArgs = append(fullArgs, args...)
+	return hideCmd(exec.CommandContext(ctx, runner.exe, fullArgs...))
 }
 
 func extractInfo(ctx context.Context, url string) (*YTInfo, error) {

@@ -39,6 +39,10 @@ end
 
 local ok_math_renderer, math_renderer = pcall(require, "libraries.math_renderer")
 if not ok_math_renderer then math_renderer = nil end
+local ok_mermaid, mermaid_fc = pcall(require, "libraries.mermaid_flowchart")
+if not ok_mermaid then mermaid_fc = nil end
+local ok_md_html, md_html = pcall(require, "libraries.md_html_css")
+if not ok_md_html then md_html = nil end
 
 -- ── Font Loading & Grouping (flat Font userdatas only) ──────────────────────
 -- Put Segoe UI Symbol + Cambria ahead of Segoe UI Emoji so math operators,
@@ -185,6 +189,9 @@ function MarkdownView:new(doc)
   self.details_open = {}
   self.collapsed_headings = {}
   self.table_sorts = {}
+  self.mermaid_states = {}
+  self.mermaid_canvases = {}
+  self._mermaid_drag = nil
   self.zoom_timer = {}
   self.copy_flash_id = nil
   self.copy_flash_until = 0
@@ -251,6 +258,15 @@ local ENTITY_MAP = {
 
 local function decode_html_entities(s)
   if not s or not s:find("&", 1, true) then return s end
+  s = s:gsub("&#[xX]([%da-fA-F]+);", function(hx)
+    local cp = tonumber(hx, 16)
+    if cp and cp >= 32 and cp <= 126 then return string.char(cp) end
+    if cp and utf8 and utf8.char then
+      local ok, ch = pcall(utf8.char, cp)
+      if ok and ch then return ch end
+    end
+    return ""
+  end)
   s = s:gsub("&#(%d+);", function(n)
     local cp = tonumber(n)
     if cp and cp >= 32 and cp <= 126 then return string.char(cp) end
@@ -266,6 +282,114 @@ local function decode_html_entities(s)
   return s
 end
 
+-- Find balanced closing </tag> in `text` starting after the opening '>'
+local function find_matching_html_close(text, scan_start, tag_name)
+  local target = tag_name:lower()
+  local depth = 1
+  local pos = scan_start
+  local n = #text
+  while pos <= n do
+    local s, e, slash, tname, rest = text:find("<(/?)([%a][%w]*)([^>\n]*)>", pos)
+    if not s then return nil end
+    if tname:lower() == target then
+      if slash == "/" then
+        depth = depth - 1
+        if depth == 0 then
+          return s, e
+        end
+      elseif not rest:match("/%s*$") then
+        depth = depth + 1
+      end
+    end
+    pos = e + 1
+  end
+  return nil
+end
+
+local INLINE_HTML_TAGS = {
+  span = true, font = true, b = true, strong = true,
+  i = true, em = true, cite = true, var = true, dfn = true,
+  u = true, ins = true, s = true, del = true, strike = true,
+  code = true, tt = true, samp = true, kbd = true, mark = true,
+  sub = true, sup = true, small = true, big = true,
+  a = true, abbr = true, q = true,
+}
+
+local function find_html_block_end(lines, start_ln, end_ln, tag_name)
+  local target = tag_name:lower()
+  local depth = 0
+  local scan_fence = nil
+  for j = start_ln, end_ln do
+    local l = lines[j]
+    local _, fc, fl = l:match("^(%s*)([`~])([`~]*)")
+    if fc and (1 + #fl) >= 3 then
+      if scan_fence == fc then scan_fence = nil elseif not scan_fence then scan_fence = fc end
+    elseif not scan_fence then
+      local pos = 1
+      while pos <= #l do
+        local s, e, slash, tname, attrs = l:find("<(/?)([%a][%w]*)([^>]*)>", pos)
+        if not s then break end
+        if tname:lower() == target then
+          if slash == "/" then
+            depth = depth - 1
+            if depth <= 0 then
+              return j, e
+            end
+          elseif not attrs:match("/%s*$") then
+            depth = depth + 1
+          end
+        end
+        pos = e + 1
+      end
+    end
+  end
+  return nil, nil
+end
+
+local function pre_scan_stylesheets(lines)
+  local sheet = {}
+  if not md_html then return sheet end
+  local in_fence = nil
+  local i = 1
+  local n = #lines
+  while i <= n do
+    local l = lines[i]
+    local _, fc, fl = l:match("^(%s*)([`~])([`~]*)")
+    if fc and (1 + #fl) >= 3 then
+      if in_fence == fc then in_fence = nil elseif not in_fence then in_fence = fc end
+    elseif not in_fence then
+      local s_open, e_open = l:lower():find("<style[^>]*>")
+      if s_open then
+        local close_ln = nil
+        local parts = {}
+        local rest1 = l:sub(e_open + 1)
+        local c1 = rest1:lower():find("</style>", 1, true)
+        if c1 then
+          table.insert(parts, rest1:sub(1, c1 - 1))
+          close_ln = i
+        else
+          table.insert(parts, rest1)
+          for j = i + 1, n do
+            local cl = lines[j]
+            local cj = cl:lower():find("</style>", 1, true)
+            if cj then
+              table.insert(parts, cl:sub(1, cj - 1))
+              close_ln = j
+              break
+            else
+              table.insert(parts, cl)
+            end
+          end
+        end
+        md_html.parse_stylesheet(table.concat(parts, "\n"), sheet)
+        if close_ln and close_ln > i then i = close_ln end
+      end
+    end
+    i = i + 1
+  end
+  return sheet
+end
+
 local function slugify_heading(text)
   local s = (text or ""):lower()
   s = s:gsub("`", ""):gsub("%*%*", ""):gsub("__", "")
@@ -274,35 +398,63 @@ local function slugify_heading(text)
   return s
 end
 
--- Parse inline markdown into typed segments:
--- { text=..., type="normal"|"bold"|"italic"|"bold_italic"|"strike"|"code"|"link"|"code_link", url=... }
-local function parse_inline_segments(raw_text)
+-- Parse inline markdown & HTML/inline-CSS into typed segments:
+-- { text=..., type="normal"|"bold"|"italic"|"bold_italic"|"strike"|"code"|"link"|"code_link", url=..., style=... }
+local function parse_inline_segments(raw_text, parent_style, sheet, inherited_url, depth)
+  depth = (depth or 0) + 1
+  if depth > 16 then
+    return { { text = tostring(raw_text or ""), type = "normal", url = inherited_url, style = parent_style } }
+  end
   local segments = {}
-  local compiled = (math_renderer and math_renderer.compile_markdown_text)
+  local compiled = (depth == 1 and math_renderer and math_renderer.compile_markdown_text)
     and math_renderer.compile_markdown_text(raw_text or "")
     or (raw_text or "")
-  local text = decode_html_entities(compiled)
+  local text = (depth == 1) and decode_html_entities(compiled) or compiled
   if text == "" then return segments end
 
-  -- Protect backslash escapes before scanning delimiters
+  -- Protect backslash escapes before scanning delimiters (top-level only)
   local escaped_chars = {}
-  text = text:gsub("\\([\\`*_{}%[%]%(%)#+%-.!|~>])", function(ch)
-    table.insert(escaped_chars, ch)
-    return "\002" .. tostring(#escaped_chars) .. "\003"
-  end)
+  if depth == 1 then
+    text = text:gsub("\\([\\`*_{}%[%]%(%)#+%-.!|~>])", function(ch)
+      table.insert(escaped_chars, ch)
+      return "\002" .. tostring(#escaped_chars) .. "\003"
+    end)
+  end
 
   local function unescape_str(s)
+    if depth ~= 1 then return s end
     return (s:gsub("\002(%d+)\003", function(idx)
       return escaped_chars[tonumber(idx)] or ""
     end))
   end
 
-  local function emit(txt, stype, url)
+  local function emit(txt, stype, url, seg_style)
     if not txt or txt == "" then return end
     local clean = unescape_str(txt)
-    if clean ~= "" then
-      table.insert(segments, { text = clean, type = stype or "normal", url = url })
+    if clean == "" then return end
+    local eff_style = seg_style or parent_style
+    local eff_url = url or inherited_url
+    local eff_type = stype or "normal"
+    if eff_type == "normal" and eff_style then
+      if eff_style.code or eff_style.kbd then
+        eff_type = eff_url and "code_link" or "code"
+      elseif eff_url then
+        eff_type = "link"
+      elseif eff_style.bold and eff_style.italic then
+        eff_type = "bold_italic"
+      elseif eff_style.bold then
+        eff_type = "bold"
+      elseif eff_style.italic then
+        eff_type = "italic"
+      elseif eff_style.strike then
+        eff_type = "strike"
+      end
+    elseif eff_url and eff_type == "code" then
+      eff_type = "code_link"
+    elseif eff_url and eff_type == "normal" then
+      eff_type = "link"
     end
+    table.insert(segments, { text = clean, type = eff_type, url = eff_url, style = eff_style })
   end
 
   local function strip_wrapping_style(inner)
@@ -320,11 +472,11 @@ local function parse_inline_segments(raw_text)
     local best_s = math.huge
     local best_e = nil
     local best_kind = nil
-    local cap1, cap2 = nil, nil
+    local cap1, cap2, cap3 = nil, nil, nil
 
-    local function consider(kind, s, e, c1, c2)
+    local function consider(kind, s, e, c1, c2, c3)
       if s and s < best_s then
-        best_s, best_e, best_kind, cap1, cap2 = s, e, kind, c1, c2
+        best_s, best_e, best_kind, cap1, cap2, cap3 = s, e, kind, c1, c2, c3
       end
     end
 
@@ -420,6 +572,43 @@ local function parse_inline_segments(raw_text)
       end
     end
 
+    -- 11. Inline HTML elements (<span style="...">, <b>, <i>, <u>, <s>, <mark>, <kbd>, <sub>, <sup>, <a href>, <img>, <br>)
+    if md_html then
+      local scan_html = pos
+      while scan_html <= n do
+        local hs, he, htag, hattrs = text:find("<([%a][%w]*)([^>\n]*)>", scan_html)
+        if not hs or hs >= best_s then break end
+        local ltag = htag:lower()
+        if ltag == "br" or ltag == "wbr" then
+          consider("html_br", hs, he, ltag == "br" and "\n" or "")
+          break
+        elseif ltag == "img" then
+          local attrs = md_html.parse_attrs(hattrs)
+          local src = type(attrs.src) == "string" and attrs.src or nil
+          local alt = type(attrs.alt) == "string" and attrs.alt or "image"
+          if src and src ~= "" then
+            consider("link", hs, he, "[img: " .. alt .. "]", src)
+          else
+            consider("html_skip", hs, he, "")
+          end
+          break
+        elseif INLINE_HTML_TAGS[ltag] then
+          if hattrs:match("/%s*$") then
+            consider("html_skip", hs, he, "")
+            break
+          else
+            local cs, ce = find_matching_html_close(text, he + 1, ltag)
+            if cs then
+              local inner = text:sub(he + 1, cs - 1)
+              consider("html_elem", hs, ce, ltag, hattrs, inner)
+              break
+            end
+          end
+        end
+        scan_html = he + 1
+      end
+    end
+
     if not best_kind then
       emit(text:sub(pos), "normal")
       break
@@ -428,7 +617,24 @@ local function parse_inline_segments(raw_text)
     if best_s > pos then
       emit(text:sub(pos, best_s - 1), "normal")
     end
-    emit(cap1, best_kind, cap2)
+    if best_kind == "html_br" then
+      if cap1 ~= "" then emit(cap1, "normal") end
+    elseif best_kind == "html_skip" then
+      -- void/self-closing tag skipped cleanly
+    elseif best_kind == "html_elem" then
+      local attrs = md_html.parse_attrs(cap2)
+      local elem_style = md_html.resolve_element_style(cap1, attrs, parent_style, sheet)
+      if not elem_style.hidden then
+        local elem_url = (cap1 == "a" and type(attrs.href) == "string" and attrs.href) or inherited_url
+        local inner_clean = unescape_str(cap3)
+        local sub_segs = parse_inline_segments(inner_clean, elem_style, sheet, elem_url, depth)
+        for _, sg in ipairs(sub_segs) do
+          table.insert(segments, sg)
+        end
+      end
+    else
+      emit(cap1, best_kind, cap2)
+    end
     pos = best_e + 1
   end
 
@@ -442,11 +648,14 @@ local function wrap_styled_segments(segments, fonts_tbl, base_font, max_w, force
   local extra_pad_const = math.floor(4 * sc)
   local default_f = base_font or fonts_tbl.normal
 
-  local function font_for(t)
-    if t == "code" or t == "code_link" then return fonts_tbl.code end
+  local function font_for(t, st)
+    if (st and (st.code or st.kbd)) or t == "code" or t == "code_link" then return fonts_tbl.code end
     if force_type == "heading" then return default_f end
-    if t == "bold" or t == "bold_italic" then return fonts_tbl.bold or default_f end
-    if t == "italic" then return fonts_tbl.italic or default_f end
+    if st and st.font_role and fonts_tbl[st.font_role] then
+      return fonts_tbl[st.font_role]
+    end
+    if (st and st.bold) or t == "bold" or t == "bold_italic" then return fonts_tbl.bold or default_f end
+    if (st and st.italic) or t == "italic" then return fonts_tbl.italic or default_f end
     return default_f
   end
 
@@ -458,7 +667,7 @@ local function wrap_styled_segments(segments, fonts_tbl, base_font, max_w, force
       if not first then table.insert(sublines, {}) end
       first = false
       if part ~= "" then
-        table.insert(sublines[#sublines], { text = part, type = seg.type, url = seg.url })
+        table.insert(sublines[#sublines], { text = part, type = seg.type, url = seg.url, style = seg.style })
       end
     end
   end
@@ -467,27 +676,29 @@ local function wrap_styled_segments(segments, fonts_tbl, base_font, max_w, force
   for _, sub in ipairs(sublines) do
     local tokens = {}
     for _, seg in ipairs(sub) do
-      local f = font_for(seg.type)
-      local is_code = (seg.type == "code" or seg.type == "code_link")
-      local epad = is_code and extra_pad_const or 0
+      local st = seg.style
+      local f = font_for(seg.type, st)
+      local is_code = (seg.type == "code" or seg.type == "code_link") or (st and (st.code or st.kbd))
+      local has_pill = is_code or (st and st.bg ~= nil)
+      local epad = has_pill and extra_pad_const or 0
       if is_code then
         table.insert(tokens, {
           word = seg.text, type = seg.type, font = f,
           w = f:get_width(seg.text) + epad, extra_pad = epad,
-          is_ws = false, url = seg.url,
+          is_ws = false, url = seg.url, style = st,
         })
       else
         local lead = seg.text:match("^(%s+)")
         if lead then
           table.insert(tokens, {
             word = lead, type = seg.type, font = f,
-            w = f:get_width(lead), extra_pad = 0, is_ws = true, url = seg.url,
+            w = f:get_width(lead), extra_pad = 0, is_ws = true, url = seg.url, style = st,
           })
         end
         for word in seg.text:gmatch("%S+%s*") do
           table.insert(tokens, {
             word = word, type = seg.type, font = f,
-            w = f:get_width(word), extra_pad = 0, is_ws = false, url = seg.url,
+            w = f:get_width(word), extra_pad = epad, is_ws = false, url = seg.url, style = st,
           })
         end
       end
@@ -509,7 +720,7 @@ local function wrap_styled_segments(segments, fonts_tbl, base_font, max_w, force
           if f:get_width(chunk .. ch) + tok.extra_pad > max_w then
             if #chunk > 0 then
               local cw = f:get_width(chunk) + tok.extra_pad
-              table.insert(lines, { { text = chunk, type = tok.type, font = f, width = cw, extra_pad = tok.extra_pad, url = tok.url } })
+              table.insert(lines, { { text = chunk, type = tok.type, font = f, width = cw, extra_pad = tok.extra_pad, url = tok.url, style = tok.style } })
             end
             chunk = ch
           else
@@ -518,7 +729,7 @@ local function wrap_styled_segments(segments, fonts_tbl, base_font, max_w, force
         end
         if #chunk > 0 then
           local cw = f:get_width(chunk) + tok.extra_pad
-          table.insert(cur_line, { text = chunk, type = tok.type, font = f, width = cw, extra_pad = tok.extra_pad, url = tok.url })
+          table.insert(cur_line, { text = chunk, type = tok.type, font = f, width = cw, extra_pad = tok.extra_pad, url = tok.url, style = tok.style })
           cur_w = cw
         end
       else
@@ -529,7 +740,7 @@ local function wrap_styled_segments(segments, fonts_tbl, base_font, max_w, force
           if tok.is_ws then goto continue_tok end
         end
         if not (cur_w == 0 and #lines > 0 and tok.is_ws) then
-          table.insert(cur_line, { text = tok.word, type = tok.type, font = f, width = tok.w, extra_pad = tok.extra_pad, url = tok.url })
+          table.insert(cur_line, { text = tok.word, type = tok.type, font = f, width = tok.w, extra_pad = tok.extra_pad, url = tok.url, style = tok.style })
           cur_w = cur_w + tok.w
         end
       end
@@ -722,10 +933,12 @@ local function layout_md_table(blk, fonts, max_w)
   blk.h = blk.hdr_h + cur_y + math.floor(12 * sc)
 end
 
-local function build_md_table(raw_lines, fonts, max_w, sort_spec, start_line)
-  local all_rows = {}
-  for _, l in ipairs(raw_lines) do
-    table.insert(all_rows, split_table_row(l))
+local function build_md_table(raw_lines, fonts, max_w, sort_spec, start_line, sheet, pre_rows, pre_aligns)
+  local all_rows = pre_rows or {}
+  if not pre_rows then
+    for _, l in ipairs(raw_lines or {}) do
+      table.insert(all_rows, split_table_row(l))
+    end
   end
   if #all_rows == 0 then return nil end
 
@@ -733,9 +946,9 @@ local function build_md_table(raw_lines, fonts, max_w, sort_spec, start_line)
   local num_cols = #headers
   if num_cols == 0 then return nil end
 
-  local aligns = {}
+  local aligns = pre_aligns or {}
   local data_start = 2
-  if #all_rows >= 2 then
+  if not pre_rows and #all_rows >= 2 then
     local ok_sep, sep_aligns = is_table_separator_row(all_rows[2])
     if ok_sep then
       aligns = sep_aligns
@@ -753,21 +966,28 @@ local function build_md_table(raw_lines, fonts, max_w, sort_spec, start_line)
   local sort_col = sort_spec and sort_spec.col
   local sort_dir = sort_spec and sort_spec.dir
   if sort_col and (sort_dir == "asc" or sort_dir == "desc") and sort_col >= 1 and sort_col <= num_cols then
+    local function tbl_sort_key(val)
+      local s = tostring(val or "")
+      local n = tonumber(s)
+      if n ~= nil and n == n then
+        return true, n, s:lower()
+      end
+      return false, 0, s:lower()
+    end
     table.sort(data_rows, function(a, b)
-      local va = tostring((a.row and a.row[sort_col]) or "")
-      local vb = tostring((b.row and b.row[sort_col]) or "")
-      local na, nb = tonumber(va), tonumber(vb)
-      if na and nb then
-        if na ~= nb then
-          return (sort_dir == "asc") and (na < nb) or (na > nb)
-        end
-      else
-        local la, lb = va:lower(), vb:lower()
-        if la ~= lb then
-          return (sort_dir == "asc") and (la < lb) or (la > lb)
+      local anum, an, as = tbl_sort_key(a.row and a.row[sort_col])
+      local bnum, bn, bs = tbl_sort_key(b.row and b.row[sort_col])
+      if anum ~= bnum then
+        if sort_dir == "asc" then return anum else return bnum end
+      elseif anum then
+        if an ~= bn then
+          if sort_dir == "asc" then return an < bn else return an > bn end
         end
       end
-      return a.orig_idx < b.orig_idx
+      if as ~= bs then
+        if sort_dir == "asc" then return as < bs else return as > bs end
+      end
+      return (a.orig_idx or 0) < (b.orig_idx or 0)
     end)
     headers[sort_col] = headers[sort_col] .. (sort_dir == "asc" and " ▲" or " ▼")
   end
@@ -793,7 +1013,7 @@ local function build_md_table(raw_lines, fonts, max_w, sort_spec, start_line)
   local nat_cols = {}
   local parsed_headers = {}
   for c = 1, num_cols do
-    local segs = parse_inline_segments(headers[c])
+    local segs = parse_inline_segments(headers[c], nil, sheet)
     parsed_headers[c] = segs
     nat_cols[c] = measure_segs(segs, fonts.bold) + 2 * pad_x
   end
@@ -803,7 +1023,7 @@ local function build_md_table(raw_lines, fonts, max_w, sort_spec, start_line)
     local r = dr.row
     local r_segs = {}
     for c = 1, num_cols do
-      local segs = parse_inline_segments(r[c] or "")
+      local segs = parse_inline_segments(r[c] or "", nil, sheet)
       r_segs[c] = segs
       nat_cols[c] = math.max(nat_cols[c], measure_segs(segs, fonts.normal) + 2 * pad_x)
     end
@@ -825,7 +1045,7 @@ local function build_md_table(raw_lines, fonts, max_w, sort_spec, start_line)
     pad_x = pad_x,
     _nat_col_widths = nat_cols,
     _nat_total_w = nat_total,
-    raw_text = table.concat(raw_lines, "\n"),
+    raw_text = raw_lines and table.concat(raw_lines, "\n") or "",
   }
   layout_md_table(blk, fonts, max_w)
   return blk
@@ -837,7 +1057,7 @@ local function is_hr_line(s)
   return compact:match("^%-%-%-+$") or compact:match("^%*%*%*+$") or compact:match("^___+$")
 end
 
-function MarkdownView:_parse_blocks_range(lines, i_start, i_end, fonts, cw, blocks, indent_lvl)
+function MarkdownView:_parse_blocks_range(lines, i_start, i_end, fonts, cw, blocks, indent_lvl, html_style, sheet)
   local sc = SCALE or 1
   local i = i_start
   local in_html_comment = false
@@ -855,7 +1075,11 @@ function MarkdownView:_parse_blocks_range(lines, i_start, i_end, fonts, cw, bloc
     end
     local ptext = table.concat(joined):gsub("<[bB][rR]%s*/?>", "\n"):gsub("%s+$", "")
     if ptext ~= "" then
-      table.insert(blocks, { type = "paragraph", text = ptext, details_indent = indent_lvl or 0 })
+      table.insert(blocks, {
+        type = "paragraph", text = ptext,
+        html_style = html_style, align = html_style and html_style.align or nil,
+        details_indent = indent_lvl or 0,
+      })
     end
     para_buf = {}
   end
@@ -973,10 +1197,277 @@ function MarkdownView:_parse_blocks_range(lines, i_start, i_end, fonts, cw, bloc
       })
       if is_open and inner_start <= inner_end then
         local inner_cw = math.max(80 * sc, cw - math.floor(14 * sc))
-        self:_parse_blocks_range(lines, inner_start, inner_end, fonts, inner_cw, blocks, (indent_lvl or 0) + 1)
+        self:_parse_blocks_range(lines, inner_start, inner_end, fonts, inner_cw, blocks, (indent_lvl or 0) + 1, html_style, sheet)
       end
       i = close_ln and (close_ln + 1) or (i_end + 1)
       goto next_line
+    end
+
+    -- Block HTML Elements (<style>, <script>, <h1>..<h6>, <hr>, <pre>, <table>, <ul>/<ol>, <p>, <div>/<center>/<section>/<blockquote>)
+    if md_html then
+      local low_line = line:lower()
+
+      -- 1. <style> or <script> blocks (hide from preview output; extract CSS if <style>)
+      local ss_tag = low_line:match("^%s*<([%a]+)[%s>]")
+      if ss_tag == "style" or ss_tag == "script" then
+        flush_paragraph()
+        local close_ln = find_html_block_end(lines, i, i_end, ss_tag)
+        if ss_tag == "style" then
+          local css_chunk = {}
+          for j = i, (close_ln or i) do table.insert(css_chunk, lines[j]) end
+          local body = table.concat(css_chunk, "\n"):gsub("^.-<[sS][tT][yY][lL][eE][^>]*>", ""):gsub("</[sS][tT][yY][lL][eE]>.*$", "")
+          sheet = sheet or {}
+          md_html.parse_stylesheet(body, sheet)
+        end
+        i = close_ln and (close_ln + 1) or (i + 1)
+        goto next_line
+      end
+
+      -- 2. HTML Headings <h1..h6 ...>...</h1..6>
+      local h_lvl_s, h_attrs_s, h_rest = line:match("^%s*<[hH]([1-6])([^>]*)>(.*)$")
+      if h_lvl_s then
+        flush_paragraph()
+        local close_ln = find_html_block_end(lines, i, i_end, "h" .. h_lvl_s)
+        local parts = {}
+        local end_tag_pat = "</[hH]" .. h_lvl_s .. "%s*>.*$"
+        if close_ln == i or not close_ln then
+          table.insert(parts, (h_rest:gsub(end_tag_pat, "")))
+        else
+          table.insert(parts, h_rest)
+          for j = i + 1, close_ln do
+            local cl = lines[j]
+            if j == close_ln then cl = cl:gsub(end_tag_pat, "") end
+            table.insert(parts, cl)
+          end
+        end
+        local attrs = md_html.parse_attrs(h_attrs_s)
+        local st = md_html.resolve_element_style("h" .. h_lvl_s, attrs, html_style, sheet)
+        if not st.hidden then
+          local h_body = table.concat(parts, " "):gsub("<[bB][rR]%s*/?>", "\n"):match("^%s*(.-)%s*$")
+          table.insert(blocks, {
+            type = "heading",
+            level = tonumber(h_lvl_s),
+            text = h_body,
+            html_style = st,
+            align = st.align,
+            source_line = i,
+            details_indent = indent_lvl or 0,
+          })
+        end
+        i = (close_ln or i) + 1
+        goto next_line
+      end
+
+      -- 3. HTML Horizontal Rule <hr ...>
+      local hr_attrs_s = line:match("^%s*<[hH][rR]([^>]*)/?>%s*$")
+      if hr_attrs_s then
+        flush_paragraph()
+        local st = md_html.resolve_element_style("hr", md_html.parse_attrs(hr_attrs_s), html_style, sheet)
+        if not st.hidden then
+          table.insert(blocks, { type = "hr", html_style = st, details_indent = indent_lvl or 0 })
+        end
+        i = i + 1
+        goto next_line
+      end
+
+      -- 4. HTML <pre>...</pre>
+      local pre_attrs_s, pre_rest = line:match("^%s*<[pP][rR][eE]([^>]*)>(.*)$")
+      if pre_attrs_s then
+        flush_paragraph()
+        local close_ln = find_html_block_end(lines, i, i_end, "pre")
+        local chunk = {}
+        local pat_end = "</[pP][rR][eE]>.*$"
+        if close_ln == i or not close_ln then
+          table.insert(chunk, (pre_rest:gsub(pat_end, "")))
+        else
+          table.insert(chunk, pre_rest)
+          for j = i + 1, close_ln do
+            local cl = lines[j]
+            if j == close_ln then cl = cl:gsub(pat_end, "") end
+            table.insert(chunk, cl)
+          end
+        end
+        local raw_pre = table.concat(chunk, "\n")
+        local code_cls, inner_pre = raw_pre:match("^%s*<[cC][oO][dD][eE]([^>]*)>(.-)</[cC][oO][dD][eE]>%s*$")
+        local lang = "code"
+        if code_cls then
+          raw_pre = inner_pre
+          local cls_attr = md_html.parse_attrs(code_cls).class
+          if type(cls_attr) == "string" then
+            lang = cls_attr:match("language%-([%w_%-%+%.]+)") or cls_attr:match("lang%-([%w_%-%+%.]+)") or "code"
+          end
+        end
+        raw_pre = decode_html_entities((raw_pre:gsub("^\r?\n", ""):gsub("\r?\n$", "")))
+        local c_lines = {}
+        for cl in (raw_pre .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+          table.insert(c_lines, (cl:gsub("\t", "  ")))
+        end
+        table.insert(blocks, {
+          type = "code", lang = lang, lines = c_lines, raw_text = raw_pre,
+          details_indent = indent_lvl or 0,
+        })
+        i = (close_ln or i) + 1
+        goto next_line
+      end
+
+      -- 5. HTML <table>...</table>
+      local tbl_attrs_s = line:match("^%s*<[tT][aA][bB][lL][eE]([^>]*)>")
+      if tbl_attrs_s then
+        flush_paragraph()
+        local tbl_start = i
+        local close_ln = find_html_block_end(lines, i, i_end, "table")
+        local tbl_html_parts = {}
+        for j = i, (close_ln or i) do table.insert(tbl_html_parts, lines[j]) end
+        local tbl_html = table.concat(tbl_html_parts, " ")
+        local parsed_rows = {}
+        local col_aligns = {}
+        for tr_body in tbl_html:gmatch("<[tT][rR][^>]*>(.-)</[tT][rR]>") do
+          local row_cells = {}
+          local col_idx = 0
+          local p_pos = 1
+          while p_pos <= #tr_body do
+            local cs, ce, ctag, cattrs = tr_body:find("<([tT][hHdD])([^>]*)>", p_pos)
+            if not cs then break end
+            local cl_s, cl_e = find_matching_html_close(tr_body, ce + 1, ctag)
+            if not cl_s then break end
+            col_idx = col_idx + 1
+            local cell_inner = tr_body:sub(ce + 1, cl_s - 1):gsub("<[bB][rR]%s*/?>", "\n"):match("^%s*(.-)%s*$")
+            table.insert(row_cells, cell_inner)
+            local cat = md_html.resolve_element_style(ctag, md_html.parse_attrs(cattrs), html_style, sheet)
+            if cat.align and not col_aligns[col_idx] then col_aligns[col_idx] = cat.align end
+            p_pos = cl_e + 1
+          end
+          if #row_cells > 0 then table.insert(parsed_rows, row_cells) end
+        end
+        if #parsed_rows > 0 then
+          local sort_spec = self.table_sorts and self.table_sorts["tbl_" .. tostring(tbl_start)]
+          local tbl_blk = build_md_table(tbl_html_parts, fonts, cw, sort_spec, tbl_start, sheet, parsed_rows, col_aligns)
+          if tbl_blk then
+            tbl_blk.details_indent = indent_lvl or 0
+            table.insert(blocks, tbl_blk)
+          end
+        end
+        i = (close_ln or i) + 1
+        goto next_line
+      end
+
+      -- 6. HTML Lists <ul> / <ol>
+      local list_tag, list_attrs_s = line:match("^%s*<([uUoO][lL])([^>]*)>")
+      if list_tag then
+        flush_paragraph()
+        local is_ord = (list_tag:lower() == "ol")
+        local close_ln = find_html_block_end(lines, i, i_end, list_tag)
+        local l_parts = {}
+        for j = i, (close_ln or i) do table.insert(l_parts, lines[j]) end
+        local l_html = table.concat(l_parts, " ")
+        local st = md_html.resolve_element_style(list_tag, md_html.parse_attrs(list_attrs_s), html_style, sheet)
+        if not st.hidden then
+          local item_idx = 0
+          local li_pos = 1
+          while li_pos <= #l_html do
+            local ls, le, la = l_html:find("<[lL][iI]([^>]*)>", li_pos)
+            if not ls then break end
+            local cs, ce = find_matching_html_close(l_html, le + 1, "li")
+            if not cs then break end
+            item_idx = item_idx + 1
+            local li_st = md_html.resolve_element_style("li", md_html.parse_attrs(la), st, sheet)
+            local li_body = l_html:sub(le + 1, cs - 1):gsub("<[bB][rR]%s*/?>", "\n"):match("^%s*(.-)%s*$")
+            table.insert(blocks, {
+              type = "list_item",
+              kind = is_ord and "ordered" or "bullet",
+              marker = is_ord and (tostring(item_idx) .. ".") or nil,
+              level = 0,
+              text = li_body,
+              html_style = li_st,
+              details_indent = indent_lvl or 0,
+            })
+            li_pos = ce + 1
+          end
+        end
+        i = (close_ln or i) + 1
+        goto next_line
+      end
+
+      -- 7. HTML Container Elements (<div>, <center>, <section>, <article>, <header>, <aside>, <main>, <blockquote>)
+      local box_tag, box_attrs_s, box_rest = line:match("^%s*<([%a][%w]*)([^>]*)>(.*)$")
+      if box_tag then
+        local lb = box_tag:lower()
+        local is_box = (lb == "div" or lb == "center" or lb == "section" or lb == "article"
+          or lb == "header" or lb == "footer" or lb == "aside" or lb == "main"
+          or lb == "nav" or lb == "figure" or lb == "figcaption" or lb == "blockquote")
+        local is_para = (lb == "p")
+        if is_box or is_para then
+          flush_paragraph()
+          local close_ln = find_html_block_end(lines, i, i_end, lb)
+          local attrs = md_html.parse_attrs(box_attrs_s)
+          local st = md_html.resolve_element_style(lb, attrs, html_style, sheet)
+          if st.hidden then
+            i = (close_ln or i) + 1
+            goto next_line
+          end
+          if lb == "blockquote" and not st.border_left then
+            st.border_left = true
+          end
+          local end_tag_pat = "</" .. box_tag:gsub(".", function(c) return "[" .. c:lower() .. c:upper() .. "]" end) .. "%s*>.*$"
+          if is_para then
+            local p_parts = {}
+            if close_ln == i or not close_ln then
+              table.insert(p_parts, (box_rest:gsub(end_tag_pat, "")))
+            else
+              table.insert(p_parts, box_rest)
+              for j = i + 1, close_ln do
+                local cl = lines[j]
+                if j == close_ln then cl = cl:gsub(end_tag_pat, "") end
+                table.insert(p_parts, cl)
+              end
+            end
+            local p_body = table.concat(p_parts, " "):gsub("<[bB][rR]%s*/?>", "\n"):match("^%s*(.-)%s*$")
+            local has_box_chrome = (st.bg ~= nil or st.border ~= nil or st.border_left ~= nil or st.pad ~= nil)
+            if has_box_chrome then
+              table.insert(blocks, { type = "html_box_start", style = st, details_indent = indent_lvl or 0 })
+            end
+            if p_body ~= "" then
+              table.insert(blocks, {
+                type = "paragraph", text = p_body,
+                html_style = st, align = st.align,
+                details_indent = indent_lvl or 0,
+              })
+            end
+            if has_box_chrome then
+              table.insert(blocks, { type = "html_box_end", style = st, details_indent = indent_lvl or 0 })
+            end
+            i = (close_ln or i) + 1
+            goto next_line
+          elseif close_ln then
+            local inner_lines = {}
+            if close_ln == i then
+              local single_inner = box_rest:gsub(end_tag_pat, "")
+              if single_inner:match("%S") then table.insert(inner_lines, single_inner) end
+            else
+              if box_rest:match("%S") then table.insert(inner_lines, box_rest) end
+              for j = i + 1, close_ln - 1 do
+                table.insert(inner_lines, lines[j])
+              end
+              local tail_l = lines[close_ln]:gsub(end_tag_pat, "")
+              if tail_l:match("%S") then table.insert(inner_lines, tail_l) end
+            end
+            local has_box_chrome = (st.bg ~= nil or st.border ~= nil or st.border_left ~= nil or st.pad ~= nil or st.pad_x ~= nil or st.pad_y ~= nil)
+            if has_box_chrome then
+              table.insert(blocks, { type = "html_box_start", style = st, details_indent = indent_lvl or 0 })
+            end
+            if #inner_lines > 0 then
+              local inner_pad = has_box_chrome and ((st.pad or st.pad_x or 10) * 2 * sc) or 0
+              local inner_cw = math.max(80 * sc, cw - inner_pad)
+              self:_parse_blocks_range(inner_lines, 1, #inner_lines, fonts, inner_cw, blocks, indent_lvl or 0, st, sheet)
+            end
+            if has_box_chrome then
+              table.insert(blocks, { type = "html_box_end", style = st, details_indent = indent_lvl or 0 })
+            end
+            i = close_ln + 1
+            goto next_line
+          end
+        end
+      end
     end
 
     -- Blank line
@@ -997,6 +1488,7 @@ function MarkdownView:_parse_blocks_range(lines, i_start, i_end, fonts, cw, bloc
       end
       if ok_fence and not lang_tag:find(fence_ch, 1, true) then
         flush_paragraph()
+        local fence_start_line = i
         local lang = (lang_tag:match("^%s*([%w_%-%+%.#]+)") or "")
         local code_lines = {}
         i = i + 1
@@ -1010,27 +1502,58 @@ function MarkdownView:_parse_blocks_range(lines, i_start, i_end, fonts, cw, bloc
           table.insert(code_lines, (cl:gsub("\t", "  ")))
           i = i + 1
         end
-        table.insert(blocks, {
-          type = "code",
-          lang = lang,
-          lines = code_lines,
-          raw_text = table.concat(code_lines, "\n"),
-          details_indent = indent_lvl or 0,
-        })
+        local raw_code = table.concat(code_lines, "\n")
+        local mmd_graph = nil
+        if lang:lower() == "mermaid" and mermaid_fc then
+          local ok_p, g = pcall(mermaid_fc.parse, raw_code)
+          if ok_p and g then
+            mmd_graph = g
+          end
+        end
+        if mmd_graph then
+          table.insert(blocks, {
+            type = "mermaid",
+            lang = lang,
+            lines = code_lines,
+            raw_text = raw_code,
+            graph = mmd_graph,
+            source_line = fence_start_line,
+            diag_key = "mmd_" .. tostring(fence_start_line) .. "_" .. tostring(#blocks + 1),
+            details_indent = indent_lvl or 0,
+          })
+        else
+          table.insert(blocks, {
+            type = "code",
+            lang = lang,
+            lines = code_lines,
+            raw_text = raw_code,
+            details_indent = indent_lvl or 0,
+          })
+        end
         goto next_line
       end
     end
 
     -- Standalone image line ![alt](url "title") or <img src="...">
     local img_alt, img_raw = line:match("^%s*!%[([^%]]*)%]%(([^%)\n]+)%)%s*$")
+    local img_align, img_req_w = html_style and html_style.align or nil, nil
     if not img_raw then
-      img_raw = line:match('^%s*<img[^>]+src=["\']([^"\']+)["\']')
-      img_alt = line:match('alt=["\']([^"\']*)["\']') or "Image"
+      img_raw = line:match('^%s*<[iI][mM][gG][^>]+src=["\']([^"\']+)["\'][^>]*/*>%s*$')
+      if img_raw then
+        if md_html then
+          local attrs = md_html.parse_attrs(line:match("^%s*<[iI][mM][gG]([^>]+)>"))
+          img_alt = (type(attrs.alt) == "string" and attrs.alt) or "Image"
+          if type(attrs.align) == "string" then img_align = attrs.align:lower() end
+          if type(attrs.width) == "string" then img_req_w = tonumber(attrs.width:match("(%d+)")) end
+        else
+          img_alt = line:match('alt=["\']([^"\']*)["\']') or "Image"
+        end
+      end
     end
     if img_raw then
       flush_paragraph()
       local img_url = (img_raw:match('^%s*<([^>]+)>') or img_raw:match('^%s*([^%s"]+)') or img_raw):match("^%s*(.-)%s*$")
-      table.insert(blocks, { type = "image", alt = img_alt or "Image", url = img_url, details_indent = indent_lvl or 0 })
+      table.insert(blocks, { type = "image", alt = img_alt or "Image", url = img_url, align = img_align, req_w = img_req_w, details_indent = indent_lvl or 0 })
       i = i + 1
       goto next_line
     end
@@ -1083,7 +1606,7 @@ function MarkdownView:_parse_blocks_range(lines, i_start, i_end, fonts, cw, bloc
           i = i + 1
         end
         local sort_spec = self.table_sorts and self.table_sorts["tbl_" .. tostring(tbl_start_line)]
-        local tbl_blk = build_md_table(tbl_lines, fonts, cw, sort_spec, tbl_start_line)
+        local tbl_blk = build_md_table(tbl_lines, fonts, cw, sort_spec, tbl_start_line, sheet)
         if tbl_blk then
           tbl_blk.details_indent = indent_lvl or 0
           table.insert(blocks, tbl_blk)
@@ -1258,9 +1781,11 @@ function MarkdownView:_compile_document(max_w)
     end
   end
 
-  self:_parse_blocks_range(lines, i, n, fonts, cw, blocks, 0)
+  local sheet = pre_scan_stylesheets(lines)
+  self._doc_stylesheet = sheet
+  self:_parse_blocks_range(lines, i, n, fonts, cw, blocks, 0, nil, sheet)
 
-  -- Precompute layout coordinates (y_rel, h, wrapped lines), heading folds, & task stats
+  -- Precompute layout coordinates (y_rel, h, wrapped lines), HTML containers, heading folds, & task stats
   local cur_y = 0
   local max_content_w = cw
   local anchors = {}
@@ -1268,10 +1793,19 @@ function MarkdownView:_compile_document(max_w)
   local fold_indent = 0
   local task_total, task_done = 0, 0
   local first_unchecked_y = nil
+  local html_boxes = {}
+  local box_stack = {}
 
   for _, blk in ipairs(blocks) do
     local d_ind = blk.details_indent or 0
-    local blk_w = math.max(80 * sc, cw - d_ind * math.floor(14 * sc))
+    local extra_pad_x = 0
+    local active_box = box_stack[#box_stack]
+    if active_box then extra_pad_x = active_box.cum_pad_x end
+    local blk_w = math.max(80 * sc, cw - d_ind * math.floor(14 * sc) - extra_pad_x * 2)
+    blk.box_pad_x = extra_pad_x
+    if active_box and active_box.align and not blk.align then
+      blk.align = active_box.align
+    end
 
     if fold_level then
       if blk.type == "details_header" and d_ind < fold_indent then
@@ -1288,10 +1822,38 @@ function MarkdownView:_compile_document(max_w)
     else
       blk.hidden_by_fold = false
       blk.y_rel = cur_y
-      if blk.type == "spacer" then
+      if blk.type == "html_box_start" then
+        local st = blk.style or {}
+        local px = math.floor((st.pad_x or st.pad or ((st.bg or st.border or st.border_left) and 10 or 0)) * sc)
+        local py = math.floor((st.pad_y or st.pad or ((st.bg or st.border or st.border_left) and 8 or 2)) * sc)
+        local mt = math.floor((st.margin_top or 4) * sc)
+        cur_y = cur_y + mt
+        local b_entry = {
+          y_start = cur_y,
+          y_end = cur_y,
+          d_ind = d_ind,
+          outer_pad_x = extra_pad_x,
+          pad_x = px,
+          pad_y = py,
+          cum_pad_x = extra_pad_x + px,
+          style = st,
+          align = st.align or (active_box and active_box.align) or nil,
+        }
+        cur_y = cur_y + py
+        table.insert(box_stack, b_entry)
+        table.insert(html_boxes, b_entry)
+      elseif blk.type == "html_box_end" then
+        local b_entry = table.remove(box_stack)
+        if b_entry then
+          cur_y = cur_y + b_entry.pad_y
+          b_entry.y_end = cur_y
+          local mb = math.floor(((b_entry.style and b_entry.style.margin_bottom) or 6) * sc)
+          cur_y = cur_y + mb
+        end
+      elseif blk.type == "spacer" then
         cur_y = cur_y + (blk.h or 8)
       elseif blk.type == "details_header" then
-        local segs = parse_inline_segments(blk.summary or "Details")
+        local segs = parse_inline_segments(blk.summary or "Details", nil, sheet)
         blk.wrapped = wrap_styled_segments(segs, fonts, fonts.bold, math.max(40 * sc, blk_w - math.floor(24 * sc)))
         blk.line_h = math.floor(fonts.bold:get_height() + 4 * sc)
         blk.pad_v = math.floor(5 * sc)
@@ -1310,7 +1872,7 @@ function MarkdownView:_compile_document(max_w)
         local h_key = "h_" .. tostring(blk.source_line or 0) .. "_" .. tostring(blk.text or "")
         blk.fold_key = h_key
         blk.collapsed = (self.collapsed_headings and self.collapsed_headings[h_key] == true)
-        local segs = parse_inline_segments(blk.text)
+        local segs = parse_inline_segments(blk.text, blk.html_style, sheet)
         blk.font = hf
         blk.wrapped = wrap_styled_segments(segs, fonts, hf, math.max(60 * sc, blk_w - math.floor(24 * sc)), "heading")
         blk.line_h = math.floor(hf:get_height() + 4 * sc)
@@ -1329,13 +1891,13 @@ function MarkdownView:_compile_document(max_w)
           fold_indent = d_ind
         end
       elseif blk.type == "paragraph" then
-        local segs = parse_inline_segments(blk.text)
+        local segs = parse_inline_segments(blk.text, blk.html_style, sheet)
         blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, blk_w)
         blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
         blk.h = #blk.wrapped * blk.line_h + math.floor(4 * sc)
         cur_y = cur_y + blk.h
       elseif blk.type == "chat_header" then
-        local segs = parse_inline_segments(blk.text)
+        local segs = parse_inline_segments(blk.text, nil, sheet)
         blk.wrapped = wrap_styled_segments(segs, fonts, fonts.bold, blk_w)
         blk.line_h = math.floor(fonts.bold:get_height() + 4 * sc)
         blk.h = math.floor(12 * sc) + #blk.wrapped * blk.line_h
@@ -1367,7 +1929,7 @@ function MarkdownView:_compile_document(max_w)
         end
         blk.indent_w = indent_w
         blk.mark_str = mark_str
-        local segs = parse_inline_segments(blk.text)
+        local segs = parse_inline_segments(blk.text, blk.html_style, sheet)
         local avail = math.max(40 * sc, blk_w - indent_w - blk.mark_w)
         blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, avail)
         blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
@@ -1376,12 +1938,52 @@ function MarkdownView:_compile_document(max_w)
       elseif blk.type == "blockquote" then
         local bar_off = math.floor((blk.depth or 1) * 8 * sc + 10 * sc)
         local avail = math.max(40 * sc, blk_w - bar_off - math.floor(10 * sc))
-        local segs = parse_inline_segments(blk.text)
+        local segs = parse_inline_segments(blk.text, blk.html_style, sheet)
         blk.bar_off = bar_off
         blk.wrapped = wrap_styled_segments(segs, fonts, fonts.normal, avail)
         blk.line_h = math.floor(fonts.normal:get_height() + 5 * sc)
         blk.callout_h = blk.callout and (fonts.bold:get_height() + math.floor(6 * sc)) or 0
         blk.h = math.floor(8 * sc) + blk.callout_h + #blk.wrapped * blk.line_h + math.floor(6 * sc)
+        cur_y = cur_y + blk.h
+      elseif blk.type == "mermaid" then
+        self.mermaid_states = self.mermaid_states or {}
+        local st = self.mermaid_states[blk.diag_key]
+        if not st then
+          st = { mode = "visual", zoom = 1.0, user_zoomed = false, user_panned = false, pan_x = 0, pan_y = 0 }
+          self.mermaid_states[blk.diag_key] = st
+        end
+        local code_lh = math.floor(fonts.code:get_height() + 4 * sc)
+        local hdr_h = math.floor(fonts.small:get_height() + 10 * sc)
+        local ftr_h = math.floor(fonts.small:get_height() + 8 * sc)
+        local max_lw = 0
+        for _, cl in ipairs(blk.lines) do
+          local w = fonts.code:get_width(cl) + math.floor(24 * sc)
+          if w > max_lw then max_lw = w end
+        end
+        blk.code_w = math.max(blk_w, max_lw)
+        blk.hdr_h = hdr_h
+        blk.ftr_h = ftr_h
+        blk.line_h = code_lh
+        blk.pad_v = math.floor(8 * sc)
+        if st.mode == "code" then
+          if max_lw > max_content_w then max_content_w = max_lw end
+          blk.h = math.floor(6 * sc) + hdr_h + math.max(1, #blk.lines) * code_lh + blk.pad_v * 2 + math.floor(6 * sc)
+        else
+          local lay = mermaid_fc.layout(blk.graph, fonts, blk_w, sc)
+          blk.layout = lay
+          if not st.user_zoomed then
+            local fit = math.min(1.0, (blk_w - math.floor(12 * sc)) / math.max(1, lay.world_w))
+            st.zoom = common.clamp(fit, 0.55, 1.0)
+          end
+          local canvas_h = common.clamp(
+            math.floor(lay.world_h * (st.zoom or 1) + math.floor(12 * sc)),
+            math.floor(150 * sc),
+            math.floor(540 * sc)
+          )
+          blk.canvas_w = blk_w
+          blk.canvas_h = canvas_h
+          blk.h = math.floor(6 * sc) + hdr_h + canvas_h + ftr_h + math.floor(6 * sc)
+        end
         cur_y = cur_y + blk.h
       elseif blk.type == "code" then
         local code_lh = math.floor(fonts.code:get_height() + 4 * sc)
@@ -1403,7 +2005,10 @@ function MarkdownView:_compile_document(max_w)
       elseif blk.type == "image" then
         local img_data = self:get_image_data(blk.url)
         if type(img_data) == "table" and img_data.rects then
-          local scale = (self.image_scales and self.image_scales[blk.url]) or 1.5
+          local rw = tonumber(blk.req_w)
+          local scale = (self.image_scales and self.image_scales[blk.url])
+            or ((rw and rw > 0) and math.min(math.max(0.2, (rw * sc) / math.max(1, img_data.w)), 4.0))
+            or 1.5
           local img_w = math.floor(img_data.w * scale)
           local img_h = math.floor(img_data.h * scale)
           if img_w > max_content_w then max_content_w = img_w end
@@ -1422,6 +2027,7 @@ function MarkdownView:_compile_document(max_w)
     img_ver = img_ver,
     ui_ver = ui_ver,
     blocks = blocks,
+    html_boxes = html_boxes,
     anchors = anchors,
     total_h = cur_y,
     base_content_w = max_content_w,
@@ -1634,6 +2240,7 @@ function MarkdownView:_draw_wrapped_lines(wlines, x_start, y_start, lh, base_col
         local tf = tok.font or self.fonts.normal
         local tw = tok.width or tf:get_width(tok.text)
         local tcol = base_color or style.text
+        local ts = tok.style
 
         if tok.type == "bold" or tok.type == "bold_italic" then
           tcol = syn.keyword or accent or tcol
@@ -1646,21 +2253,45 @@ function MarkdownView:_draw_wrapped_lines(wlines, x_start, y_start, lh, base_col
         elseif tok.type == "code" then
           tcol = syn.string or syn.keyword or tcol
         end
+        if ts and ts.color then
+          tcol = ts.color
+        elseif ts and ts.kbd then
+          tcol = style.text or tcol
+        end
 
-        if tok.type == "code" or tok.type == "code_link" then
+        if tok.type == "code" or tok.type == "code_link" or (ts and (ts.bg or ts.kbd)) then
           local epad = math.floor(2 * sc)
           local bg_w = math.ceil(tw + epad * 2)
           local bg_h = tf:get_height() + math.floor(2 * sc)
           local bg_y = ly + math.floor((lh - bg_h) / 2)
-          renderer.draw_rect(math.floor(cur_x - epad), bg_y, bg_w, bg_h, style.line_highlight or style.background2)
-          draw_outline(math.floor(cur_x - epad), bg_y, bg_w, bg_h, style.divider or style.dim)
+          local bg_col = (ts and ts.bg) or ((ts and ts.kbd) and (style.background3 or style.background2 or style.line_highlight)) or (style.line_highlight or style.background2)
+          renderer.draw_rect(math.floor(cur_x - epad), bg_y, bg_w, bg_h, bg_col)
+          if tok.type == "code" or tok.type == "code_link" or (ts and (ts.kbd or ts.border)) then
+            local brd_col = (ts and type(ts.border) == "table" and ts.border) or style.divider or style.dim
+            draw_outline(math.floor(cur_x - epad), bg_y, bg_w, bg_h, brd_col)
+            if ts and ts.kbd then
+              renderer.draw_rect(math.floor(cur_x - epad), bg_y + bg_h - 1, bg_w, math.max(1, math.floor(sc)), style.dim or brd_col)
+            end
+          end
         end
 
-        renderer.draw_text(tf, tok.text, cur_x, ly + math.floor((lh - tf:get_height()) / 2), tcol)
+        local ty_off = math.floor((lh - tf:get_height()) / 2)
+        if ts and ts.valign == "sub" then
+          ty_off = ty_off + math.floor(lh * 0.22)
+        elseif ts and ts.valign == "sup" then
+          ty_off = ty_off - math.floor(lh * 0.18)
+        end
+        local draw_ty = ly + ty_off
+        renderer.draw_text(tf, tok.text, cur_x, draw_ty, tcol)
 
-        if tok.type == "strike" then
-          local sy = ly + math.floor(lh / 2)
+        if tok.type == "strike" or (ts and ts.strike) then
+          local sy = draw_ty + math.floor(tf:get_height() / 2)
           renderer.draw_rect(cur_x, sy, math.max(1, tw), math.max(1, math.floor(sc)), tcol)
+        end
+
+        if (ts and ts.underline) and not tok.url then
+          local uy = draw_ty + tf:get_height()
+          renderer.draw_rect(cur_x, uy, math.max(1, tw), 1, tcol)
         end
 
         if tok.url then
@@ -1745,6 +2376,7 @@ function MarkdownView:draw()
   self.links = {}
   self.buttons = {}
   self.floating_buttons = {}
+  self.mermaid_canvases = {}
   self.image_scales = self.image_scales or {}
 
   local vx1, vy1 = self.position.x, self.position.y
@@ -1764,13 +2396,40 @@ function MarkdownView:draw()
 
   core.push_clip_rect(vx1, vy1, self.size.x, self.size.y)
 
+  for _, hb in ipairs(compiled.html_boxes or {}) do
+    if hb.y_end and hb.y_end > hb.y_start then
+      local hby = base_y + hb.y_start
+      local hbh = hb.y_end - hb.y_start
+      if hby + hbh >= vy1 and hby <= vy2 then
+        local ind_px = (hb.d_ind or 0) * math.floor(14 * sc)
+        local outer_px = hb.outer_pad_x or 0
+        local hbx = base_x + ind_px + outer_px
+        local hbw = math.max(80 * sc, max_w - ind_px - outer_px * 2)
+        local st = hb.style or {}
+        if st.bg then
+          renderer.draw_rect(hbx, hby, hbw, hbh, st.bg)
+        end
+        if st.border then
+          local bcol = (type(st.border) == "table" and st.border) or (style.divider or style.dim)
+          draw_outline(hbx, hby, hbw, hbh, bcol)
+        end
+        if st.border_left then
+          local blw = math.max(2, math.floor((st.border_left_w or 3) * sc))
+          local blc = (type(st.border_left) == "table" and st.border_left) or accent
+          renderer.draw_rect(hbx, hby, blw, hbh, blc)
+        end
+      end
+    end
+  end
+
   for bi, blk in ipairs(compiled.blocks) do
     local by = base_y + blk.y_rel
     if not blk.hidden_by_fold and by + (blk.h or 0) >= vy1 and by <= vy2 then
       local d_ind = blk.details_indent or 0
       local ind_px = d_ind * math.floor(14 * sc)
-      local bx = base_x + ind_px
-      local bw = math.max(80 * sc, max_w - ind_px)
+      local box_px = blk.box_pad_x or 0
+      local bx = base_x + ind_px + box_px
+      local bw = math.max(80 * sc, max_w - ind_px - box_px * 2)
       if d_ind > 0 and (blk.h or 0) > 0 then
         renderer.draw_rect(bx - math.floor(9 * sc), by, math.max(1, math.floor(2 * sc)), blk.h, style.divider or style.dim)
       end
@@ -1808,9 +2467,10 @@ function MarkdownView:draw()
         end
       elseif blk.type == "hr" then
         local hry = by + math.floor((blk.h or 16) / 2)
-        renderer.draw_rect(bx, hry, bw, math.max(1, math.floor(2 * sc)), style.divider or style.dim)
+        local hrc = (blk.html_style and ((type(blk.html_style.border) == "table" and blk.html_style.border) or blk.html_style.color)) or (style.divider or style.dim)
+        renderer.draw_rect(bx, hry, bw, math.max(1, math.floor(2 * sc)), hrc)
       elseif blk.type == "heading" then
-        local hcol = (blk.level <= 2) and (syn.keyword or accent or style.text) or (syn.string or accent or style.text)
+        local hcol = (blk.html_style and blk.html_style.color) or ((blk.level <= 2) and (syn.keyword or accent or style.text) or (syn.string or accent or style.text))
         local ty = by + (blk.pad_top or 0)
         local fold_id = blk.fold_key or ("fold_" .. tostring(bi))
         local is_fold_hov = (self.hovered_btn_id == fold_id)
@@ -1830,7 +2490,7 @@ function MarkdownView:draw()
             end
           })
         end
-        self:_draw_wrapped_lines(blk.wrapped, bx + chev_w, ty, blk.line_h, hcol, vx1, vy1, vx2, vy2)
+        self:_draw_wrapped_lines(blk.wrapped, bx + chev_w, ty, blk.line_h, hcol, vx1, vy1, vx2, vy2, blk.align, blk.align and (bw - chev_w) or nil, 0)
         if blk.collapsed then
           local tag = "collapsed"
           local tw = self.fonts.small:get_width(tag) + math.floor(10 * sc)
@@ -1848,7 +2508,8 @@ function MarkdownView:draw()
           renderer.draw_rect(bx, ul_y, bw, 1, style.divider or style.dim)
         end
       elseif blk.type == "paragraph" then
-        self:_draw_wrapped_lines(blk.wrapped, bx, by, blk.line_h, style.text, vx1, vy1, vx2, vy2)
+        local pcol = (blk.html_style and blk.html_style.color) or style.text
+        self:_draw_wrapped_lines(blk.wrapped, bx, by, blk.line_h, pcol, vx1, vy1, vx2, vy2, blk.align, blk.align and bw or nil, 0)
       elseif blk.type == "chat_header" then
         renderer.draw_rect(bx, by + math.floor(2 * sc), bw, 1, style.dim)
         self:_draw_wrapped_lines(blk.wrapped, bx, by + math.floor(6 * sc), blk.line_h, accent, vx1, vy1, vx2, vy2)
@@ -1914,7 +2575,176 @@ function MarkdownView:draw()
           renderer.draw_text(self.fonts.bold, callout_label, bx + blk.bar_off, ty, bar_col)
           ty = ty + blk.callout_h
         end
-        self:_draw_wrapped_lines(blk.wrapped, bx + blk.bar_off, ty, blk.line_h, style.dim or style.text, vx1, vy1, vx2, vy2)
+        self:_draw_wrapped_lines(blk.wrapped, bx + blk.bar_off, ty, blk.line_h, (blk.html_style and blk.html_style.color) or style.dim or style.text, vx1, vy1, vx2, vy2)
+      elseif blk.type == "mermaid" then
+        self.mermaid_states = self.mermaid_states or {}
+        local st = self.mermaid_states[blk.diag_key]
+        if not st then
+          st = { mode = "visual", zoom = 1.0, user_zoomed = false, user_panned = false, pan_x = 0, pan_y = 0 }
+          self.mermaid_states[blk.diag_key] = st
+        end
+        local is_code_mode = (st.mode == "code") or (not blk.layout)
+        local box_y = by + math.floor(4 * sc)
+        local box_h = blk.h - math.floor(10 * sc)
+        local box_w = is_code_mode and math.max(bw, blk.code_w or bw) or bw
+        renderer.draw_rect(bx, box_y, box_w, box_h, style.background2 or style.line_highlight)
+        draw_outline(bx, box_y, box_w, box_h, style.divider or style.dim)
+
+        -- Interactive Header Strip
+        renderer.draw_rect(bx, box_y, box_w, blk.hdr_h, style.background3 or style.line_highlight)
+        local sf = self.fonts.small
+        local hdr_mid_y = box_y + math.floor((blk.hdr_h - sf:get_height()) / 2)
+        local dir_lbl = (blk.graph and blk.graph.direction) or "TD"
+        local nc = blk.layout and blk.layout.node_count or (blk.graph and #blk.graph.node_order or 0)
+        local ec = blk.layout and blk.layout.edge_count or (blk.graph and #blk.graph.edges or 0)
+        local title_txt = is_code_mode
+          and ("mermaid · source (" .. dir_lbl .. ")")
+          or string.format("Mermaid Flowchart · %s · %d nodes · %d edges", dir_lbl, nc, ec)
+        local max_title_x = math.min(bx + box_w, vx1 + self.size.x - pad_x)
+
+        local hdr_btns = {}
+        local copy_id = "mmd_copy_" .. tostring(bi)
+        local is_copied = (self.copy_flash_id == copy_id and system.get_time() <= self.copy_flash_until)
+        table.insert(hdr_btns, {
+          id = copy_id, label = is_copied and "Copied!" or "Copy",
+          active = is_copied,
+          action = function()
+            system.set_clipboard(blk.raw_text or "")
+            self.copy_flash_id = copy_id
+            self.copy_flash_until = system.get_time() + 1.4
+          end
+        })
+        table.insert(hdr_btns, {
+          id = "mmd_mode_" .. tostring(bi),
+          label = is_code_mode and "Visual" or "Code",
+          active = is_code_mode,
+          action = function()
+            st.mode = (st.mode == "code") and "visual" or "code"
+            self._ui_version = (self._ui_version or 0) + 1
+          end
+        })
+        if not is_code_mode then
+          table.insert(hdr_btns, {
+            id = "mmd_fit_" .. tostring(bi),
+            label = string.format("Fit %d%%", math.floor((st.zoom or 1) * 100 + 0.5)),
+            action = function()
+              st.user_zoomed = false
+              st.user_panned = false
+              st.pan_x = 0
+              st.pan_y = 0
+              self._ui_version = (self._ui_version or 0) + 1
+            end
+          })
+          table.insert(hdr_btns, {
+            id = "mmd_zoom_in_" .. tostring(bi),
+            label = " + ",
+            action = function()
+              st.user_zoomed = true
+              st.zoom = common.clamp((st.zoom or 1) + 0.15, 0.45, 2.2)
+              self._ui_version = (self._ui_version or 0) + 1
+            end
+          })
+          table.insert(hdr_btns, {
+            id = "mmd_zoom_out_" .. tostring(bi),
+            label = " - ",
+            action = function()
+              st.user_zoomed = true
+              st.zoom = common.clamp((st.zoom or 1) - 0.15, 0.45, 2.2)
+              self._ui_version = (self._ui_version or 0) + 1
+            end
+          })
+        end
+
+        local cur_rx = max_title_x - math.floor(6 * sc)
+        for _, hb in ipairs(hdr_btns) do
+          local bw_btn = sf:get_width(hb.label) + math.floor(12 * sc)
+          local bx_btn = cur_rx - bw_btn
+          if bx_btn > bx + math.floor(90 * sc) then
+            local is_h = (self.hovered_btn_id == hb.id) or hb.active
+            local pill_y = box_y + math.floor(2 * sc)
+            local pill_h = math.max(10, blk.hdr_h - math.floor(4 * sc))
+            renderer.draw_rect(bx_btn, pill_y, bw_btn, pill_h, is_h and (style.line_highlight or style.background2) or (style.background2 or style.background))
+            draw_outline(bx_btn, pill_y, bw_btn, pill_h, is_h and accent or (style.divider or style.dim))
+            renderer.draw_text(sf, hb.label, bx_btn + math.floor(6 * sc), hdr_mid_y, is_h and accent or style.text)
+            local lx1, ly1 = math.max(vx1, bx_btn), math.max(vy1, pill_y)
+            local lx2, ly2 = math.min(vx2, bx_btn + bw_btn), math.min(vy2, pill_y + pill_h)
+            if lx2 > lx1 and ly2 > ly1 then
+              table.insert(self.buttons, { id = hb.id, x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1, action = hb.action })
+            end
+            cur_rx = bx_btn - math.floor(4 * sc)
+          end
+        end
+
+        core.push_clip_rect(bx + math.floor(6 * sc), box_y, math.max(20, cur_rx - bx - math.floor(10 * sc)), blk.hdr_h)
+        renderer.draw_text(sf, title_txt, bx + math.floor(10 * sc), hdr_mid_y, accent)
+        core.pop_clip_rect()
+
+        if is_code_mode then
+          local code_y = box_y + blk.hdr_h + blk.pad_v
+          local ccol = syn.string or style.text
+          for _, cl in ipairs(blk.lines) do
+            if code_y + blk.line_h >= vy1 and code_y <= vy2 then
+              renderer.draw_text(self.fonts.code, cl, bx + math.floor(10 * sc), code_y, ccol)
+            end
+            code_y = code_y + blk.line_h
+          end
+        else
+          local lay = blk.layout
+          local c_x = bx + math.floor(2 * sc)
+          local c_y = box_y + blk.hdr_h + 1
+          local c_w = math.max(40, box_w - math.floor(4 * sc))
+          local c_h = math.max(40, box_h - blk.hdr_h - (blk.ftr_h or 0) - 2)
+          local zoom = st.zoom or 1
+          local eff_px = st.user_panned and (st.pan_x or 0) or math.max(0, math.floor((c_w - lay.world_w * zoom) / 2))
+          local eff_py = st.user_panned and (st.pan_y or 0) or math.max(0, math.floor((c_h - lay.world_h * zoom) / 2))
+          st.eff_pan_x = eff_px
+          st.eff_pan_y = eff_py
+
+          local canvas_rect = { x = c_x, y = c_y, w = c_w, h = c_h }
+          local eff_state = {
+            zoom = zoom,
+            pan_x = eff_px,
+            pan_y = eff_py,
+            selected_node = st.selected_node,
+            hovered_node = st.hovered_node,
+          }
+          local clip_x1 = math.max(vx1, c_x)
+          local clip_y1 = math.max(vy1, c_y)
+          local clip_x2 = math.min(vx2, c_x + c_w)
+          local clip_y2 = math.min(vy2, c_y + c_h)
+          if clip_x2 > clip_x1 and clip_y2 > clip_y1 then
+            core.push_clip_rect(clip_x1, clip_y1, clip_x2 - clip_x1, clip_y2 - clip_y1)
+            mermaid_fc.draw(lay, eff_state, canvas_rect, style, self.fonts, sc)
+            core.pop_clip_rect()
+            table.insert(self.mermaid_canvases, {
+              key = blk.diag_key,
+              state = st,
+              layout = lay,
+              graph = blk.graph,
+              canvas = canvas_rect,
+              hit_rect = { x = clip_x1, y = clip_y1, w = clip_x2 - clip_x1, h = clip_y2 - clip_y1 },
+            })
+          end
+
+          -- Subtle Footer Status Strip
+          local fy = box_y + box_h - (blk.ftr_h or 0)
+          renderer.draw_rect(bx + 1, fy, math.max(0, box_w - 2), 1, style.divider or style.dim)
+          local focus_nid = st.hovered_node or st.selected_node
+          local f_txt = "Click node to trace paths · Double-click node to jump to source · Ctrl+Wheel zoom · Drag to pan"
+          local f_col = style.dim
+          if focus_nid and blk.graph and blk.graph.nodes[focus_nid] then
+            local fnd = blk.graph.nodes[focus_nid]
+            local clean_lbl = (fnd.label or fnd.id):gsub("[\r\n]+", " ")
+            local ln_off = (blk.source_line or 1) + (fnd.src_line or 1) - 1
+            f_txt = string.format("%s [%s] \"%s\" (Line %d) · Click again to clear · Double-click to edit",
+              st.selected_node == focus_nid and "Selected:" or "Node:",
+              tostring(fnd.shape or "rect"), clean_lbl, ln_off)
+            f_col = style.text
+          end
+          core.push_clip_rect(bx + math.floor(8 * sc), fy, math.max(20, box_w - math.floor(16 * sc)), blk.ftr_h or 18)
+          renderer.draw_text(sf, f_txt, bx + math.floor(8 * sc), fy + math.floor(((blk.ftr_h or 18) - sf:get_height()) / 2), f_col)
+          core.pop_clip_rect()
+        end
       elseif blk.type == "code" then
         local box_y = by + math.floor(4 * sc)
         local box_h = blk.h - math.floor(10 * sc)
@@ -2077,11 +2907,20 @@ function MarkdownView:draw()
         if type(img_data) == "string" and img_data == "loading" then
           renderer.draw_text(self.fonts.normal, "[...] Loading image: " .. (blk.alt ~= "" and blk.alt or blk.url), bx, by, style.dim)
         elseif type(img_data) == "table" and img_data.rects then
-          local scale = self.image_scales[blk.url] or 1.5
+          local rw = tonumber(blk.req_w)
+          local scale = self.image_scales[blk.url]
+            or ((rw and rw > 0) and math.min(math.max(0.2, (rw * sc) / math.max(1, img_data.w)), 4.0))
+            or 1.5
           local img_w = img_data.w * scale
           local img_h = img_data.h * scale
-          local lx1, ly1 = math.max(vx1, bx), math.max(vy1, by)
-          local lx2, ly2 = math.min(vx2, bx + img_w), math.min(vy2, by + img_h)
+          local img_x = bx
+          if blk.align == "center" then
+            img_x = bx + math.max(0, math.floor((bw - img_w) / 2))
+          elseif blk.align == "right" then
+            img_x = bx + math.max(0, math.floor(bw - img_w))
+          end
+          local lx1, ly1 = math.max(vx1, img_x), math.max(vy1, by)
+          local lx2, ly2 = math.min(vx2, img_x + img_w), math.min(vy2, by + img_h)
           if lx2 > lx1 and ly2 > ly1 then
             table.insert(self.links, { x = lx1, y = ly1, w = lx2 - lx1, h = ly2 - ly1, url = blk.url })
           end
@@ -2094,7 +2933,7 @@ function MarkdownView:draw()
                 rcol = { r[4], r[5], r[6], 255 }
                 r.color = rcol
               end
-              renderer.draw_rect(math.floor(bx + r[1] * scale), ry_px, math.ceil(r[3] * scale), rh_px, rcol)
+              renderer.draw_rect(math.floor(img_x + r[1] * scale), ry_px, math.ceil(r[3] * scale), rh_px, rcol)
             end
           end
           local ctrl_y = by + img_h + math.floor(4 * sc)
@@ -2113,7 +2952,7 @@ function MarkdownView:draw()
                 self:get_image_data(blk.url, 800, 800, true)
               end },
           }
-          local cx = bx
+          local cx = img_x
           local ch = self.fonts.normal:get_height()
           for _, ctrl in ipairs(controls) do
             local cw_btn = self.fonts.normal:get_width(ctrl.label)
@@ -2302,6 +3141,49 @@ function MarkdownView:on_mouse_pressed(button, x, y, clicks)
     end
   end
 
+  if (button == "left" or button == "middle") and self.mermaid_canvases and mermaid_fc then
+    for _, mc in ipairs(self.mermaid_canvases) do
+      if point_in_rect(x, y, mc.hit_rect) then
+        local st = mc.state
+        local eff_state = { zoom = st.zoom, pan_x = st.eff_pan_x or st.pan_x or 0, pan_y = st.eff_pan_y or st.pan_y or 0 }
+        local hit_id = mermaid_fc.hit_test(mc.layout, eff_state, mc.canvas.x, mc.canvas.y, x, y)
+        if button == "left" and hit_id then
+          local nd = mc.graph and mc.graph.nodes and mc.graph.nodes[hit_id]
+          if (clicks or 1) >= 2 and nd and nd.src_line and self.doc then
+            local target_line = math.max(1, nd.src_line or 1)
+            for _, blk in ipairs(self._compiled and self._compiled.blocks or {}) do
+              if blk.diag_key == mc.key then
+                target_line = (blk.source_line or 1) + nd.src_line
+                break
+              end
+            end
+            self.doc._md_editor_cursor = { target_line, 1, target_line, 1 }
+            toggle_markdown_view(self)
+            return true
+          end
+          if st.selected_node == hit_id then
+            st.selected_node = nil
+          else
+            st.selected_node = hit_id
+          end
+          core.redraw = true
+          return true
+        end
+        self._mermaid_drag = {
+          key = mc.key,
+          state = st,
+          hit_id = hit_id,
+          start_x = x,
+          start_y = y,
+          orig_px = st.eff_pan_x or st.pan_x or 0,
+          orig_py = st.eff_pan_y or st.pan_y or 0,
+          moved = false,
+        }
+        return true
+      end
+    end
+  end
+
   if button == "left" and self.links then
     for _, link in ipairs(self.links) do
       if x >= link.x and x < link.x + link.w and y >= link.y and y < link.y + link.h then
@@ -2314,6 +3196,31 @@ function MarkdownView:on_mouse_pressed(button, x, y, clicks)
 end
 
 function MarkdownView:on_mouse_wheel(dy, x, y)
+  if keymap.modkeys["ctrl"] and self.mermaid_canvases then
+    local mx = self.mouse_x or x or 0
+    local my = self.mouse_y or y or 0
+    for _, mc in ipairs(self.mermaid_canvases) do
+      if point_in_rect(mx, my, mc.hit_rect) then
+        local st = mc.state
+        local old_z = st.zoom or 1
+        local new_z = common.clamp(old_z + dy * 0.12, 0.45, 2.2)
+        if new_z ~= old_z then
+          local ox = st.eff_pan_x or st.pan_x or 0
+          local oy = st.eff_pan_y or st.pan_y or 0
+          local wx = (mx - mc.canvas.x - ox) / old_z
+          local wy = (my - mc.canvas.y - oy) / old_z
+          st.user_zoomed = true
+          st.user_panned = true
+          st.zoom = new_z
+          st.pan_x = (mx - mc.canvas.x) - wx * new_z
+          st.pan_y = (my - mc.canvas.y) - wy * new_z
+          self._ui_version = (self._ui_version or 0) + 1
+          core.redraw = true
+        end
+        return true
+      end
+    end
+  end
   if keymap.modkeys["ctrl"] and self.links then
     for _, link in ipairs(self.links) do
       local mx = self.mouse_x or 0
@@ -2338,6 +3245,20 @@ function MarkdownView:on_mouse_wheel(dy, x, y)
 end
 
 function MarkdownView:on_mouse_moved(x, y, dx, dy)
+  if self._mermaid_drag then
+    local d = self._mermaid_drag
+    local dist = math.abs(x - d.start_x) + math.abs(y - d.start_y)
+    if dist > 3 then d.moved = true end
+    d.state.user_panned = true
+    d.state.pan_x = d.orig_px + (x - d.start_x)
+    d.state.pan_y = d.orig_py + (y - d.start_y)
+    self.mouse_x = x
+    self.mouse_y = y
+    self.cursor = "hand"
+    core.request_cursor("hand")
+    core.redraw = true
+    return true
+  end
   if x < self.position.x or x > self.position.x + self.size.x
      or y < self.position.y or y > self.position.y + self.size.y then
     self.mouse_x = nil
@@ -2374,6 +3295,28 @@ function MarkdownView:on_mouse_moved(x, y, dx, dy)
       end
     end
   end
+  if not hovering_link and self.mermaid_canvases and mermaid_fc then
+    for _, mc in ipairs(self.mermaid_canvases) do
+      local st = mc.state
+      local prev_hov = st.hovered_node
+      if point_in_rect(x, y, mc.hit_rect) then
+        local eff_state = { zoom = st.zoom, pan_x = st.eff_pan_x or st.pan_x or 0, pan_y = st.eff_pan_y or st.pan_y or 0 }
+        local hid = mermaid_fc.hit_test(mc.layout, eff_state, mc.canvas.x, mc.canvas.y, x, y)
+        st.hovered_node = hid
+        if hid then hovering_link = true end
+      else
+        st.hovered_node = nil
+      end
+      if prev_hov ~= st.hovered_node then core.redraw = true end
+    end
+  elseif self.mermaid_canvases then
+    for _, mc in ipairs(self.mermaid_canvases) do
+      if mc.state.hovered_node ~= nil then
+        mc.state.hovered_node = nil
+        core.redraw = true
+      end
+    end
+  end
   if not hovering_link and self.links then
     for _, link in ipairs(self.links) do
       if x >= link.x and x < link.x + link.w and y >= link.y and y < link.y + link.h then
@@ -2396,10 +3339,32 @@ function MarkdownView:on_mouse_moved(x, y, dx, dy)
   return true
 end
 
+function MarkdownView:on_mouse_released(button, x, y, ...)
+  if self._mermaid_drag then
+    local d = self._mermaid_drag
+    self._mermaid_drag = nil
+    if not d.moved and not d.hit_id and d.state and d.state.selected_node ~= nil then
+      d.state.selected_node = nil
+      core.redraw = true
+    end
+    return true
+  end
+  return MarkdownView.super.on_mouse_released(self, button, x, y, ...)
+end
+
 function MarkdownView:on_mouse_left()
   self.mouse_x = nil
   self.mouse_y = nil
+  self._mermaid_drag = nil
   self.cursor = "arrow"
+  if self.mermaid_canvases then
+    for _, mc in ipairs(self.mermaid_canvases) do
+      if mc.state and mc.state.hovered_node ~= nil then
+        mc.state.hovered_node = nil
+        core.redraw = true
+      end
+    end
+  end
   if self.hovered_btn_id or self.hovered_link_url then
     self.hovered_btn_id = nil
     self.hovered_link_url = nil

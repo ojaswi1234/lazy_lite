@@ -24,13 +24,25 @@ style.selection        = c "#2C4C32"
 style.line_highlight   = c "#18271B"
 
 -- Line numbers
-style.line_number      = c "#547358"
+style.line_number      = c "#678A6B"
 style.line_number2     = c "#8A9F8E"
 
 -- Dividers & scrollbar
 style.divider          = c "#2A412E"
 style.scrollbar        = c "#38563E"
 style.scrollbar2       = c "#4F7356"
+style.scrollbar_track  = c "#101911"
+
+-- Diagnostics & Drag Overlays
+style.nagbar           = c "#DC2626"
+style.nagbar_text      = c "#FFFFFF"
+style.nagbar_dim       = { common.color "rgba(0, 0, 0, 0.50)" }
+style.drag_overlay     = { common.color "rgba(104, 193, 113, 0.14)" }
+style.drag_overlay_tab = c "#68C171"
+style.good             = c "#68C171"
+style.warn             = c "#EAB308"
+style.error            = c "#F87171"
+style.modified         = c "#38BDF8"
 
 -- Tab bar
 style.tab_bar_background = c "#101911"
@@ -45,7 +57,7 @@ style.titlebar_text       = c "#D4E4D7"
 style.mossy = {
   sidebar_bg       = c "#18271B",
   sidebar_text     = c "#B5C8B8",
-  sidebar_muted    = c "#6C8770",
+  sidebar_muted    = c "#84A388",
   active_row       = c "#243827",
   active_row_text  = c "#E0EFE2",
   hover_row        = c "#1E3022",
@@ -76,6 +88,10 @@ local syntax_colors = {
   ["type"]     = c "#6FD97A", 
 }
 for k, v in pairs(syntax_colors) do style.syntax[k] = v end
+
+style.log["INFO"]  = { icon = "i", color = style.text }
+style.log["WARN"]  = { icon = "!", color = style.warn }
+style.log["ERROR"] = { icon = "!", color = style.error }
 
 style.padding  = { x = 12 * SCALE, y = 6 * SCALE }
 style.tab_font = style.font

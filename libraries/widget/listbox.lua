@@ -9,6 +9,31 @@ local style = require "core.style"
 local Widget = require "libraries.widget"
 local MessageBox = require "libraries.widget.messagebox"
 
+local STYLE_COLOR_KEYS = {
+  "text", "dim", "accent", "caret", "good", "warn", "error", "modified"
+}
+local _ROW_COLOR_ROLES = setmetatable({}, { __mode = "k" })
+
+local function tag_row_color_roles(row)
+  if type(row) ~= "table" then return end
+  local roles = _ROW_COLOR_ROLES[row]
+  for pos, el in ipairs(row) do
+    if type(el) == "table" then
+      for _, key in ipairs(STYLE_COLOR_KEYS) do
+        local sc = style[key]
+        if sc and el == sc then
+          if not roles then
+            roles = {}
+            _ROW_COLOR_ROLES[row] = roles
+          end
+          roles[pos] = key
+          break
+        end
+      end
+    end
+  end
+end
+
 ---@class widget.listbox.column
 ---@field public name string
 ---@field public width string
@@ -142,6 +167,7 @@ end
 ---@param row widget.listbox.row
 ---@param data any Associated with the row and given to on_row_click()
 function ListBox:add_row(row, data)
+  tag_row_color_roles(row)
   table.insert(self.rows, row)
   table.insert(self.positions, self:get_col_positions(row))
 
@@ -423,6 +449,7 @@ end
 function ListBox:set_row(idx, row)
   --TODO: recalculate subsequent row sizes and max col width if needed
   if self.rows[idx] then
+    tag_row_color_roles(row)
     self.rows[idx] = row
     if #self.rows_idx_original > 0 then
       self.rows_original[self.rows_idx_original[idx]] = row
@@ -613,7 +640,9 @@ function ListBox:draw_row_range(ridx, row, start_idx, end_idx, x, y, only_calc)
         font = element
       end
     elseif ele_type == "table" then
-      color = element
+      local roles = _ROW_COLOR_ROLES[row]
+      local role = roles and roles[pos]
+      color = (role and style[role]) or element
     elseif element == ListBox.NEWLINE then
       y = y + font:get_height()
       nx = x

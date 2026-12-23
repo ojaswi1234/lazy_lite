@@ -31,9 +31,14 @@ function M.draw_outline(x, y, w, h, color, thickness)
 end
 
 --- UTF-8-safe binary-search string truncation with memoization by (font, text, max_w).
+--- Accepts (font, text, max_w) as well as legacy swapped (text, font, max_w).
 function M.truncate_utf8(font, text, max_w)
+  if type(font) == "string" and type(text) ~= "string" and text ~= nil then
+    font, text = text, font
+  end
   if not text or text == "" then return "" end
-  if not font or max_w <= 0 then return "" end
+  text = tostring(text)
+  if not font or type(font) == "string" or not max_w or max_w <= 0 then return "" end
   local fcache = _TRUNC_CACHE[font]
   if not fcache then
     fcache = { _count = 0 }

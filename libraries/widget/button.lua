@@ -96,14 +96,12 @@ end
 
 function Button:on_mouse_enter(...)
   Button.super.on_mouse_enter(self, ...)
-  self.hover_text = style.accent
-  self.hover_back = style.line_highlight
+  self.is_hovered = true
 end
 
 function Button:on_mouse_leave(...)
   Button.super.on_mouse_leave(self, ...)
-  self.hover_text = nil
-  self.hover_back = nil
+  self.is_hovered = false
 end
 
 function Button:on_scale_change(new_scale, prev_scale)
@@ -122,7 +120,9 @@ function Button:update()
 end
 
 function Button:draw()
-  self.background_color = self.hover_back or style.background
+  local hover_back = self.is_hovered and style.line_highlight or self.hover_back
+  local hover_text = self.is_hovered and style.accent or self.hover_text
+  self.background_color = hover_back or style.background
 
   if not Button.super.draw(self) then return false end
 
@@ -141,7 +141,7 @@ function Button:draw()
       self.icon.code,
       offsetx,
       th > ih and (offsety + (h / 2)) - (ih/2) or (offsety + self.padding.y),
-      self.hover_text and hover or normal
+      hover_text and hover or normal
     )
     offsetx = offsetx + style.icon_font:get_width(self.icon.code) + (style.padding.x / 2)
   end
@@ -152,7 +152,7 @@ function Button:draw()
       self.label,
       offsetx,
       ih > th and (offsety + (h / 2)) - (th/2) or (offsety + self.padding.y),
-      self.hover_text or self.foreground_color or style.text
+      hover_text or self.foreground_color or style.text
     )
   end
 

@@ -41,6 +41,8 @@
   "custom_repos": [
     "NVIDIA/skills",
     "modelcontextprotocol/servers",
-    "punkpeye/awesome-mcp-servers"
+    "punkpeye/awesome-mcp-servers",
+    "cloudflare/skills",
+    "awslabs/mcp"
   ]
 }

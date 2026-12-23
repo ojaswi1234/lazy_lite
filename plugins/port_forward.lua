@@ -12,6 +12,12 @@ local _COLOR_CACHE_0 = {60, 140, 200}
 local _COLOR_CACHE_1 = {255, 255, 255, 255}
 local _COLOR_CACHE_2 = {80, 200, 80}
 local _COLOR_CACHE_3 = {200, 80, 80}
+local _COLOR_CACHE_4 = { 16, 20, 28, 255 }
+local function btn_contrast_fg(bg)
+  if type(bg) ~= "table" then return _COLOR_CACHE_1 end
+  local lum = 0.299 * (bg[1] or 0) + 0.587 * (bg[2] or 0) + 0.114 * (bg[3] or 0)
+  return (lum > 145) and _COLOR_CACHE_4 or _COLOR_CACHE_1
+end
 local command = require "core.command"
 local keymap = require "core.keymap"
 local style = require "core.style"
@@ -509,12 +515,13 @@ function PortForwardView:draw()
   local max_right = self.position.x + self.size.x - style.padding.x
   local add_x = math.max(x + 180, max_right - add_w - lt_w - 10)
   self.add_btn_rect = { x = add_x, y = y, w = add_w, h = lh * 1.5 }
-  renderer.draw_rect(self.add_btn_rect.x, self.add_btn_rect.y, self.add_btn_rect.w, self.add_btn_rect.h, style.accent or _COLOR_CACHE_3)
-  renderer.draw_text(style.font, btn_text, self.add_btn_rect.x + 10, self.add_btn_rect.y + math.floor((self.add_btn_rect.h - style.font:get_height())/2), _COLOR_CACHE_1)
+  local add_bg = style.accent or _COLOR_CACHE_3
+  renderer.draw_rect(self.add_btn_rect.x, self.add_btn_rect.y, self.add_btn_rect.w, self.add_btn_rect.h, add_bg)
+  renderer.draw_text(style.font, btn_text, self.add_btn_rect.x + 10, self.add_btn_rect.y + math.floor((self.add_btn_rect.h - style.font:get_height())/2), btn_contrast_fg(add_bg))
   
   self.lt_btn_rect = { x = self.add_btn_rect.x + self.add_btn_rect.w + 10, y = y, w = lt_w, h = lh * 1.5 }
   renderer.draw_rect(self.lt_btn_rect.x, self.lt_btn_rect.y, self.lt_btn_rect.w, self.lt_btn_rect.h, _COLOR_CACHE_2)
-  renderer.draw_text(style.font, lt_btn_text, self.lt_btn_rect.x + 10, self.lt_btn_rect.y + math.floor((self.lt_btn_rect.h - style.font:get_height())/2), _COLOR_CACHE_1)
+  renderer.draw_text(style.font, lt_btn_text, self.lt_btn_rect.x + 10, self.lt_btn_rect.y + math.floor((self.lt_btn_rect.h - style.font:get_height())/2), btn_contrast_fg(_COLOR_CACHE_2))
   
   y = y + (style.big_font and style.big_font:get_height() or lh) + style.padding.y
   

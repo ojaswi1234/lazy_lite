@@ -56,14 +56,12 @@ function CheckBox:on_checked(checked) end
 
 function CheckBox:on_mouse_enter(...)
   CheckBox.super.on_mouse_enter(self, ...)
-  self.hover_text = style.accent
-  self.hover_back = style.dim
+  self.is_hovered = true
 end
 
 function CheckBox:on_mouse_leave(...)
   CheckBox.super.on_mouse_leave(self, ...)
-  self.hover_text = nil
-  self.hover_back = nil
+  self.is_hovered = false
 end
 
 function CheckBox:on_click()
@@ -114,11 +112,14 @@ function CheckBox:draw()
 
   local bx, by, bw, bh = self:get_box_rect()
 
+  local hover_text = self.is_hovered and style.accent or self.hover_text
+  local hover_back = self.is_hovered and style.line_highlight or self.hover_back
+
   self:draw_border(bx, by, bw, bh)
 
   renderer.draw_rect(
     bx, by, bw, bh,
-    self.hover_back or self.background_color or style.background
+    hover_back or self.background_color or style.background
   )
 
   if self.animating then
@@ -132,7 +133,7 @@ function CheckBox:draw()
     self.label,
     self.position.x + bw + (style.padding.x / 2),
     self.position.y,
-    self.hover_text or self.foreground_color or style.text
+    hover_text or self.foreground_color or style.text
   )
 
   return true

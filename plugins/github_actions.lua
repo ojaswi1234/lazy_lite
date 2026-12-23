@@ -186,7 +186,16 @@ end
 
 local function run_gh(args, callback)
   local p_dir = core.project_dir or ""
+  if core.notifications and core.notifications.begin_bg_task then
+    core.notifications.begin_bg_task()
+  end
   core.add_thread(function()
+    local function finish(out, err)
+      if core.notifications and core.notifications.end_bg_task then
+        core.notifications.end_bg_task()
+      end
+      callback(out, err)
+    end
     local p = process.start(args, {
       stdout = process.REDIRECT_PIPE,
       stderr = process.REDIRECT_PIPE,
@@ -194,7 +203,7 @@ local function run_gh(args, callback)
     })
     if not p then 
       auto_install_gh()
-      callback(nil, "Failed to start gh") 
+      finish(nil, "Failed to start gh") 
       return 
     end
 
@@ -208,9 +217,9 @@ local function run_gh(args, callback)
     while true do local c=p:read_stderr(4096) or ""; if c==""then break end; err=err..c end
 
     if p:returncode() ~= 0 then
-      callback(nil, err:match("%S") and err:gsub("[\r\n]+"," ") or "gh error")
+      finish(nil, err:match("%S") and err:gsub("[\r\n]+"," ") or "gh error")
     else
-      callback(out, nil)
+      finish(out, nil)
     end
   end)
 end
@@ -453,7 +462,7 @@ local function draw_actions_panel(x, y, w, h)
     -- Workflow name (dim, small, clamped cleanly)
     local wf_name = run.workflowName or "Workflow"
     local max_wf_w = math.max(40 * SCALE, (badge_x - (x + pad + ico_w)) * 0.42)
-    wf_name = ui_smooth.truncate_utf8(wf_name, sf, max_wf_w)
+    wf_name = ui_smooth.truncate_utf8(sf, wf_name, max_wf_w)
     local wf_w = sf:get_width(wf_name)
     renderer.draw_text(sf, wf_name, x+pad+ico_w, top_y, style.dim)
 
@@ -462,7 +471,7 @@ local function draw_actions_panel(x, y, w, h)
     local title_x = x+pad+ico_w+wf_w+8*SCALE
     local title_max = badge_x - 8*SCALE - title_x
     if title_max > 20*SCALE then
-      title = ui_smooth.truncate_utf8(title, sf, title_max)
+      title = ui_smooth.truncate_utf8(sf, title, title_max)
       renderer.draw_text(sf, title, title_x, top_y, style.text)
     end
 
@@ -470,7 +479,7 @@ local function draw_actions_panel(x, y, w, h)
     local branch = run.headBranch or ""
     if branch ~= "" then
       local branch_max = math.max(30*SCALE, w - pad*2 - ico_w)
-      local btxt = ui_smooth.truncate_utf8("branch: " .. branch, sf, branch_max)
+      local btxt = ui_smooth.truncate_utf8(sf, "branch: " .. branch, branch_max)
       renderer.draw_text(sf, btxt, x+pad+ico_w, bot_y, with_alpha(style.dim, 180))
     end
 
@@ -741,7 +750,10 @@ core.add_thread(function()
         cur_x = cur_x - lbl_w - 2*SCALE
         leftmost_x = cur_x
 
-        local tab_fg = is_active and (style.mossy and style.mossy.terminal_text or style.text) or style.dim
+        local is_mossy_hdr = (style.mossy and style.mossy.sidebar_text ~= nil)
+        local active_fg = (style.mossy and (style.mossy.terminal_text or style.mossy.sidebar_text)) or style.text
+        local muted_fg  = is_mossy_hdr and (style.mossy.sidebar_muted or style.mossy.sidebar_text) or (style.dim or style.text)
+        local tab_fg    = is_active and active_fg or muted_fg
 
         if is_active then
           local ac = style.accent or _COLOR_CACHE_8
@@ -765,9 +777,10 @@ core.add_thread(function()
 
       if #self._gh_extra_tab_rects > 0 then
         local sep_x = leftmost_x - 6*SCALE
+        local sep_c = (style.mossy and style.mossy.border) or style.divider or _COLOR_CACHE_3
         renderer.draw_rect(math.floor(sep_x), y + 6*SCALE,
                            math.ceil(SCALE), math.ceil(hdr_h - 12*SCALE),
-                           _COLOR_CACHE_3)
+                           sep_c)
       end
 
       -- If an extra panel is active, OVERDRAW the content area
@@ -859,6 +872,10 @@ core.add_thread(function()
               core.redraw = true
               
               local p_dir = core.project_dir or ""
+              local run_fetch_start = system.get_time()
+              if core.notifications and core.notifications.begin_bg_task then
+                core.notifications.begin_bg_task()
+              end
               core.add_thread(function()
                 local md = "# Workflow Run " .. tostring(run.databaseId) .. "\n\n"
                 
@@ -942,6 +959,19 @@ core.add_thread(function()
                 end
                 gh_state.run_details_text = lines
                 gh_state.run_details_loading = false
+                if core.notifications and core.notifications.end_bg_task then
+                  core.notifications.end_bg_task()
+                end
+                if core.notify_task_complete then
+                  core.notify_task_complete({
+                    title = "Workflow Logs Loaded",
+                    message = "Workflow run #" .. tostring(run.databaseId) .. " details are ready.",
+                    kind = "success",
+                    source = "GitHub Actions",
+                    category = "background",
+                    elapsed = system.get_time() - run_fetch_start,
+                  })
+                end
                 core.redraw = true
               end)
             end

@@ -27,6 +27,9 @@ local COLOR_BG_HOVER    = c(50, 56, 72)
 local COLOR_BG_SELECTED = c(62, 70, 92)
 local COLOR_BORDER      = c(54, 60, 78)
 local COLOR_BORDER_HIGH = c(90, 100, 130)
+local COLOR_TEXT        = c(234, 240, 248)
+local COLOR_TEXT_DIM    = c(165, 178, 200)
+local COLOR_TEXT_INV    = c(18, 22, 30)
 
 -- Brand & Cloud Provider Accents
 local COLOR_ACCENT      = c(132, 79, 186)   -- Terraform Purple (#844FBA)
@@ -1311,7 +1314,7 @@ end
 -- ============================================================================
 
 function TerraformVisualizerView:draw()
-  self:draw_background(style.background)
+  self:draw_background(COLOR_BG_CANVAS)
   local font = style.font
   local bfont = style.big_font or font
   local cfont = style.code_font or font
@@ -1343,19 +1346,19 @@ function TerraformVisualizerView:draw()
 
   local is_tree_active = (self.mode == "tree")
   renderer.draw_rect(mode_tree_x, tab_y, mode_tree_w, tab_h, is_tree_active and COLOR_ACCENT or COLOR_BG_CARD)
-  renderer.draw_text(font, "Outline", mode_tree_x + 8 * SCALE, tab_y + (tab_h - fh) / 2, is_tree_active and style.background or style.text)
+  renderer.draw_text(font, "Outline", mode_tree_x + 8 * SCALE, tab_y + (tab_h - fh) / 2, COLOR_TEXT)
   table.insert(self.canvas_buttons, { action = "set_mode", mode = "tree", x = mode_tree_x, y = tab_y, w = mode_tree_w, h = tab_h })
 
   local is_canvas_active = (self.mode == "canvas")
   renderer.draw_rect(mode_canvas_x, tab_y, mode_canvas_w, tab_h, is_canvas_active and COLOR_ACCENT or COLOR_BG_CARD)
-  renderer.draw_text(font, "Canvas", mode_canvas_x + 8 * SCALE, tab_y + (tab_h - fh) / 2, is_canvas_active and style.background or style.text)
+  renderer.draw_text(font, "Canvas", mode_canvas_x + 8 * SCALE, tab_y + (tab_h - fh) / 2, COLOR_TEXT)
   table.insert(self.canvas_buttons, { action = "set_mode", mode = "canvas", x = mode_canvas_x, y = tab_y, w = mode_canvas_w, h = tab_h })
 
   -- Action Buttons: [ Scan ] [ AI ]
   local btn_scan_w = font:get_width("Scan") + 14 * SCALE
   local btn_scan_x = x + w - pad - btn_scan_w
   renderer.draw_rect(btn_scan_x, tab_y, btn_scan_w, tab_h, COLOR_BG_CARD)
-  renderer.draw_text(font, self.is_scanning and "Scanning..." or "Scan", btn_scan_x + 7 * SCALE, tab_y + (tab_h - fh) / 2, style.text)
+  renderer.draw_text(font, self.is_scanning and "Scanning..." or "Scan", btn_scan_x + 7 * SCALE, tab_y + (tab_h - fh) / 2, COLOR_TEXT)
   table.insert(self.canvas_buttons, { action = "refresh", x = btn_scan_x, y = tab_y, w = btn_scan_w, h = tab_h })
 
   local btn_ai_w = font:get_width("AI") + 14 * SCALE
@@ -1408,8 +1411,8 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
     local sub = self.is_scanning and "Parsing .tf files in the active project..." or "Open a Terraform workspace or click Scan to generate 2D infrastructure map"
     local mw = bfont:get_width(msg)
     local sw = font:get_width(sub)
-    renderer.draw_text(bfont, msg, cx_mid - mw / 2, cy_mid - 32 * SCALE, style.text)
-    renderer.draw_text(font, sub, cx_mid - sw / 2, cy_mid + 4 * SCALE, style.dim)
+    renderer.draw_text(bfont, msg, cx_mid - mw / 2, cy_mid - 32 * SCALE, COLOR_TEXT)
+    renderer.draw_text(font, sub, cx_mid - sw / 2, cy_mid + 4 * SCALE, COLOR_TEXT_DIM)
 
     if not self.is_scanning then
       local btn_text = " 🔍 Scan Workspace "
@@ -1420,7 +1423,7 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
       local b_hov = (self.mouse_x and self.mouse_y and self.mouse_x >= bx and self.mouse_x <= bx + bw and self.mouse_y >= by and self.mouse_y <= by + bh)
       renderer.draw_rect(bx, by, bw, bh, b_hov and COLOR_ACCENT or COLOR_BG_CARD)
       renderer.draw_rect(bx, by, bw, 1, COLOR_BORDER_HIGH)
-      renderer.draw_text(font, btn_text, bx + 12 * SCALE, by + (bh - fh) / 2, b_hov and style.background or style.text)
+      renderer.draw_text(font, btn_text, bx + 12 * SCALE, by + (bh - fh) / 2, COLOR_TEXT)
       table.insert(self.canvas_buttons, { action = "refresh", x = bx, y = by, w = bw, h = bh })
     end
 
@@ -1537,11 +1540,11 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
 
         local name_str = r.name or r.id or "resource"
         if #name_str > 18 then name_str = name_str:sub(1, 16) .. ".." end
-        renderer.draw_text(font, name_str, sx + 8 * SCALE * self.zoom, sy + 22 * SCALE * self.zoom, style.text)
+        renderer.draw_text(font, name_str, sx + 8 * SCALE * self.zoom, sy + 22 * SCALE * self.zoom, COLOR_TEXT)
 
         local sub_type = r.type or r.kind or "resource"
         if #sub_type > 22 then sub_type = sub_type:sub(1, 20) .. ".." end
-        renderer.draw_text(cfont, sub_type, sx + 8 * SCALE * self.zoom, sy + 40 * SCALE * self.zoom, style.dim)
+        renderer.draw_text(cfont, sub_type, sx + 8 * SCALE * self.zoom, sy + 40 * SCALE * self.zoom, COLOR_TEXT_DIM)
 
         if r.plan_action then
           local pcol = COLOR_DIFF_UPDATE
@@ -1584,7 +1587,7 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
 
   local function add_ctl_btn(btn_label, bx, bw, action)
     renderer.draw_rect(bx, ctl_y + 4 * SCALE, bw, ctl_h - 8 * SCALE, COLOR_BG_CARD)
-    renderer.draw_text(font, btn_label, bx + (bw - font:get_width(btn_label)) / 2, ctl_y + (ctl_h - fh) / 2, style.text)
+    renderer.draw_text(font, btn_label, bx + (bw - font:get_width(btn_label)) / 2, ctl_y + (ctl_h - fh) / 2, COLOR_TEXT)
     table.insert(self.canvas_buttons, { action = action, x = bx, y = ctl_y + 4 * SCALE, w = bw, h = ctl_h - 8 * SCALE })
   end
 
@@ -1618,13 +1621,13 @@ function TerraformVisualizerView:draw_canvas_mode(cx, cy, cw, ch)
       table.insert(self.canvas_overlay_rects, { x = hud_x, y = hud_y, w = hud_w, h = hud_h })
 
       local h_title = string.format("Blast Radius: %s", sel_res.id)
-      renderer.draw_text(font, h_title, hud_x + 12 * SCALE, hud_y + 8 * SCALE, style.text)
+      renderer.draw_text(font, h_title, hud_x + 12 * SCALE, hud_y + 8 * SCALE, COLOR_TEXT)
 
       local h_desc = string.format("Affects %d downstream resources | Depends on %d upstream parents", down_count, up_count)
-      renderer.draw_text(cfont, h_desc, hud_x + 12 * SCALE, hud_y + 26 * SCALE, down_count > 0 and COLOR_AWS or style.dim)
+      renderer.draw_text(cfont, h_desc, hud_x + 12 * SCALE, hud_y + 26 * SCALE, down_count > 0 and COLOR_AWS or COLOR_TEXT_DIM)
 
       local h_sub = "Double click node to open source file & line"
-      renderer.draw_text(cfont, h_sub, hud_x + 12 * SCALE, hud_y + 42 * SCALE, style.dim)
+      renderer.draw_text(cfont, h_sub, hud_x + 12 * SCALE, hud_y + 42 * SCALE, COLOR_TEXT_DIM)
     end
   end
 
@@ -1662,7 +1665,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
   local total_res = #self.resources + #self.data_sources
   local stats_text = string.format("%d files | %d resources | %d providers | %d modules",
     self.files_scanned, total_res, #self.providers, #self.modules)
-  renderer.draw_text(font, stats_text, tx + pad + 4 * SCALE, cy, style.dim)
+  renderer.draw_text(font, stats_text, tx + pad + 4 * SCALE, cy, COLOR_TEXT_DIM)
   cy = cy + fh + 8 * SCALE
 
   -- ── Plan Diff Banner (Phase 4) ────────────────────────────────────────────
@@ -1693,8 +1696,8 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
 
     local msg1 = "No Terraform files found in workspace."
     local msg2 = "Create or open *.tf files, then click 'Scan' to inspect resources."
-    renderer.draw_text(font, msg1, tx + pad + 14 * SCALE, cy + 18 * SCALE, style.text)
-    renderer.draw_text(font, msg2, tx + pad + 14 * SCALE, cy + 42 * SCALE, style.dim)
+    renderer.draw_text(font, msg1, tx + pad + 14 * SCALE, cy + 18 * SCALE, COLOR_TEXT)
+    renderer.draw_text(font, msg2, tx + pad + 14 * SCALE, cy + 42 * SCALE, COLOR_TEXT_DIM)
     self.content_height = cy + empty_card_h - ty
     core.pop_clip_rect()
     return
@@ -1743,24 +1746,24 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
     local bx = item_x + 6 * SCALE
     local by = cy + (item_h - bh) / 2
     renderer.draw_rect(bx, by, bw, bh, badge_color)
-    renderer.draw_text(cfont, badge_text, bx + 5 * SCALE, by + 2 * SCALE, style.background)
+    renderer.draw_text(cfont, badge_text, bx + 5 * SCALE, by + 2 * SCALE, COLOR_TEXT_INV)
 
     local label = item.type and (item.type .. "." .. item.name) or item.name
     local lx = bx + bw + 8 * SCALE
-    renderer.draw_text(font, label, lx, cy + 4 * SCALE, style.text)
+    renderer.draw_text(font, label, lx, cy + 4 * SCALE, COLOR_TEXT)
 
     local sub = string.format("%s:%d", item.file or "", item.line or 1)
     if item.findings and #item.findings > 0 then
       sub = sub .. string.format(" | Alerts %d", #item.findings)
     end
-    renderer.draw_text(cfont, sub, lx, cy + 22 * SCALE, (item.findings and #item.findings > 0) and COLOR_SEC_HIGH or style.dim)
+    renderer.draw_text(cfont, sub, lx, cy + 22 * SCALE, (item.findings and #item.findings > 0) and COLOR_SEC_HIGH or COLOR_TEXT_DIM)
 
     if item.plan_action then
       local pact = item.plan_action:upper()
       local pw = cfont:get_width(pact) + 8 * SCALE
       local px = item_x + item_w - pw - 6 * SCALE
       renderer.draw_rect(px, cy + 6 * SCALE, pw, 18 * SCALE, COLOR_DIFF_CREATE)
-      renderer.draw_text(cfont, pact, px + 4 * SCALE, cy + 8 * SCALE, style.background)
+      renderer.draw_text(cfont, pact, px + 4 * SCALE, cy + 8 * SCALE, COLOR_TEXT_INV)
     end
 
     add_tree_item({
@@ -1789,7 +1792,7 @@ function TerraformVisualizerView:draw_tree_mode(tx, ty, tw, th)
 
         renderer.draw_text(font, sf.finding.title, item_x + 8 * SCALE, cy + 4 * SCALE, COLOR_SEC_HIGH)
         local sdesc = string.format("%s:%d — %s", sf.file or "", sf.finding.line or 1, sf.res_id)
-        renderer.draw_text(cfont, sdesc, item_x + 8 * SCALE, cy + 20 * SCALE, style.dim)
+        renderer.draw_text(cfont, sdesc, item_x + 8 * SCALE, cy + 20 * SCALE, COLOR_TEXT_DIM)
 
         add_tree_item({
           action = "jump",

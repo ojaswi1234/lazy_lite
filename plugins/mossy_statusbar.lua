@@ -55,9 +55,40 @@ end
 core.status_view.draw_background = draw_clean_status_bg
 StatusView.draw_background = draw_clean_status_bg
 
+local function ensure_statusbar_item_hooks(status_view)
+  if not status_view or status_view._mossy_items_hooked then return end
+  -- Wrap codespaces item lazily (github_codespaces loads after mossy_statusbar in init.lua)
+  local cs_item = status_view:get_item("codespaces")
+  if cs_item and not cs_item._mossy_wrapped then
+    cs_item._mossy_wrapped = true
+    local old_cs_get_item = cs_item.get_item
+    cs_item.get_item = function(it)
+      local items = old_cs_get_item(it)
+      if items then
+        for i, val in ipairs(items) do
+          if type(val) == "string" and val:match("^ ") then
+            local name = val:sub(2)
+            if name == "GitHub Codespaces" then
+              items[i] = "  GW"
+            elseif #name > 15 then
+              items[i] = " " .. name:sub(1, 12) .. "..."
+            end
+            break
+          end
+        end
+      end
+      return items
+    end
+  end
+  if cs_item then
+    status_view._mossy_items_hooked = true
+  end
+end
+
 -- The REAL fix: hook update_active_items() where item.cached_item is built.
 local old_update_active = core.status_view.update_active_items
 function core.status_view:update_active_items(...)
+  ensure_statusbar_item_hooks(self)
   local old_text   = style.text
   local old_dim    = style.dim
   local old_icon   = style.icon_color
@@ -83,7 +114,40 @@ local function get_item_bg(self, item)
   return hovered, item_bg
 end
 
--- Bulletproof draw() that guarantees ZERO text overlap across status bar items
+local function item_gap_after(prev_item, next_item)
+  if prev_item and next_item and prev_item.name == "youtube_player_playpause" and next_item.name == "youtube_player_status" then
+    return math.floor(10 * SCALE), false
+  end
+  return math.floor(26 * SCALE), true
+end
+
+-- NerdFont glyphs in icon_font often render wider visually (~icon height) than their advance width;
+-- pad layout width so icon items never overhang onto dividers or adjacent buttons.
+local function effective_item_w(item)
+  local w = item.w or 0
+  if w <= 0 or item.on_draw then return w end
+  local cached = item.cached_item
+  if type(cached) == "table" then
+    local uses_icon = false
+    for _, v in ipairs(cached) do
+      if v == style.icon_font then
+        uses_icon = true
+        break
+      end
+    end
+    if uses_icon and style.icon_font then
+      local min_icon_w = math.floor(style.icon_font:get_height() + 4 * SCALE)
+      if w < min_icon_w then
+        return min_icon_w
+      end
+      -- Extra breathing room for NerdFont glyphs followed by text
+      return w + math.floor(4 * SCALE)
+    end
+  end
+  return w
+end
+
+-- Bulletproof draw() with uniform compact spacing & crisp dividers across left/right status items
 function core.status_view:draw(...)
   if not self.visible and self.size.y <= 0 then return end
 
@@ -91,6 +155,9 @@ function core.status_view:draw(...)
   local old_dim    = style.dim
   local old_icon   = style.icon_color
   local old_accent = style.accent
+  local status_bg  = (style.mossy and style.mossy.status_bg) or get_contrast_bg(style.background, false)
+  local base_div   = (style.mossy and style.mossy.border) or get_contrast_bg(status_bg, true)
+  local div_col    = type(base_div) == "table" and { base_div[1] or 120, base_div[2] or 120, base_div[3] or 120, 110 } or base_div
   if style.mossy and style.mossy.status_text then
     local st = style.mossy.status_text
     style.text       = st
@@ -113,6 +180,10 @@ function core.status_view:draw(...)
     local bar_y = self.position.y
     local bar_h = self.size.y
     local pad = style.padding.x
+    local edge_pad = math.max(math.floor(12 * SCALE), math.floor(pad))
+    local fh = style.font:get_height()
+    local div_h = math.max(8 * SCALE, math.floor(fh * 0.65))
+    local div_y = bar_y + math.floor((bar_h - div_h) / 2)
 
     local max_tip_w = math.floor(bar_w * 0.60)
     local tip_w = 0
@@ -135,23 +206,30 @@ function core.status_view:draw(...)
     end
 
     if #self.active_items > 0 then
-      -- Group active items into left and right using zero-allocation module buffers
+      -- Filter out core StatusView's oversized 6-space filler items and lay out with uniform gaps
       for i = #_LEFT_ITEMS_BUF, 1, -1 do _LEFT_ITEMS_BUF[i] = nil end
       for i = #_RIGHT_ITEMS_BUF, 1, -1 do _RIGHT_ITEMS_BUF[i] = nil end
       local left_items = _LEFT_ITEMS_BUF
       local right_items = _RIGHT_ITEMS_BUF
       local total_right_w = 0
       for _, item in ipairs(self.active_items) do
-        if item.alignment == StatusView.Item.LEFT then
+        if item.name == "space" then
+          item._mossy_x = nil
+          item._mossy_w = 0
+        elseif item.alignment == StatusView.Item.LEFT then
           left_items[#left_items + 1] = item
         else
+          if #right_items > 0 then
+            local gap = item_gap_after(right_items[#right_items], item)
+            total_right_w = total_right_w + gap
+          end
           right_items[#right_items + 1] = item
-          total_right_w = total_right_w + (item.w or 0)
+          total_right_w = total_right_w + effective_item_w(item)
         end
       end
 
-      -- Draw left items sequentially from left edge (hidden while tooltip is active, matching stock StatusView)
-      local cur_left_x = base_x + pad
+      -- Draw left items sequentially from left edge with uniform gap + subtle divider
+      local cur_left_x = base_x + edge_pad
       if self.tooltip_mode then
         for _, item in ipairs(left_items) do
           item._mossy_x = nil
@@ -159,19 +237,53 @@ function core.status_view:draw(...)
         end
         cur_left_x = base_x + math.min(max_tip_w, pad + tip_w + pad)
       else
-        local max_left_reach = base_x + math.max(math.floor(bar_w * 0.45), bar_w - total_right_w - pad * 3)
+        local max_left_reach = base_x + math.max(math.floor(bar_w * 0.40), bar_w - total_right_w - edge_pad * 2 - 26 * SCALE)
 
-      for idx, item in ipairs(left_items) do
-        local iw = item.w or 0
-        if cur_left_x + iw > max_left_reach then
-          local avail = math.max(0, max_left_reach - cur_left_x)
-          if avail > 10 * SCALE then
+        for idx, item in ipairs(left_items) do
+          if idx > 1 then
+            local gap, draw_div = item_gap_after(left_items[idx - 1], item)
+            if cur_left_x + gap < max_left_reach then
+              if draw_div then
+                renderer.draw_rect(cur_left_x + math.floor(gap / 2), div_y, 1, div_h, div_col)
+              end
+              cur_left_x = cur_left_x + gap
+            end
+          end
+
+          local iw = effective_item_w(item)
+          if cur_left_x + iw > max_left_reach then
+            local avail = math.max(0, max_left_reach - cur_left_x)
+            if avail > 10 * SCALE then
+              item._mossy_x = cur_left_x
+              item._mossy_w = avail
+              core.push_clip_rect(cur_left_x, bar_y, avail, bar_h)
+              local hovered, item_bg = get_item_bg(self, item)
+              if type(item_bg) == "table" then
+                renderer.draw_rect(cur_left_x, bar_y, avail, bar_h, item_bg)
+              end
+              if item.on_draw then
+                item.on_draw(cur_left_x, bar_y, bar_h, hovered)
+              else
+                self:draw_items(item.cached_item, false, (cur_left_x - base_x) - pad)
+              end
+              core.pop_clip_rect()
+            else
+              item._mossy_x = nil
+              item._mossy_w = 0
+            end
+            for j = idx + 1, #left_items do
+              left_items[j]._mossy_x = nil
+              left_items[j]._mossy_w = 0
+            end
+            cur_left_x = max_left_reach
+            break
+          else
             item._mossy_x = cur_left_x
-            item._mossy_w = avail
-            core.push_clip_rect(cur_left_x, bar_y, avail, bar_h)
+            item._mossy_w = iw
+            core.push_clip_rect(cur_left_x, bar_y, iw + 2 * SCALE, bar_h)
             local hovered, item_bg = get_item_bg(self, item)
             if type(item_bg) == "table" then
-              renderer.draw_rect(cur_left_x, bar_y, avail, bar_h, item_bg)
+              renderer.draw_rect(cur_left_x, bar_y, iw, bar_h, item_bg)
             end
             if item.on_draw then
               item.on_draw(cur_left_x, bar_y, bar_h, hovered)
@@ -179,55 +291,39 @@ function core.status_view:draw(...)
               self:draw_items(item.cached_item, false, (cur_left_x - base_x) - pad)
             end
             core.pop_clip_rect()
-          else
-            item._mossy_x = nil
-            item._mossy_w = 0
+            cur_left_x = cur_left_x + iw
           end
-          for j = idx + 1, #left_items do
-            left_items[j]._mossy_x = nil
-            left_items[j]._mossy_w = 0
-          end
-          cur_left_x = max_left_reach
-          break
-        else
-          item._mossy_x = cur_left_x
-          item._mossy_w = iw
-          core.push_clip_rect(cur_left_x, bar_y, iw, bar_h)
-          local hovered, item_bg = get_item_bg(self, item)
-          if type(item_bg) == "table" then
-            renderer.draw_rect(cur_left_x, bar_y, iw, bar_h, item_bg)
-          end
-          if item.on_draw then
-            item.on_draw(cur_left_x, bar_y, bar_h, hovered)
-          else
-            self:draw_items(item.cached_item, false, (cur_left_x - base_x) - pad)
-          end
-          core.pop_clip_rect()
-          cur_left_x = cur_left_x + iw
         end
       end
-      end
 
-      -- Draw right items backwards from the right edge
-      local cur_right_x = base_x + bar_w - pad
-      local min_right_reach = cur_left_x + pad -- NEVER cross into left pane!
+      -- Draw right items backwards from the right edge with uniform gaps + subtle dividers
+      local cur_right_x = base_x + bar_w - edge_pad
+      local min_right_reach = cur_left_x + 20 * SCALE
 
       for i = #right_items, 1, -1 do
         local item = right_items[i]
-        local iw = item.w or 0
-        local item_x = cur_right_x - iw
+        local iw = effective_item_w(item)
+        local gap, draw_div = 0, false
+        if i < #right_items then
+          gap, draw_div = item_gap_after(item, right_items[i + 1])
+        end
+        local item_x = cur_right_x - gap - iw
 
         if item_x < min_right_reach then
           for j = i, 1, -1 do
             right_items[j]._mossy_x = nil
             right_items[j]._mossy_w = 0
           end
-          break -- Stop drawing if no space left; guarantees zero overlap
+          break
+        end
+
+        if gap > 0 and draw_div then
+          renderer.draw_rect(cur_right_x - gap + math.floor(gap / 2), div_y, 1, div_h, div_col)
         end
 
         item._mossy_x = item_x
         item._mossy_w = iw
-        core.push_clip_rect(item_x, bar_y, iw, bar_h)
+        core.push_clip_rect(item_x, bar_y, iw + 2 * SCALE, bar_h)
         local hovered, item_bg = get_item_bg(self, item)
         if type(item_bg) == "table" then
           renderer.draw_rect(item_x, bar_y, iw, bar_h, item_bg)
@@ -467,31 +563,8 @@ if doc_file_item then
   end
 end
 
--- Truncate Codespace name indicator or hide verbose text
-local cs_item = status_view:get_item("codespaces")
-if cs_item then
-  local old_cs_get_item = cs_item.get_item
-  cs_item.get_item = function(self)
-    local items = old_cs_get_item(self)
-    if items then
-      for i, item in ipairs(items) do
-        if type(item) == "string" and item:match("^ ") then
-          -- The text is usually " name" or " GitHub Codespaces"
-          local name = item:sub(2)
-          if name == "GitHub Codespaces" then
-            -- In local mode, the text "GitHub Codespaces" is redundant. 
-            -- Just let the GitHub icon show.
-            items[i] = ""
-          elseif #name > 15 then
-            items[i] = " " .. name:sub(1, 12) .. "..."
-          end
-          break
-        end
-      end
-    end
-    return items
-  end
-end
+-- Truncate Codespace name indicator or show compact "GW" label locally
+ensure_statusbar_item_hooks(status_view)
 
 -- Remove percentage from doc:position
 local pos_item = status_view:get_item("doc:position")

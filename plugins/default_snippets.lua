@@ -229,10 +229,18 @@ local _COLOR_CACHE = {
   [218] = {192,38,211},
   [219] = {134,239,172},
 }
-local snippets = require "plugins.snippets"
-pcall(require, "plugins.lsp_snippets")
-pcall(require, "plugins.emmet")
-local autocomplete = require "plugins.autocomplete"
+local snippets = nil
+if config.plugins.snippets ~= false then
+  local ok_sn, sn_mod = pcall(require, "plugins.snippets")
+  if ok_sn then snippets = sn_mod end
+end
+if config.plugins.lsp_snippets ~= false then pcall(require, "plugins.lsp_snippets") end
+if config.plugins.emmet ~= false then pcall(require, "plugins.emmet") end
+local autocomplete = nil
+if config.plugins.autocomplete ~= false then
+  local ok_ac, ac_mod = pcall(require, "plugins.autocomplete")
+  if ok_ac then autocomplete = ac_mod end
+end
 
 local SNIPPET_PACKS = {
   -- ==========================================================================
@@ -757,17 +765,19 @@ table.insert(SNIPPET_PACKS, {
   }
 })
 
-for _, pack in ipairs(SNIPPET_PACKS) do
+if snippets and snippets.add then
+  for _, pack in ipairs(SNIPPET_PACKS) do
 
-  for _, snip in ipairs(pack.snippets) do
-    snippets.add {
-      trigger = snip.trigger,
-      format = "lsp",
-      files = pack.files,
-      info = "Snippet",
-      desc = snip.desc .. "\n\nTemplate Preview:\n" .. snip.template,
-      template = snip.template
-    }
+    for _, snip in ipairs(pack.snippets) do
+      snippets.add {
+        trigger = snip.trigger,
+        format = "lsp",
+        files = pack.files,
+        info = "Snippet",
+        desc = snip.desc .. "\n\nTemplate Preview:\n" .. snip.template,
+        template = snip.template
+      }
+    end
   end
 end
 
@@ -895,11 +905,13 @@ for k, v in pairs(SPACING) do
   tailwind_items[gap_key] = { info = "Tailwind", desc = string.format("Grid/Flex Gap: %s (%s)", gap_key, v) }
 end
 
-autocomplete.add {
-  name = "tailwind-intellisense",
-  files = web_files,
-  items = tailwind_items
-}
+if autocomplete and autocomplete.add then
+  autocomplete.add {
+    name = "tailwind-intellisense",
+    files = web_files,
+    items = tailwind_items
+  }
+end
 
 return {
   packs = SNIPPET_PACKS

@@ -195,10 +195,56 @@ end
 settings.add("Fonts", {
   {
     label    = "Current Font",
-    description = "Name of the active font (set via the picker below).",
+    description = "Name of the active font (type an installed font name or 'Default', or use the picker below).",
     path     = "native_code_font_name",
     type     = settings.type.STRING,
     default  = "Default",
+    on_apply = function(value)
+      -- Only apply on interactive Settings UI changes (startup restore uses font_picker_state.lua)
+      if not settings.ui then return end
+      local name = (type(value) == "string") and value:match("^%s*(.-)%s*$") or ""
+      local function apply_by_name()
+        if name == "" or name:lower() == "default" then
+          config.native_code_font      = ""
+          config.native_code_font_name = "Default"
+          save_font_config("", "Default", config.native_code_font_size)
+          local sz = (config.native_code_font_size or 15) * SCALE
+          local function try(p)
+            if core.create_font_fallback_group then
+              return core.create_font_fallback_group(p, sz)
+            else
+              local ok, f = pcall(renderer.font.load, p, sz); return ok and f or nil
+            end
+          end
+          local def = try(USERDIR .. "/fonts/FiraCode-iScript.ttf")
+                   or try(USERDIR .. "/fonts/FiraCodeNerdFont-Regular.ttf")
+          if def then style.code_font = def; style.font = def; core.redraw = true end
+          return
+        end
+        local path = resolve_path_by_name(name)
+        if not path then
+          local low = name:lower()
+          for _, item in ipairs(font_catalogue) do
+            if item.text and item.text:lower() == low then path = item.path; name = item.text; break end
+          end
+        end
+        if path then
+          if apply_font(path, config.native_code_font_size or 15) then
+            config.native_code_font      = path
+            config.native_code_font_name = name
+            save_font_config(path, name, config.native_code_font_size)
+            core.log("[font_picker] Applied: " .. name)
+          end
+        else
+          core.log_quiet("[font_picker] Font not found: " .. name)
+        end
+      end
+      if catalogue_ready then
+        apply_by_name()
+      else
+        ensure_fonts_scanned(apply_by_name)
+      end
+    end,
   },
   {
     label    = "Font Size",

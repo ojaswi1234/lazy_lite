@@ -158,9 +158,81 @@ core.add_thread(function()
   local ok, json = pcall(require, "plugins.lsp.json")
   if not ok or not json then return end
 
+  local function process_mailbox_request(req)
+    if not (type(req) == "table" and req.id) then return end
+    local resp = { id = req.id, ok = false, result = "" }
+
+    if req.method == "pulse" then
+      resp.ok = true
+      resp.result = MetaTools.pulse()
+    elseif req.method == "discover" then
+      resp.ok = true
+      resp.result = MetaTools.discover(req.subsystem)
+    elseif req.method == "do" then
+      local exec_ok, res = MetaTools.execute(req.subsystem, req.action, req.params or {})
+      resp.ok = exec_ok
+      resp.result = tostring(res)
+    else
+      resp.result = "UNKNOWN_MAILBOX_METHOD: " .. tostring(req.method)
+    end
+
+    -- Write response file atomically (write temp then rename, with direct fallback)
+    local safe_id = tostring(req.id):gsub("[^%w_%-]", "_")
+    local resp_file = MAILBOX_DIR .. PATHSEP .. string.format("agent_resp_%s.json", safe_id)
+    local tmp_file = MAILBOX_DIR .. PATHSEP .. string.format(".tmp_resp_%s.json", safe_id)
+    local payload = json.encode(resp)
+    local r_fp = io.open(tmp_file, "w")
+    if r_fp then
+      r_fp:write(payload)
+      r_fp:close()
+      local ren_ok = os.rename(tmp_file, resp_file)
+      if not ren_ok then
+        pcall(os.remove, tmp_file)
+        local d_fp = io.open(resp_file, "w")
+        if d_fp then
+          d_fp:write(payload)
+          d_fp:close()
+        end
+      end
+    else
+      local d_fp = io.open(resp_file, "w")
+      if d_fp then
+        d_fp:write(payload)
+        d_fp:close()
+      end
+    end
+  end
+
   local last_active_t = 0
   while true do
     local had_work = false
+
+    -- 1. Primary race-free IPC: per-request agent_req_<id>.json files
+    local entries = system.list_dir(MAILBOX_DIR)
+    if entries then
+      table.sort(entries)
+      for _, fname in ipairs(entries) do
+        if fname:match("^agent_req_.*%.json$") then
+          local req_path = MAILBOX_DIR .. PATHSEP .. fname
+          local fp = io.open(req_path, "r")
+          if fp then
+            local raw_req = fp:read("*a")
+            fp:close()
+            pcall(os.remove, req_path)
+            if raw_req and #raw_req > 2 then
+              local parse_ok, req = pcall(json.decode, raw_req)
+              if parse_ok and req and req.id then
+                had_work = true
+                last_active_t = system.get_time()
+                process_mailbox_request(req)
+              end
+            end
+          end
+        end
+      end
+    end
+
+    -- 2. Legacy backwards-compatible IPC: agent_mailbox.jsonl
     local f_info = system.get_file_info(MAILBOX_REQ)
     if f_info and f_info.size > 0 then
       had_work = true
@@ -181,29 +253,7 @@ core.add_thread(function()
         for _, raw_req in ipairs(lines) do
           local parse_ok, req = pcall(json.decode, raw_req)
           if parse_ok and req and req.id then
-            local resp = { id = req.id, ok = false, result = "" }
-
-            if req.method == "pulse" then
-              resp.ok = true
-              resp.result = MetaTools.pulse()
-            elseif req.method == "discover" then
-              resp.ok = true
-              resp.result = MetaTools.discover(req.subsystem)
-            elseif req.method == "do" then
-              local exec_ok, res = MetaTools.execute(req.subsystem, req.action, req.params or {})
-              resp.ok = exec_ok
-              resp.result = tostring(res)
-            else
-              resp.result = "UNKNOWN_MAILBOX_METHOD: " .. tostring(req.method)
-            end
-
-            -- Write response file
-            local resp_file = MAILBOX_DIR .. PATHSEP .. string.format("agent_resp_%s.json", tostring(req.id))
-            local r_fp = io.open(resp_file, "w")
-            if r_fp then
-              r_fp:write(json.encode(resp))
-              r_fp:close()
-            end
+            process_mailbox_request(req)
           end
         end
       end
