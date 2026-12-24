@@ -329,9 +329,9 @@ if command -v python3 &> /dev/null; then
     python3 -m pip install requests langchain-core langchain-google-genai langchain-groq langchain-openai langchain-anthropic langgraph langgraph-checkpoint-sqlite groq openai anthropic mcp langchain-mcp-adapters graphifyy duckduckgo-search psutil google-genai --quiet 2>/dev/null || true
     
     echo "Installing PDF, PPTX, OCR, UI Splash, YouTube & Audio Dependencies..."
-    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --break-system-packages --quiet 2>/dev/null || \
-    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --user --quiet 2>/dev/null || \
-    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --quiet 2>/dev/null || true
+    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime edge-tts yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --break-system-packages --quiet 2>/dev/null || \
+    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime edge-tts yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --user --quiet 2>/dev/null || \
+    python3 -m pip install httpx anyio pydantic pypdfium2 pypdf pymupdf python-pptx Pillow pyfiglet numpy sounddevice onnxruntime edge-tts yt-dlp opencv-python rapidocr-onnxruntime google-auth-oauthlib --quiet 2>/dev/null || true
 fi
 
 # 3.5. LeetCode & Assessment Suite Dependencies
@@ -456,6 +456,7 @@ if [ -d "$SRC_DIR/scripts" ]; then
         if [ "$script_name" = "leetcode_api.py" ] && [ "$INSTALL_LEETCODE" = false ]; then continue; fi
         if [ "$script_name" = "mongodb_bridge.py" ] && [ "$INSTALL_MONGO" = false ]; then continue; fi
         if [ "$script_name" = "sql_studio_bridge.py" ] && [ "$INSTALL_SQL" = false ]; then continue; fi
+        if [ "$script_name" = "setup_sql_sandbox.py" ] && [ "$INSTALL_SQL" = false ]; then continue; fi
         cp -f "$script" "$CONFIG_DIR/scripts/"
     done
     # Copy scripts/python_plot_hook subdirectory (excluding __pycache__ / *.pyc)
@@ -468,6 +469,9 @@ if [ -d "$SRC_DIR/scripts" ]; then
         done
     fi
     chmod +x "$CONFIG_DIR"/scripts/*.py "$CONFIG_DIR"/scripts/*.js 2>/dev/null || true
+    if [ "$INSTALL_SQL" = true ] && [ -f "$CONFIG_DIR/scripts/setup_sql_sandbox.py" ] && command -v python3 &> /dev/null; then
+        LITE_USERDIR="$CONFIG_DIR" python3 "$CONFIG_DIR/scripts/setup_sql_sandbox.py" --engine sqlite --json >/dev/null 2>&1 || true
+    fi
 fi
 
 # Copy sub-directories (third-party and custom plugins)
@@ -523,6 +527,11 @@ fi
 
 if [ -f "$SRC_DIR/model_cache.json" ]; then
     cp -f "$SRC_DIR/model_cache.json" "$CONFIG_DIR/model_cache.json"
+fi
+
+if [ -d "$SRC_DIR/snippets_official" ]; then
+    mkdir -p "$CONFIG_DIR/snippets_official"
+    cp -rf "$SRC_DIR/snippets_official/"* "$CONFIG_DIR/snippets_official/"
 fi
 
 # Copy Antigravity custom skills

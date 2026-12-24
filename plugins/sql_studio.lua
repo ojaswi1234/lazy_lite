@@ -50,6 +50,8 @@ config.plugins.sql_studio = common.merge({
   schema_autocomplete = true,
   show_row_counts     = true,
   show_inferred_fks   = true,
+  auto_practice_server = true,
+  practice_engine     = "sqlite",
   max_history         = 100,
   view_width          = 290,
   config_spec = {
@@ -105,6 +107,27 @@ config.plugins.sql_studio = common.merge({
       type        = "toggle",
       default     = true,
     },
+    {
+      label       = "Default Practice SQL Server",
+      description = "Provide a flexible Practice Sandbox (SQLite, DuckDB, PostgreSQL, MySQL, MSSQL) with sample tables, views, indexes, and N:M keys.",
+      path        = "auto_practice_server",
+      type        = "toggle",
+      default     = true,
+    },
+    {
+      label       = "Practice Sandbox Engine",
+      description = "Active SQL dialect/engine for the Practice Sandbox (server engines use Podman/Docker on isolated localhost ports).",
+      path        = "practice_engine",
+      type        = "selection",
+      default     = "sqlite",
+      values      = {
+        { "SQLite (Instant, Built-in)",    "sqlite" },
+        { "DuckDB (Embedded Analytics)",   "duckdb" },
+        { "PostgreSQL (Podman/Docker)",    "postgres" },
+        { "MySQL / MariaDB (Podman/Docker)", "mysql" },
+        { "SQL Server MSSQL (Podman/Docker)", "mssql" },
+      },
+    },
   },
 }, config.plugins.sql_studio)
 
@@ -115,6 +138,22 @@ config.plugins.sql_studio = common.merge({
 local function col_alpha(c, a)
   if type(c) ~= "table" then return { 128, 128, 128, a } end
   return { c[1] or 128, c[2] or 128, c[3] or 128, a }
+end
+
+-- Guard Lite-XL 2.1.x NagView bug: self.underline_progress stays nil when no option has default_yes=true,
+-- causing view.lua:74 "attempt to perform arithmetic on a nil value (local 'val')" inside NagView:update().
+local function show_nag(title, message, options, on_selected)
+  if core.nag_view then
+    if core.nag_view.underline_progress == nil then
+      core.nag_view.underline_progress = 0
+    end
+  end
+  return core.nag_view:show(title, message, options, on_selected)
+end
+
+-- Seed initial guard on startup too (covers other plugins calling core.nag_view:show without default_yes)
+if core.nag_view and core.nag_view.underline_progress == nil then
+  core.nag_view.underline_progress = 0
 end
 
 local function palette()
@@ -149,10 +188,12 @@ end
 -- Persistence Paths & Store
 -- ============================================================================
 
-local CONN_FILE    = USERDIR .. PATHSEP .. "sql_connections.json"
-local HIST_FILE    = USERDIR .. PATHSEP .. "sql_history.json"
-local LAYOUT_FILE  = USERDIR .. PATHSEP .. "sql_er_layouts.json"
-local BRIDGE_PATH  = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "sql_studio_bridge.py"
+local CONN_FILE       = USERDIR .. PATHSEP .. "sql_connections.json"
+local HIST_FILE       = USERDIR .. PATHSEP .. "sql_history.json"
+local LAYOUT_FILE     = USERDIR .. PATHSEP .. "sql_er_layouts.json"
+local PRACTICE_ID     = "sql_practice_default"
+local PRACTICE_DB     = USERDIR .. PATHSEP .. "sql_practice_sandbox.sqlite"
+local BRIDGE_PATH     = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "sql_studio_bridge.py"
 
 local function load_json_file(path, fallback)
   local fp = io.open(path, "r")
@@ -210,6 +251,180 @@ local function find_conn(cid)
     if c.id == cid then return c end
   end
   return nil
+end
+
+local PRACTICE_ENGINES = {
+  sqlite = {
+    label = "SQLite", kind = "embedded", file = "sql_practice_sandbox.sqlite",
+  },
+  duckdb = {
+    label = "DuckDB", kind = "embedded", file = "sql_practice_sandbox.duckdb",
+  },
+  postgres = {
+    label = "PostgreSQL", kind = "container",
+    host = "127.0.0.1", port = 5433, database = "practice", user = "sandbox", password = "sandbox_password",
+    uri = "postgresql://sandbox:sandbox_password@127.0.0.1:5433/practice",
+  },
+  mysql = {
+    label = "MySQL", kind = "container",
+    host = "127.0.0.1", port = 3307, database = "practice", user = "sandbox", password = "sandbox_password",
+    uri = "mysql://sandbox:sandbox_password@127.0.0.1:3307/practice",
+  },
+  mssql = {
+    label = "MSSQL", kind = "container",
+    host = "127.0.0.1", port = 14330, database = "practice", user = "sa", password = "Sandbox@2026!",
+    uri = "mssql://sa:Sandbox%402026!@127.0.0.1:14330/practice",
+  },
+}
+
+local function build_practice_entry(engine)
+  local eng = (engine or config.plugins.sql_studio.practice_engine or "sqlite"):lower()
+  local meta = PRACTICE_ENGINES[eng] or PRACTICE_ENGINES.sqlite
+  if not PRACTICE_ENGINES[eng] then eng = "sqlite" end
+  if meta.kind == "embedded" then
+    local path = USERDIR .. PATHSEP .. meta.file
+    return {
+      id = PRACTICE_ID,
+      name = "Sandbox (" .. meta.label .. ")",
+      engine = eng,
+      uri = path,
+      database = path,
+      is_practice = true,
+    }
+  end
+  return {
+    id = PRACTICE_ID,
+    name = "Sandbox (" .. meta.label .. ")",
+    engine = eng,
+    host = meta.host,
+    port = meta.port,
+    user = meta.user,
+    password = meta.password,
+    database = meta.database,
+    uri = meta.uri,
+    is_practice = true,
+  }
+end
+
+local function ensure_practice_connection()
+  if config.plugins.sql_studio.auto_practice_server == false then return nil end
+  local target_eng = (config.plugins.sql_studio.practice_engine or "sqlite"):lower()
+  for i, c in ipairs(store.connections) do
+    if c.id == PRACTICE_ID or c.is_practice then
+      if (c.engine or "sqlite"):lower() ~= target_eng then
+        store.connections[i] = build_practice_entry(target_eng)
+        save_connections()
+      end
+      return store.connections[i]
+    end
+  end
+  local entry = build_practice_entry(target_eng)
+  table.insert(store.connections, 1, entry)
+  save_connections()
+  return entry
+end
+
+-- Seed default Practice Sandbox profile immediately (zero-cost; DB file is created lazily on first connect)
+-- Preserve the user's previously selected sandbox engine from sql_connections.json across restarts
+for _, c in ipairs(store.connections) do
+  if (c.id == PRACTICE_ID or c.is_practice) and c.engine and PRACTICE_ENGINES[c.engine:lower()] then
+    config.plugins.sql_studio.practice_engine = c.engine:lower()
+    break
+  end
+end
+ensure_practice_connection()
+if not store.active_conn_id and find_conn(PRACTICE_ID) then
+  store.active_conn_id = PRACTICE_ID
+end
+
+local function get_practice_exercises(engine)
+  local eng = (engine or config.plugins.sql_studio.practice_engine or "sqlite"):lower()
+  local agg_tags = (eng == "sqlite" or eng == "mysql")
+    and "GROUP_CONCAT(t.name, ', ')"
+    or "STRING_AGG(t.name, ', ')"
+  if eng == "mysql" then agg_tags = "GROUP_CONCAT(t.name SEPARATOR ', ')" end
+  local top_view = (eng == "mssql")
+    and "SELECT TOP 10 * FROM v_order_summary ORDER BY computed_total DESC;"
+    or "SELECT * FROM v_order_summary ORDER BY computed_total DESC LIMIT 10;"
+  local explain_stmt = (eng == "sqlite")
+    and "EXPLAIN QUERY PLAN\nSELECT * FROM orders WHERE customer_id = 1 AND status = 'shipped';"
+    or ((eng == "mssql")
+      and "-- Click 'Plan' button on the query below:\nSELECT * FROM orders WHERE customer_id = 1 AND status = 'shipped';"
+      or "EXPLAIN\nSELECT * FROM orders WHERE customer_id = 1 AND status = 'shipped';")
+  local hdr_label = (PRACTICE_ENGINES[eng] and PRACTICE_ENGINES[eng].label) or eng:upper()
+  return string.format([[
+-- ============================================================================
+-- SQL Studio Practice Sandbox (%s) — Click '▶ Run' (or highlight a query!)
+-- Tip: Click the engine badge in the Sandbox sidebar to switch between
+--      SQLite, DuckDB, PostgreSQL, MySQL, and SQL Server (MSSQL).
+-- Tables: departments, employees, customers, categories, products,
+--         orders, order_items, tags, product_tags (N:M), reviews
+-- View:   v_order_summary
+-- ============================================================================
+
+-- 1. Basic filtering & sorting
+SELECT name, city, country, tier
+FROM customers
+WHERE country = 'India'
+ORDER BY tier DESC, name ASC;
+
+-- 2. JOIN + Aggregation (Revenue by customer tier)
+SELECT
+    c.tier,
+    COUNT(DISTINCT o.id) AS orders_count,
+    ROUND(SUM(o.total_amount), 2) AS total_revenue
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+WHERE o.status IN ('paid', 'shipped')
+GROUP BY c.tier
+ORDER BY total_revenue DESC;
+
+-- 3. Self-JOIN (Employee -> Manager hierarchy)
+SELECT
+    e.full_name AS employee,
+    e.role,
+    COALESCE(m.full_name, 'CEO / Top Level') AS manager
+FROM employees e
+LEFT JOIN employees m ON m.id = e.manager_id
+ORDER BY manager, employee;
+
+-- 4. Many-to-Many (N:M) through junction table `product_tags`
+SELECT
+    p.name AS product,
+    %s AS tags
+FROM products p
+JOIN product_tags pt ON pt.product_id = p.id
+JOIN tags t ON t.id = pt.tag_id
+GROUP BY p.id, p.name
+ORDER BY p.name;
+
+-- 5. CTE + Window Function (Top-paid employee per department)
+WITH ranked AS (
+    SELECT
+        d.name AS department,
+        e.full_name,
+        e.salary,
+        RANK() OVER (PARTITION BY d.id ORDER BY e.salary DESC) AS rnk
+    FROM employees e
+    JOIN departments d ON d.id = e.department_id
+)
+SELECT department, full_name, salary
+FROM ranked
+WHERE rnk = 1
+ORDER BY salary DESC;
+
+-- 6. Practice View
+%s
+
+-- 7. Safe Transaction Practice (insert, verify, then ROLLBACK)
+-- BEGIN;
+-- INSERT INTO categories (slug, name) VALUES ('ai-tools', 'AI Tools');
+-- SELECT * FROM categories;
+-- ROLLBACK;
+
+-- 8. Query Plan / Index Check
+%s
+]], hdr_label, agg_tags, top_view, explain_stmt)
 end
 
 local function add_history(conn_id, sql, ok_flag, elapsed_ms, rows, err_msg)
@@ -1085,6 +1300,7 @@ function SQLResultsView:new()
   self.active_tab = 1
   self.scroll_y = 0
   self.scroll_x = 0
+  self.tabs_scroll_x = 0
   self.sort_col = nil
   self.sort_asc = true
   self.sel_row = nil
@@ -1094,6 +1310,20 @@ function SQLResultsView:new()
   self.btns = {}
   self.tab_rects = {}
   self.col_rects = {}
+  self.tab_nav = {}
+  self._grid_geo = nil
+  self._vscroll_rect = nil
+  self._vthumb_rect = nil
+  self._hscroll_rect = nil
+  self._hthumb_rect = nil
+  self._dragging_scroll = nil
+  self._drag_start = 0
+  self._drag_orig_scroll = 0
+  self.actions_open = false
+  self._actions_btn = nil
+  self._actions_menu_rect = nil
+  self._actions_items = {}
+  self._actions_hover = nil
   self.row_h = math.floor(24 * SCALE)
 end
 
@@ -1107,9 +1337,11 @@ function SQLResultsView:set_results(conn_id, results, source_table)
   self.active_tab = 1
   self.scroll_y = 0
   self.scroll_x = 0
+  self.tabs_scroll_x = 0
   self.sel_row = nil
   self.sel_col = nil
   self.sort_col = nil
+  self.actions_open = false
   self.source_table = source_table
   core.redraw = true
 end
@@ -1143,32 +1375,75 @@ function SQLResultsView:draw()
   local bar_h = math.floor(34 * SCALE)
   local foot_h = math.floor(26 * SCALE)
 
-  -- Top bar
+  -- Top bar: single clean `Actions ▾` dropdown button on the right so `Res N` tabs have maximum space
   renderer.draw_rect(x0, y0, w0, bar_h, P.bg2)
   renderer.draw_rect(x0, y0 + bar_h - 1, w0, 1, P.div)
   self.tab_rects = {}
+  self.tab_nav = {}
   self.btns = {}
-  local bx = x0 + 8 * SCALE
+  local act_lbl = self.actions_open and "Actions ▴" or "Actions ▾"
+  local act_w = style.font:get_width(act_lbl) + 18 * SCALE
+  local rx = x0 + w0 - 8 * SCALE - act_w
+  self._actions_btn = draw_btn(
+    rx, y0 + 4 * SCALE, act_lbl,
+    self.actions_open and P.sel_bg or P.bg3,
+    self.actions_open and P.acc or P.txt,
+    false
+  )
+  self.btns["actions"] = self._actions_btn
+  rx = rx - 6 * SCALE
+
+  -- Scrollable `Res N` tab strip strictly clipped to [x0 + 8, rx - 4]
+  local strip_x = x0 + math.floor(8 * SCALE)
+  local strip_right = math.max(strip_x, rx - math.floor(4 * SCALE))
+  local strip_w = strip_right - strip_x
+  local tab_gap = math.floor(4 * SCALE)
+  local total_tabs_w = 0
+  local tab_widths = {}
   for i = 1, #self.results do
-    local lbl = string.format("Res %d", i)
-    local r = draw_btn(bx, y0 + 4 * SCALE, lbl, (i == self.active_tab) and P.sel_bg or P.bg3, (i == self.active_tab) and P.acc or P.txt, false)
-    self.tab_rects[i] = r
-    bx = r.x + r.w + 4 * SCALE
+    local tw = math.floor(style.font:get_width(string.format("Res %d", i)) + 16 * SCALE)
+    tab_widths[i] = tw
+    total_tabs_w = total_tabs_w + tw + (i < #self.results and tab_gap or 0)
   end
-  local rx = x0 + w0 - 8 * SCALE
-  for _, spec in ipairs({
-    { "del", "Del Row" }, { "edit", "Edit Cell" }, { "sql", "Export SQL" },
-    { "json", "Export JSON" }, { "csv", "Export CSV" }, { "copy", "Copy Row" },
-  }) do
-    local fw = style.font:get_width(spec[2]) + 16 * SCALE
-    rx = rx - fw
-    self.btns[spec[1]] = draw_btn(rx, y0 + 4 * SCALE, spec[2], P.bg3, P.txt, false)
-    rx = rx - 5 * SCALE
+
+  local nav_w = math.floor(20 * SCALE)
+  local need_tab_scroll = total_tabs_w > strip_w and strip_w > nav_w * 2 + 20
+  local view_tabs_x = strip_x
+  local view_tabs_w = strip_w
+  if need_tab_scroll then
+    self.tab_nav.prev = draw_btn(strip_x, y0 + 4 * SCALE, "‹", P.bg3, P.acc, false)
+    local next_x = strip_right - nav_w - 2 * SCALE
+    self.tab_nav.next = draw_btn(next_x, y0 + 4 * SCALE, "›", P.bg3, P.acc, false)
+    view_tabs_x = self.tab_nav.prev.x + self.tab_nav.prev.w + math.floor(4 * SCALE)
+    view_tabs_w = math.max(0, self.tab_nav.next.x - math.floor(4 * SCALE) - view_tabs_x)
+  end
+  local max_tabs_scroll = math.max(0, total_tabs_w - view_tabs_w)
+  self.tabs_scroll_x = common.clamp(self.tabs_scroll_x or 0, 0, max_tabs_scroll)
+  self._tabs_strip = { x = strip_x, y = y0, w = strip_w, h = bar_h, max_scroll = max_tabs_scroll }
+
+  if view_tabs_w > 4 then
+    core.push_clip_rect(view_tabs_x, y0, view_tabs_w, bar_h)
+    local bx = view_tabs_x - self.tabs_scroll_x
+    for i = 1, #self.results do
+      local lbl = string.format("Res %d", i)
+      local r = draw_btn(bx, y0 + 4 * SCALE, lbl, (i == self.active_tab) and P.sel_bg or P.bg3, (i == self.active_tab) and P.acc or P.txt, false)
+      -- Only register clickable region inside visible clipped strip
+      local vis_x1 = math.max(r.x, view_tabs_x)
+      local vis_x2 = math.min(r.x + r.w, view_tabs_x + view_tabs_w)
+      if vis_x2 > vis_x1 then
+        self.tab_rects[i] = { x = vis_x1, y = r.y, w = vis_x2 - vis_x1, h = r.h }
+      end
+      bx = bx + tab_widths[i] + tab_gap
+    end
+    core.pop_clip_rect()
   end
 
   local res = self:cur()
+  self._grid_geo = nil
+  self._vscroll_rect, self._vthumb_rect = nil, nil
+  self._hscroll_rect, self._hthumb_rect = nil, nil
   if not res then
-    common.draw_text(style.font, P.dim, "Run a query (Ctrl+Enter) or click 'Rows' on a table.", "center", x0, y0 + bar_h, w0, h0 - bar_h - foot_h)
+    common.draw_text(style.font, P.dim, "Run a query (Click '▶ Run') or click 'Rows' on a table.", "center", x0, y0 + bar_h, w0, h0 - bar_h - foot_h)
     return
   end
 
@@ -1178,51 +1453,116 @@ function SQLResultsView:draw()
     local msg = string.format("Statement OK · %d row(s) affected · %.2f ms", res.affected or 0, res.elapsed_ms or 0)
     common.draw_text(style.font, P.good, msg, "center", x0, y0 + bar_h, w0, h0 - bar_h - foot_h)
   else
-    local col_w = math.max(110 * SCALE, math.min(240 * SCALE, math.floor((w0 - 20) / math.max(1, math.min(#cols, 8)))))
+    local sb_size = math.floor(11 * SCALE)
     local gy = y0 + bar_h
-    local gh = h0 - bar_h - foot_h
-    core.push_clip_rect(x0, gy, w0, gh)
+    local full_gh = math.max(0, h0 - bar_h - foot_h)
+
+    -- Compute column width & determine if horizontal / vertical scrollbars are needed
+    local col_w = math.max(115 * SCALE, math.min(240 * SCALE, math.floor((w0 - 20) / math.max(1, math.min(#cols, 8)))))
+    local total_cols_w = #cols * col_w
+    local total_rows_h = #rows * self.row_h
+
+    local need_h = total_cols_w > w0
+    local gh = need_h and math.max(self.row_h, full_gh - sb_size) or full_gh
+    local data_h = math.max(1, gh - self.row_h)
+    local need_v = total_rows_h > data_h
+    local gw = need_v and math.max(80, w0 - sb_size) or w0
+    -- Re-check horizontal need after vertical scrollbar takes width
+    if need_v and not need_h and total_cols_w > gw then
+      need_h = true
+      gh = math.max(self.row_h, full_gh - sb_size)
+      data_h = math.max(1, gh - self.row_h)
+    end
+
+    local max_scroll_x = math.max(0, total_cols_w - gw)
+    local max_scroll_y = math.max(0, total_rows_h - data_h)
+    self.scroll_x = common.clamp(self.scroll_x or 0, 0, max_scroll_x)
+    self.scroll_y = common.clamp(self.scroll_y or 0, 0, max_scroll_y)
+
+    self._grid_geo = {
+      x = x0, y = gy, w = gw, h = gh, data_h = data_h,
+      col_w = col_w, max_scroll_x = max_scroll_x, max_scroll_y = max_scroll_y,
+      total_cols_w = total_cols_w, total_rows_h = total_rows_h,
+    }
+
+    core.push_clip_rect(x0, gy, gw, gh)
 
     -- Header row
-    renderer.draw_rect(x0, gy, w0, self.row_h, P.bg3)
+    renderer.draw_rect(x0, gy, gw, self.row_h, P.bg3)
     self.col_rects = {}
     for ci, cname in ipairs(cols) do
       local cx = x0 + (ci - 1) * col_w - self.scroll_x
-      local lbl = cname .. ((self.sort_col == ci) and (self.sort_asc and " ▲" or " ▼") or "")
-      self.col_rects[ci] = { x = cx, y = gy, w = col_w, h = self.row_h }
-      core.push_clip_rect(cx + 4, gy, col_w - 8, self.row_h)
-      common.draw_text(style.font, P.acc, lbl, "left", cx + 6 * SCALE, gy, col_w - 10, self.row_h)
-      core.pop_clip_rect()
-      renderer.draw_rect(cx + col_w - 1, gy, 1, self.row_h, P.div)
+      if cx + col_w >= x0 and cx <= x0 + gw then
+        local lbl = cname .. ((self.sort_col == ci) and (self.sort_asc and " ▲" or " ▼") or "")
+        self.col_rects[ci] = { x = math.max(cx, x0), y = gy, w = math.min(cx + col_w, x0 + gw) - math.max(cx, x0), h = self.row_h }
+        core.push_clip_rect(cx + 4, gy, col_w - 8, self.row_h)
+        common.draw_text(style.font, P.acc, lbl, "left", cx + 6 * SCALE, gy, col_w - 10, self.row_h)
+        core.pop_clip_rect()
+        renderer.draw_rect(cx + col_w - 1, gy, 1, self.row_h, P.div)
+      end
     end
-    renderer.draw_rect(x0, gy + self.row_h - 1, w0, 1, P.div)
+    renderer.draw_rect(x0, gy + self.row_h - 1, gw, 1, P.div)
 
     -- Data rows
     local start_i = math.max(1, math.floor(self.scroll_y / self.row_h) + 1)
-    local end_i = math.min(#rows, start_i + math.ceil(gh / self.row_h) + 1)
+    local end_i = math.min(#rows, start_i + math.ceil(data_h / self.row_h) + 1)
     for ri = start_i, end_i do
       local ry = gy + self.row_h + (ri - 1) * self.row_h - self.scroll_y
-      if ri == self.sel_row then
-        renderer.draw_rect(x0, ry, w0, self.row_h, P.sel_bg)
-      elseif ri % 2 == 0 then
-        renderer.draw_rect(x0, ry, w0, self.row_h, col_alpha(P.bg2, 130))
-      end
-      local r = rows[ri]
-      for ci = 1, #cols do
-        local cx = x0 + (ci - 1) * col_w - self.scroll_x
-        local v = r[ci]
-        local txt = (v == nil) and "NULL" or tostring(v)
-        local tcol = (v == nil) and P.dim or P.txt
-        if ri == self.sel_row and ci == self.sel_col then
-          renderer.draw_rect(cx, ry, col_w, self.row_h, col_alpha(P.acc, 65))
+      if ry + self.row_h >= gy + self.row_h and ry <= gy + gh then
+        if ri == self.sel_row then
+          renderer.draw_rect(x0, ry, gw, self.row_h, P.sel_bg)
+        elseif ri % 2 == 0 then
+          renderer.draw_rect(x0, ry, gw, self.row_h, col_alpha(P.bg2, 130))
         end
-        core.push_clip_rect(cx + 4, ry, col_w - 8, self.row_h)
-        common.draw_text(style.code_font or style.font, tcol, txt, "left", cx + 6 * SCALE, ry, col_w - 10, self.row_h)
-        core.pop_clip_rect()
+        local r = rows[ri]
+        for ci = 1, #cols do
+          local cx = x0 + (ci - 1) * col_w - self.scroll_x
+          if cx + col_w >= x0 and cx <= x0 + gw then
+            local v = r[ci]
+            local txt = (v == nil) and "NULL" or tostring(v)
+            local tcol = (v == nil) and P.dim or P.txt
+            if ri == self.sel_row and ci == self.sel_col then
+              renderer.draw_rect(cx, ry, col_w, self.row_h, col_alpha(P.acc, 65))
+            end
+            core.push_clip_rect(cx + 4, ry, col_w - 8, self.row_h)
+            common.draw_text(style.code_font or style.font, tcol, txt, "left", cx + 6 * SCALE, ry, col_w - 10, self.row_h)
+            core.pop_clip_rect()
+          end
+        end
+        renderer.draw_rect(x0, ry + self.row_h - 1, gw, 1, col_alpha(P.div, 28))
       end
-      renderer.draw_rect(x0, ry + self.row_h - 1, w0, 1, col_alpha(P.div, 28))
     end
     core.pop_clip_rect()
+
+    -- Vertical scrollbar slider (right edge)
+    if need_v then
+      local vx = x0 + gw
+      local vy = gy + self.row_h
+      local vh = math.max(10, gh - self.row_h)
+      self._vscroll_rect = { x = vx, y = vy, w = sb_size, h = vh }
+      renderer.draw_rect(vx, gy, sb_size, gh, P.bg2)
+      renderer.draw_rect(vx, gy, 1, gh, P.div)
+      local thumb_h = math.max(math.floor(24 * SCALE), math.floor(vh * (data_h / math.max(1, total_rows_h))))
+      local thumb_y = vy + math.floor(((vh - thumb_h) * self.scroll_y) / math.max(1, max_scroll_y))
+      self._vthumb_rect = { x = vx + 2, y = thumb_y, w = sb_size - 4, h = thumb_h }
+      local vcol = (self._dragging_scroll == "v") and P.acc or col_alpha(P.txt, 95)
+      renderer.draw_rect(self._vthumb_rect.x, self._vthumb_rect.y, self._vthumb_rect.w, self._vthumb_rect.h, vcol)
+    end
+
+    -- Horizontal scrollbar slider (bottom edge, above footer)
+    if need_h then
+      local hx = x0
+      local hy = gy + gh
+      local hw = gw
+      self._hscroll_rect = { x = hx, y = hy, w = hw, h = sb_size }
+      renderer.draw_rect(hx, hy, w0, sb_size, P.bg2)
+      renderer.draw_rect(hx, hy, w0, 1, P.div)
+      local thumb_w = math.max(math.floor(32 * SCALE), math.floor(hw * (gw / math.max(1, total_cols_w))))
+      local thumb_x = hx + math.floor(((hw - thumb_w) * self.scroll_x) / math.max(1, max_scroll_x))
+      self._hthumb_rect = { x = thumb_x, y = hy + 2, w = thumb_w, h = sb_size - 4 }
+      local hcol = (self._dragging_scroll == "h") and P.acc or col_alpha(P.txt, 95)
+      renderer.draw_rect(self._hthumb_rect.x, self._hthumb_rect.y, self._hthumb_rect.w, self._hthumb_rect.h, hcol)
+    end
   end
 
   -- Footer
@@ -1236,79 +1576,207 @@ function SQLResultsView:draw()
     detail = detail .. "  |  " .. tostring(cols[self.sel_col]) .. " = " .. tostring(rows[self.sel_row][self.sel_col])
   end
   common.draw_text(style.font, P.txt, detail, "left", x0 + 8 * SCALE, fy, w0 - 16 * SCALE, foot_h)
+
+  -- Floating Actions dropdown menu (rendered last so it stays cleanly above the grid)
+  self._actions_menu_rect = nil
+  self._actions_items = {}
+  if self.actions_open and self._actions_btn then
+    local has_row = (self.sel_row ~= nil and rows[self.sel_row] ~= nil)
+    local has_cell = (has_row and self.sel_col ~= nil)
+    local specs = {
+      { id = "copy", label = "Copy Row (JSON)", color = has_row and P.txt or P.dim },
+      { id = "csv",  label = "Export CSV",      color = P.txt },
+      { id = "json", label = "Export JSON",     color = P.txt },
+      { id = "sql",  label = "Export SQL",      color = P.txt },
+      { id = "edit", label = "Edit Cell",       color = has_cell and P.txt or P.dim, sep_before = true },
+      { id = "del",  label = "Delete Row",      color = has_row and P.err or P.dim },
+    }
+    local item_h = math.floor(style.font:get_height() + 10 * SCALE)
+    local menu_w = math.floor(156 * SCALE)
+    local sep_h = math.floor(5 * SCALE)
+    local menu_h = 8 * SCALE
+    for _, s in ipairs(specs) do
+      if s.sep_before then menu_h = menu_h + sep_h end
+      menu_h = menu_h + item_h
+    end
+    local mx = math.max(x0 + 6 * SCALE, (self._actions_btn.x + self._actions_btn.w) - menu_w)
+    local my = self._actions_btn.y + self._actions_btn.h + 3 * SCALE
+    self._actions_menu_rect = { x = mx, y = my, w = menu_w, h = menu_h }
+
+    renderer.draw_rect(mx, my, menu_w, menu_h, P.bg3)
+    renderer.draw_rect(mx, my, menu_w, 1, P.div)
+    renderer.draw_rect(mx, my + menu_h - 1, menu_w, 1, P.div)
+    renderer.draw_rect(mx, my, 1, menu_h, P.div)
+    renderer.draw_rect(mx + menu_w - 1, my, 1, menu_h, P.div)
+
+    local iy = my + 4 * SCALE
+    for _, s in ipairs(specs) do
+      if s.sep_before then
+        renderer.draw_rect(mx + 8 * SCALE, iy + math.floor(sep_h / 2), menu_w - 16 * SCALE, 1, P.div)
+        iy = iy + sep_h
+      end
+      local rect = { id = s.id, x = mx + 2 * SCALE, y = iy, w = menu_w - 4 * SCALE, h = item_h }
+      if self._actions_hover == s.id then
+        renderer.draw_rect(rect.x, rect.y, rect.w, rect.h, P.sel_bg)
+      end
+      common.draw_text(style.font, s.color, s.label, "left", mx + 12 * SCALE, iy, menu_w - 20 * SCALE, item_h)
+      self._actions_items[#self._actions_items + 1] = rect
+      iy = iy + item_h
+    end
+  end
+end
+
+function SQLResultsView:perform_action(id)
+  local res = self:cur()
+  if not res then return end
+  if id == "copy" then
+    if not (self.sel_row and res.rows[self.sel_row]) then
+      core.warn("[SQL Studio] Select a row first to copy.")
+      return
+    end
+    local obj = {}
+    for ci, cn in ipairs(res.columns) do obj[cn] = res.rows[self.sel_row][ci] end
+    copy_to_clipboard(json.encode(obj), "row JSON")
+  elseif id == "csv" or id == "json" or id == "sql" then
+    local def_out = (core.project_dir or USERDIR) .. PATHSEP .. ("sql_export." .. id)
+    core.command_view:enter("Export " .. id:upper() .. " path", {
+      text = def_out,
+      submit = function(out_path)
+        send_req({ action = "export", conn_id = self.conn_id, target = self.source_table or res.sql, is_table = (self.source_table ~= nil), format = id, out_path = out_path }, function(er)
+          if er.ok then core.log("[SQL Studio] Exported %d rows to %s", er.rows or 0, er.path)
+          else core.warn("[SQL Studio] Export failed: %s", tostring(er.error)) end
+        end)
+      end
+    })
+  elseif id == "edit" then
+    if not (self.sel_row and self.sel_col and res.rows[self.sel_row]) then
+      core.warn("[SQL Studio] Select a cell first to edit.")
+      return
+    end
+    local col_name = res.columns[self.sel_col]
+    local pk_map = self:get_pk_map(res.rows[self.sel_row], res.columns)
+    if not pk_map then
+      core.warn("[SQL Studio] Safe inline editing requires a primary key on table preview.")
+    else
+      core.command_view:enter("New value for " .. col_name, {
+        text = tostring(res.rows[self.sel_row][self.sel_col] or ""),
+        submit = function(nv)
+          send_req({ action = "update_cell", conn_id = self.conn_id, table = self.source_table, pk = pk_map, column = col_name, value = nv }, function(ur)
+            if ur.ok then
+              res.rows[self.sel_row][self.sel_col] = nv
+              core.log("[SQL Studio] Updated %s.%s", self.source_table, col_name)
+            else
+              core.warn("[SQL Studio] Update failed: %s", tostring(ur.error))
+            end
+          end)
+        end
+      })
+    end
+  elseif id == "del" then
+    if not (self.sel_row and res.rows[self.sel_row]) then
+      core.warn("[SQL Studio] Select a row first to delete.")
+      return
+    end
+    local pk_map = self:get_pk_map(res.rows[self.sel_row], res.columns)
+    if not pk_map then
+      core.warn("[SQL Studio] Safe delete requires a primary key on table preview.")
+    else
+      show_nag("Delete Row", "Delete selected row from " .. tostring(self.source_table) .. "?", {
+        { text = "Delete", default_yes = false }, { text = "Cancel", default_no = true }
+      }, function(opt)
+        if opt.text == "Delete" then
+          send_req({ action = "delete_row", conn_id = self.conn_id, table = self.source_table, pk = pk_map }, function(dr)
+            if dr.ok then
+              table.remove(res.rows, self.sel_row)
+              res.row_count = #res.rows
+              self.sel_row = nil
+              core.log("[SQL Studio] Row deleted.")
+            else
+              core.warn("[SQL Studio] Delete failed: %s", tostring(dr.error))
+            end
+          end)
+        end
+      end)
+    end
+  end
 end
 
 function SQLResultsView:on_mouse_pressed(button, x, y, clicks)
   if button ~= "left" then return SQLResultsView.super.on_mouse_pressed(self, button, x, y, clicks) end
-  for i, r in ipairs(self.tab_rects) do
-    if pt_in(r, x, y) then
-      self.active_tab = i; self.scroll_y = 0; self.sel_row = nil; self.sel_col = nil; core.redraw = true; return true
-    end
-  end
-  local res = self:cur()
-  for id, r in pairs(self.btns) do
-    if pt_in(r, x, y) and res then
-      if id == "copy" and self.sel_row and res.rows[self.sel_row] then
-        local obj = {}
-        for ci, cn in ipairs(res.columns) do obj[cn] = res.rows[self.sel_row][ci] end
-        copy_to_clipboard(json.encode(obj), "row JSON")
-      elseif id == "csv" or id == "json" or id == "sql" then
-        local def_out = (core.project_dir or USERDIR) .. PATHSEP .. ("sql_export." .. id)
-        core.command_view:enter("Export " .. id:upper() .. " path", {
-          text = def_out,
-          submit = function(out_path)
-            send_req({ action = "export", conn_id = self.conn_id, target = self.source_table or res.sql, is_table = (self.source_table ~= nil), format = id, out_path = out_path }, function(er)
-              if er.ok then core.log("[SQL Studio] Exported %d rows to %s", er.rows or 0, er.path)
-              else core.error("[SQL Studio] Export failed: %s", tostring(er.error)) end
-            end)
-          end
-        })
-      elseif id == "edit" and self.sel_row and self.sel_col and res.rows[self.sel_row] then
-        local col_name = res.columns[self.sel_col]
-        local pk_map = self:get_pk_map(res.rows[self.sel_row], res.columns)
-        if not pk_map then
-          core.warn("[SQL Studio] Safe inline editing requires a primary key on table preview.")
-        else
-          core.command_view:enter("New value for " .. col_name, {
-            text = tostring(res.rows[self.sel_row][self.sel_col] or ""),
-            submit = function(nv)
-              send_req({ action = "update_cell", conn_id = self.conn_id, table = self.source_table, pk = pk_map, column = col_name, value = nv }, function(ur)
-                if ur.ok then
-                  res.rows[self.sel_row][self.sel_col] = nv
-                  core.log("[SQL Studio] Updated %s.%s", self.source_table, col_name)
-                else
-                  core.error("[SQL Studio] Update failed: %s", tostring(ur.error))
-                end
-              end)
-            end
-          })
-        end
-      elseif id == "del" and self.sel_row and res.rows[self.sel_row] then
-        local pk_map = self:get_pk_map(res.rows[self.sel_row], res.columns)
-        if not pk_map then
-          core.warn("[SQL Studio] Safe delete requires a primary key on table preview.")
-        else
-          core.nag_view:show("Delete Row", "Delete selected row from " .. tostring(self.source_table) .. "?", {
-            { text = "Delete", default_yes = false }, { text = "Cancel", default_no = true }
-          }, function(opt)
-            if opt.text == "Delete" then
-              send_req({ action = "delete_row", conn_id = self.conn_id, table = self.source_table, pk = pk_map }, function(dr)
-                if dr.ok then
-                  table.remove(res.rows, self.sel_row)
-                  res.row_count = #res.rows
-                  self.sel_row = nil
-                  core.log("[SQL Studio] Row deleted.")
-                else
-                  core.error("[SQL Studio] Delete failed: %s", tostring(dr.error))
-                end
-              end)
-            end
-          end)
-        end
+  -- Handle open Actions dropdown menu first
+  if self.actions_open then
+    for _, it in ipairs(self._actions_items or {}) do
+      if pt_in(it, x, y) then
+        self.actions_open = false
+        self._actions_hover = nil
+        core.redraw = true
+        self:perform_action(it.id)
+        return true
       end
+    end
+    if self._actions_btn and pt_in(self._actions_btn, x, y) then
+      self.actions_open = false
+      self._actions_hover = nil
+      core.redraw = true
       return true
     end
+    self.actions_open = false
+    self._actions_hover = nil
+    core.redraw = true
+    return true
   end
+  if self._actions_btn and pt_in(self._actions_btn, x, y) then
+    if self:cur() then
+      self.actions_open = true
+      self._actions_hover = nil
+      core.redraw = true
+    end
+    return true
+  end
+  -- Scroll arrows for overflowed `Res N` tab strip
+  if self.tab_nav and self.tab_nav.prev and pt_in(self.tab_nav.prev, x, y) then
+    self.tabs_scroll_x = math.max(0, (self.tabs_scroll_x or 0) - 90 * SCALE)
+    core.redraw = true
+    return true
+  end
+  if self.tab_nav and self.tab_nav.next and pt_in(self.tab_nav.next, x, y) then
+    local ms = self._tabs_strip and self._tabs_strip.max_scroll or 0
+    self.tabs_scroll_x = math.min(ms, (self.tabs_scroll_x or 0) + 90 * SCALE)
+    core.redraw = true
+    return true
+  end
+  for i, r in ipairs(self.tab_rects) do
+    if pt_in(r, x, y) then
+      self.active_tab = i; self.scroll_y = 0; self.scroll_x = 0; self.sel_row = nil; self.sel_col = nil; self.actions_open = false; core.redraw = true; return true
+    end
+  end
+  -- Draggable scrollbar sliders (click-to-jump or drag thumb)
+  local geo = self._grid_geo
+  if geo and self._vscroll_rect and pt_in(self._vscroll_rect, x, y) then
+    if self._vthumb_rect and pt_in(self._vthumb_rect, x, y) then
+      self._dragging_scroll = "v"
+      self._drag_start = y
+      self._drag_orig_scroll = self.scroll_y
+    else
+      local ratio = common.clamp((y - self._vscroll_rect.y) / math.max(1, self._vscroll_rect.h), 0, 1)
+      self.scroll_y = math.floor(ratio * geo.max_scroll_y)
+    end
+    core.redraw = true
+    return true
+  end
+  if geo and self._hscroll_rect and pt_in(self._hscroll_rect, x, y) then
+    if self._hthumb_rect and pt_in(self._hthumb_rect, x, y) then
+      self._dragging_scroll = "h"
+      self._drag_start = x
+      self._drag_orig_scroll = self.scroll_x
+    else
+      local ratio = common.clamp((x - self._hscroll_rect.x) / math.max(1, self._hscroll_rect.w), 0, 1)
+      self.scroll_x = math.floor(ratio * geo.max_scroll_x)
+    end
+    core.redraw = true
+    return true
+  end
+  local res = self:cur()
 
   if res then
     for ci, r in ipairs(self.col_rects or {}) do
@@ -1327,12 +1795,11 @@ function SQLResultsView:on_mouse_pressed(button, x, y, clicks)
         return true
       end
     end
-    local bar_h = math.floor(34 * SCALE)
-    local gy = self.position.y + bar_h + self.row_h
-    if y >= gy and y <= self.position.y + self.size.y - 26 * SCALE then
-      local ri = math.floor((y - gy + self.scroll_y) / self.row_h) + 1
-      local col_w = math.max(110 * SCALE, math.min(240 * SCALE, math.floor((self.size.x - 20) / math.max(1, math.min(#(res.columns or {}), 8)))))
-      local ci = math.floor((x - self.position.x + self.scroll_x) / col_w) + 1
+    local geo_c = self._grid_geo
+    if geo_c and x >= geo_c.x and x <= geo_c.x + geo_c.w
+       and y >= geo_c.y + self.row_h and y <= geo_c.y + geo_c.h then
+      local ri = math.floor((y - (geo_c.y + self.row_h) + self.scroll_y) / self.row_h) + 1
+      local ci = math.floor((x - geo_c.x + self.scroll_x) / geo_c.col_w) + 1
       if ri >= 1 and ri <= #(res.rows or {}) and ci >= 1 and ci <= #(res.columns or {}) then
         self.sel_row = ri; self.sel_col = ci; core.redraw = true; return true
       end
@@ -1341,9 +1808,65 @@ function SQLResultsView:on_mouse_pressed(button, x, y, clicks)
   return SQLResultsView.super.on_mouse_pressed(self, button, x, y, clicks)
 end
 
+function SQLResultsView:on_mouse_moved(x, y, dx, dy)
+  self._last_mouse_y = y
+  if self.actions_open then
+    local hov = nil
+    for _, it in ipairs(self._actions_items or {}) do
+      if pt_in(it, x, y) then hov = it.id; break end
+    end
+    if hov ~= self._actions_hover then
+      self._actions_hover = hov
+      core.redraw = true
+    end
+    if hov then return end
+  end
+  local geo = self._grid_geo
+  if self._dragging_scroll == "v" and geo and self._vscroll_rect and self._vthumb_rect then
+    local track = math.max(1, self._vscroll_rect.h - self._vthumb_rect.h)
+    local delta = (y - self._drag_start) / track
+    self.scroll_y = common.clamp(self._drag_orig_scroll + delta * geo.max_scroll_y, 0, geo.max_scroll_y)
+    core.redraw = true
+    return
+  elseif self._dragging_scroll == "h" and geo and self._hscroll_rect and self._hthumb_rect then
+    local track = math.max(1, self._hscroll_rect.w - self._hthumb_rect.w)
+    local delta = (x - self._drag_start) / track
+    self.scroll_x = common.clamp(self._drag_orig_scroll + delta * geo.max_scroll_x, 0, geo.max_scroll_x)
+    core.redraw = true
+    return
+  end
+  SQLResultsView.super.on_mouse_moved(self, x, y, dx, dy)
+end
+
+function SQLResultsView:on_mouse_released(button, x, y)
+  if self._dragging_scroll then
+    self._dragging_scroll = nil
+    core.redraw = true
+  end
+  SQLResultsView.super.on_mouse_released(self, button, x, y)
+end
+
 function SQLResultsView:on_mouse_wheel(y, x)
-  self.scroll_y = math.max(0, self.scroll_y - y * self.row_h * 2)
-  if x and x ~= 0 then self.scroll_x = math.max(0, self.scroll_x - x * 60) end
+  -- Wheel over the top `Res N` bar scrolls result tabs horizontally
+  if self._tabs_strip and self._last_mouse_y and self._last_mouse_y >= self._tabs_strip.y and self._last_mouse_y <= self._tabs_strip.y + self._tabs_strip.h then
+    local d = (x and x ~= 0) and x or y
+    self.tabs_scroll_x = common.clamp((self.tabs_scroll_x or 0) - d * 60 * SCALE, 0, self._tabs_strip.max_scroll or 0)
+    core.redraw = true
+    return true
+  end
+  local geo = self._grid_geo
+  local max_y = geo and geo.max_scroll_y or 0
+  local max_x = geo and geo.max_scroll_x or 0
+  local keymap_mod = package.loaded["core.keymap"]
+  local shift_down = keymap_mod and keymap_mod.modkeys and keymap_mod.modkeys["shift"]
+  if shift_down then
+    self.scroll_x = common.clamp((self.scroll_x or 0) - y * 80 * SCALE, 0, max_x)
+  else
+    self.scroll_y = common.clamp((self.scroll_y or 0) - y * self.row_h * 2, 0, max_y)
+  end
+  if x and x ~= 0 then
+    self.scroll_x = common.clamp((self.scroll_x or 0) - x * 60 * SCALE, 0, max_x)
+  end
   core.redraw = true
   return true
 end
@@ -1487,8 +2010,24 @@ function SQLStudioSidebar:draw()
     tbx = r.x + r.w + 3 * SCALE
   end
 
-  -- Connections + Schema Tree
+  -- Practice Sandbox quick bar (flexible engine switcher + exercises + reset)
   local list_y = ty + math.floor(28 * SCALE)
+  local prac_conn = find_conn(PRACTICE_ID)
+  if prac_conn then
+    local py = list_y
+    renderer.draw_rect(x0, py - 2, w0, 26 * SCALE, col_alpha(P.acc, 24))
+    renderer.draw_rect(x0, py - 2, w0, 1, P.div)
+    local eng_lbl = ((prac_conn.engine or "sqlite"):upper()) .. " ▾"
+    local r0 = draw_btn(x0 + 6 * SCALE, py + 1 * SCALE, eng_lbl, P.bg3, P.acc, false)
+    self.btns["practice_engine"] = r0
+    local r1 = draw_btn(r0.x + r0.w + 4 * SCALE, py + 1 * SCALE, "Practice", P.bg3, P.good, false)
+    self.btns["practice_pad"] = r1
+    local r2 = draw_btn(r1.x + r1.w + 4 * SCALE, py + 1 * SCALE, "Reset", P.bg3, P.warn, false)
+    self.btns["practice_reset"] = r2
+    list_y = py + math.floor(28 * SCALE)
+  end
+
+  -- Connections + Schema Tree
   renderer.draw_rect(x0, list_y - 2, w0, 1, P.div)
   local lh = math.floor(style.font:get_height() + 7 * SCALE)
   local cy = list_y + 4 * SCALE - self.scroll_y
@@ -1583,6 +2122,9 @@ function SQLStudioSidebar:on_mouse_pressed(button, x, y, clicks)
       elseif id == "ddl" then command.perform("sql-studio:show-ddl")
       elseif id == "fmt" then command.perform("sql-studio:format-sql")
       elseif id == "exp" then command.perform("sql-studio:explain-query")
+      elseif id == "practice_engine" then command.perform("sql-studio:switch-sandbox-engine")
+      elseif id == "practice_pad" then command.perform("sql-studio:practice-scratchpad")
+      elseif id == "practice_reset" then command.perform("sql-studio:reset-practice-db")
       end
       return true
     end
@@ -1651,7 +2193,7 @@ idb_view.on_row = function(st)
         end
         idb_view:set_items(lines, {}, { { id = "back", label = "Back", fn = function() command.perform("sql-studio:open-indexeddb") end } })
       else
-        core.error("[SQL Studio] IndexedDB inspect error: %s", tostring(res.error))
+        core.warn("[SQL Studio] IndexedDB inspect error: %s", tostring(res.error))
       end
     end)
   elseif st then
@@ -1661,7 +2203,8 @@ end
 
 -- Attach sidebar to Lite XL left/sidebar node cleanly
 local function ensure_sidebar_attached()
-  local node = (_G.get_sidebar_node and _G.get_sidebar_node()) or core.root_view:get_active_node_default()
+  local get_sb = rawget(_G, "get_sidebar_node")
+  local node = (get_sb and get_sb()) or core.root_view:get_active_node_default()
   if not node then return end
   for _, v in ipairs(node.views) do
     if v == sidebar_view then return node end
@@ -1673,6 +2216,8 @@ end
 -- ============================================================================
 -- Query Execution Helper (Safe-Mode Guard + Timing + Notifications)
 -- ============================================================================
+
+local load_schema
 
 local function execute_sql(conn_id, sql, source_table, force_unsafe)
   if not conn_id or not store.connected[conn_id] then
@@ -1693,7 +2238,7 @@ local function execute_sql(conn_id, sql, source_table, force_unsafe)
     local elapsed_s = system.get_time() - t0
     if not res.ok then
       if res.blocked_safety then
-        core.nag_view:show("Safe-Mode Guard", tostring(res.error) .. "\n\nRun anyway?", {
+        show_nag("Safe-Mode Guard", tostring(res.error) .. "\n\nRun anyway?", {
           { text = "Run Anyway", default_yes = false },
           { text = "Cancel", default_no = true },
         }, function(opt)
@@ -1702,7 +2247,7 @@ local function execute_sql(conn_id, sql, source_table, force_unsafe)
         return
       end
       add_history(conn_id, sql, false, elapsed_s * 1000, 0, res.error)
-      core.error("[SQL Studio] %s", tostring(res.error))
+      core.warn("[SQL Studio] %s", tostring(res.error))
       notify_sql("SQL Query Failed", tostring(res.error):sub(1, 140), "error", elapsed_s)
       return
     end
@@ -1710,18 +2255,28 @@ local function execute_sql(conn_id, sql, source_table, force_unsafe)
     if info then
       info.in_tx = res.in_tx
       info.auto_commit = res.auto_commit
+      if res.active_db and res.active_db ~= "" and res.active_db ~= info.database then
+        info.database = res.active_db
+      end
     end
     local r0 = res.results and res.results[1]
     add_history(conn_id, sql, true, r0 and r0.elapsed_ms or (elapsed_s * 1000), r0 and r0.row_count or 0, nil)
     results_view:set_results(conn_id, res.results, source_table)
     open_or_focus_view(results_view)
+    -- Auto-refresh sidebar explorer, row counts, ER diagram & SQL autocomplete after DDL/DML/USE
+    if res.schema_changed or res.data_changed then
+      load_schema(conn_id)
+      if res.schema_changed then
+        core.log("[SQL Studio] Schema updated (%d statement(s)).", #(res.results or {}))
+      end
+    end
     if elapsed_s >= 5 then
       notify_sql("SQL Query Complete", string.format("%d result(s) in %.1fs", #(res.results or {}), elapsed_s), "success", elapsed_s)
     end
   end)
 end
 
-local function load_schema(conn_id, cb)
+load_schema = function(conn_id, cb)
   send_req({
     action = "get_schema",
     conn_id = conn_id,
@@ -1729,13 +2284,25 @@ local function load_schema(conn_id, cb)
     include_inferred = config.plugins.sql_studio.show_inferred_fks ~= false,
   }, function(res)
     if res.ok and res.schema then
+      local prev = store.schemas[conn_id]
       store.schemas[conn_id] = res.schema
       store.expanded["conn:" .. conn_id] = true
       if store.expanded["tbls:" .. conn_id] == nil then store.expanded["tbls:" .. conn_id] = true end
+      -- Auto-expand Views / Indexes sections when new ones are created
+      if prev and #(res.schema.views or {}) > #(prev.views or {}) then
+        store.expanded["views:" .. conn_id] = true
+      end
+      if prev and #(res.schema.indexes or {}) > #(prev.indexes or {}) then
+        store.expanded["idxs:" .. conn_id] = true
+      end
+      -- Keep an open ER diagram in sync live when schema changes
+      if er_view and er_view.conn_id == conn_id and er_view.set_graph then
+        er_view:set_graph(conn_id, res.schema)
+      end
       update_sql_autocomplete(res.schema)
       if cb then cb(res.schema) end
     else
-      core.error("[SQL Studio] Schema load failed: %s", tostring(res.error))
+      core.warn("[SQL Studio] Schema load failed: %s", tostring(res.error))
     end
     core.redraw = true
   end)
@@ -1760,9 +2327,19 @@ command.add(nil, {
   ["sql-studio:toggle"] = function()
     local node = ensure_sidebar_attached()
     sidebar_view.visible = not sidebar_view.visible
-    if sidebar_view.visible and node then
-      node:set_active_view(sidebar_view)
-      core.set_active_view(sidebar_view)
+    if sidebar_view.visible then
+      if node then
+        node:set_active_view(sidebar_view)
+        core.set_active_view(sidebar_view)
+      end
+      -- Auto-connect built-in Practice Sandbox when opening SQL Studio with nothing connected
+      if next(store.connected) == nil then
+        local prac = ensure_practice_connection()
+        if prac then
+          store.active_conn_id = prac.id
+          command.perform("sql-studio:connect-active")
+        end
+      end
     end
     core.redraw = true
   end,
@@ -1797,22 +2374,44 @@ command.add(nil, {
     local cid = store.active_conn_id
     local c = cid and find_conn(cid)
     if not c then core.warn("[SQL Studio] No connection selected."); return end
-    send_req({ action = "connect", conn_id = cid, config = c }, function(res)
-      if not res.ok then
-        core.error("[SQL Studio] Connect failed: %s", tostring(res.error))
-        return
-      end
-      store.connected[cid] = {
-        engine = res.engine, version = res.version, latency_ms = res.latency_ms,
-        in_tx = false, auto_commit = res.auto_commit,
-      }
-      core.log("[SQL Studio] Connected to %s (%s, %.1f ms)", c.name or cid, res.version, res.latency_ms or 0)
-      if config.plugins.sql_studio.auto_commit == false then
-        send_req({ action = "set_autocommit", conn_id = cid, enabled = false })
-        store.connected[cid].auto_commit = false
-      end
-      load_schema(cid)
-    end)
+    local function do_connect()
+      send_req({ action = "connect", conn_id = cid, config = c }, function(res)
+        if not res.ok then
+          core.warn("[SQL Studio] Connect failed: %s", tostring(res.error))
+          return
+        end
+        store.connected[cid] = {
+          engine = res.engine, version = res.version, latency_ms = res.latency_ms,
+          in_tx = false, auto_commit = res.auto_commit,
+        }
+        core.log("[SQL Studio] Connected to %s (%s, %.1f ms)", c.name or cid, res.version, res.latency_ms or 0)
+        if config.plugins.sql_studio.auto_commit == false then
+          send_req({ action = "set_autocommit", conn_id = cid, enabled = false })
+          store.connected[cid].auto_commit = false
+        end
+        load_schema(cid)
+      end)
+    end
+    local eng = (c.engine or "sqlite"):lower()
+    local meta = PRACTICE_ENGINES[eng]
+    if c.is_practice and meta and meta.kind == "container" then
+      core.log("[SQL Studio] Ensuring %s sandbox container is running on port %d...", meta.label, meta.port)
+      send_req({ action = "start_sandbox_container", engine = eng }, function(sr)
+        if not sr.ok then
+          core.warn("[SQL Studio] %s sandbox unavailable: %s", meta.label, tostring(sr.error))
+          return
+        end
+        send_req({ action = "seed_sandbox", engine = eng, config = c, reset = false }, function(seed_r)
+          if not seed_r.ok then
+            core.warn("[SQL Studio] %s sandbox seed failed: %s", meta.label, tostring(seed_r.error))
+            return
+          end
+          do_connect()
+        end)
+      end)
+    else
+      do_connect()
+    end
   end,
 
   ["sql-studio:refresh-schema"] = function()
@@ -1838,7 +2437,7 @@ command.add(nil, {
         er_view:set_graph(cid, res.graph)
         open_or_focus_view(er_view)
       else
-        core.error("[SQL Studio] ER Diagram failed: %s", tostring(res.error))
+        core.warn("[SQL Studio] ER Diagram failed: %s", tostring(res.error))
       end
     end)
   end,
@@ -1867,7 +2466,15 @@ command.add(nil, {
     for _, t in ipairs(sc.tables or {}) do
       if t.name == store.selected_table then
         local doc = Doc()
+        doc._sql_studio_scratchpad = true
+        doc._sql_studio_tab_title = "DDL: " .. tostring(t.name)
+        local ok_syn, syn = pcall(require, "core.syntax")
+        if ok_syn and syn and syn.get then
+          local s = syn.get("query.sql")
+          if s then doc.syntax = s end
+        end
         doc:insert(1, 1, (t.ddl and t.ddl ~= "") and t.ddl or ("-- DDL unavailable for " .. t.name))
+        doc:clean()
         core.root_view:open_doc(doc)
         return
       end
@@ -1876,9 +2483,164 @@ command.add(nil, {
 
   ["sql-studio:new-scratchpad"] = function()
     local doc = core.open_doc()
-    doc.lines = { "-- SQL Studio Scratchpad (Ctrl+Enter to execute)\n", "SELECT 1;\n" }
+    doc._sql_studio_scratchpad = true
+    doc._sql_studio_tab_title = "SQL Scratchpad"
+    local ok_syn, syn = pcall(require, "core.syntax")
+    if ok_syn and syn and syn.get then
+      local s = syn.get("query.sql")
+      if s then doc.syntax = s end
+    end
+    doc.lines = { "-- SQL Studio Scratchpad (Click 'Run' button in top-right corner)\n", "SELECT 1;\n" }
+    doc:clean()
     doc:set_selection(2, 1, 2, 1)
     core.root_view:open_doc(doc)
+  end,
+
+  ["sql-studio:practice-scratchpad"] = function()
+    local prac = ensure_practice_connection()
+    local eng = (prac and prac.engine) or config.plugins.sql_studio.practice_engine or "sqlite"
+    if prac then
+      store.active_conn_id = prac.id
+      if not store.connected[prac.id] then
+        command.perform("sql-studio:connect-active")
+      end
+    end
+    local doc = core.open_doc()
+    doc._sql_studio_scratchpad = true
+    doc._sql_studio_tab_title = "Practice SQL (" .. eng:upper() .. ")"
+    local ok_syn, syn = pcall(require, "core.syntax")
+    if ok_syn and syn and syn.get then
+      local s = syn.get("query.sql")
+      if s then doc.syntax = s end
+    end
+    doc.lines = {}
+    for l in (get_practice_exercises(eng) .. "\n"):gmatch("(.-)\n") do
+      doc.lines[#doc.lines + 1] = l .. "\n"
+    end
+    doc:clean()
+    doc:set_selection(11, 1, 11, 1)
+    core.root_view:open_doc(doc)
+  end,
+
+  ["sql-studio:switch-sandbox-engine"] = function()
+    local choices = { "sqlite", "duckdb", "postgres", "mysql", "mssql" }
+    local labels = {}
+    for _, e in ipairs(choices) do
+      local m = PRACTICE_ENGINES[e]
+      labels[#labels + 1] = string.format("%s — %s (%s)", e, m.label, m.kind == "embedded" and "embedded, instant" or ("Podman/Docker :" .. tostring(m.port)))
+    end
+    core.command_view:enter("Switch Practice Sandbox Engine", {
+      suggest = function(text) return common.fuzzy_match(labels, text) end,
+      submit = function(pick)
+        local eng = (pick or ""):match("^(%a+)")
+        if not eng or not PRACTICE_ENGINES[eng] then return end
+        local meta = PRACTICE_ENGINES[eng]
+        config.plugins.sql_studio.practice_engine = eng
+        local entry = build_practice_entry(eng)
+        -- Update stored connection entry cleanly
+        local replaced = false
+        for i, c in ipairs(store.connections) do
+          if c.id == PRACTICE_ID or c.is_practice then
+            store.connections[i] = entry; replaced = true; break
+          end
+        end
+        if not replaced then table.insert(store.connections, 1, entry) end
+        save_connections()
+        store.active_conn_id = PRACTICE_ID
+        send_req({ action = "disconnect", conn_id = PRACTICE_ID }, function()
+          store.connected[PRACTICE_ID] = nil
+          store.schemas[PRACTICE_ID] = nil
+          if meta.kind == "container" then
+            core.log("[SQL Studio] Starting %s sandbox container on port %d...", meta.label, meta.port)
+            send_req({ action = "start_sandbox_container", engine = eng }, function(sr)
+              if not sr.ok then
+                core.warn("[SQL Studio] %s sandbox unavailable: %s", meta.label, tostring(sr.error))
+                return
+              end
+              send_req({ action = "seed_sandbox", engine = eng, config = entry, reset = false }, function(seed_r)
+                if not seed_r.ok then
+                  core.warn("[SQL Studio] %s seed failed: %s", meta.label, tostring(seed_r.error))
+                  return
+                end
+                command.perform("sql-studio:connect-active")
+              end)
+            end)
+          else
+            send_req({ action = "seed_sandbox", engine = eng, config = entry, reset = false }, function(seed_r)
+              if not seed_r.ok then
+                core.warn("[SQL Studio] %s sandbox unavailable: %s", meta.label, tostring(seed_r.error))
+                return
+              end
+              command.perform("sql-studio:connect-active")
+            end)
+          end
+        end)
+      end
+    })
+  end,
+
+  ["sql-studio:sandbox-status"] = function()
+    send_req({ action = "sandbox_status" }, function(res)
+      if not res.ok then core.warn("[SQL Studio] Status failed: %s", tostring(res.error)); return end
+      local rt = res.runtime or {}
+      local lines = {
+        { text = "Container Runtime: " .. (rt.tool and (rt.tool .. (rt.running and " (running)" or " (stopped)")) or "not installed"), color = rt.running and palette().good or palette().warn },
+      }
+      if rt.hint then lines[#lines + 1] = { text = "Tip: " .. rt.hint, color = palette().dim } end
+      lines[#lines + 1] = ""
+      for _, e in ipairs({ "sqlite", "duckdb", "postgres", "mysql", "mssql" }) do
+        local info = res.engines and res.engines[e]
+        if info then
+          local drv = info.driver_installed and "driver OK" or ("pip install " .. tostring(info.pip))
+          local extra = (info.kind == "embedded") and (info.exists and "ready" or "auto-creates") or ("port " .. tostring(info.port) .. " (" .. (info.listening and "listening" or tostring(info.container_state)) .. ")")
+          lines[#lines + 1] = { text = string.format("%-9s %-18s [%s] %s", e, info.label, drv, extra), color = info.driver_installed and palette().txt or palette().warn }
+        end
+      end
+      explain_view:set_items(lines, {}, {})
+      open_or_focus_view(explain_view)
+    end)
+  end,
+
+  ["sql-studio:stop-sandbox-container"] = function()
+    send_req({ action = "stop_sandbox_container" }, function(res)
+      if not res.ok then core.warn("[SQL Studio] Stop failed: %s", tostring(res.error)); return end
+      local stopped = res.stopped or {}
+      if #stopped > 0 then
+        core.log("[SQL Studio] Stopped sandbox container(s): %s", table.concat(stopped, ", "))
+      else
+        core.log("[SQL Studio] No running sandbox containers found.")
+      end
+    end)
+  end,
+
+  ["sql-studio:reset-practice-db"] = function()
+    local prac = ensure_practice_connection()
+    local eng = (prac and prac.engine) or config.plugins.sql_studio.practice_engine or "sqlite"
+    show_nag(
+      "Reset Practice Sandbox (" .. eng:upper() .. ")",
+      "Reset the " .. eng:upper() .. " Practice Sandbox back to fresh sample tables and data? Your practice edits in this sandbox will be replaced.",
+      {
+        { text = "Reset", default_yes = false },
+        { text = "Cancel", default_no = true },
+      },
+      function(item)
+        if not item or item.text ~= "Reset" then return end
+        send_req({ action = "disconnect", conn_id = PRACTICE_ID }, function()
+          store.connected[PRACTICE_ID] = nil
+          store.schemas[PRACTICE_ID] = nil
+          send_req({ action = "seed_sandbox", engine = eng, config = prac or build_practice_entry(eng), reset = true }, function(res)
+            if not res.ok then
+              core.warn("[SQL Studio] Practice reset failed: %s", tostring(res.error))
+              return
+            end
+            ensure_practice_connection()
+            store.active_conn_id = PRACTICE_ID
+            core.log("[SQL Studio] %s Practice Sandbox reset (%s tables, %s rows).", eng:upper(), tostring(res.tables or "?"), tostring(res.rows or "?"))
+            command.perform("sql-studio:connect-active")
+          end)
+        end)
+      end
+    )
   end,
 
   ["sql-studio:run-query"] = function()
@@ -1909,8 +2671,13 @@ command.add(nil, {
     local cid = store.active_conn_id
     if not cid or not store.connected[cid] then core.warn("[SQL Studio] Connect first."); return end
     local sql = get_active_sql_text()
+    local stripped = (sql or ""):gsub("%-%-[^\n]*", ""):gsub("/%*.-%*/", ""):gsub("%s+", "")
+    if stripped == "" then
+      core.warn("[SQL Studio] Select or enter a SQL query to explain first.")
+      return
+    end
     send_req({ action = "explain", conn_id = cid, sql = sql }, function(res)
-      if not res.ok then core.error("[SQL Studio] Explain failed: %s", tostring(res.error)); return end
+      if not res.ok then core.warn("[SQL Studio] Explain failed: %s", tostring(res.error)); return end
       local lines = { { text = "Query Plan (" .. tostring(res.elapsed_ms or 0) .. " ms):", color = palette().acc }, "" }
       for _, w in ipairs(res.warnings or {}) do
         lines[#lines + 1] = { text = "⚠ " .. w, color = palette().warn }
@@ -1949,7 +2716,7 @@ command.add(nil, {
 
   ["sql-studio:open-indexeddb"] = function()
     send_req({ action = "indexeddb_discover" }, function(res)
-      if not res.ok then core.error("[SQL Studio] IndexedDB scan failed: %s", tostring(res.error)); return end
+      if not res.ok then core.warn("[SQL Studio] IndexedDB scan failed: %s", tostring(res.error)); return end
       local lines, data = {}, {}
       for _, st in ipairs(res.stores or {}) do
         local mode = st.readable_offline and "SQLite (clickable)" or "LevelDB (CDP live)"
@@ -1974,7 +2741,7 @@ command.add(nil, {
       return
     end
     send_req({ action = "diff_schemas", conn_id_1 = active[1], conn_id_2 = active[2] }, function(res)
-      if not res.ok then core.error("[SQL Studio] Diff failed: %s", tostring(res.error)); return end
+      if not res.ok then core.warn("[SQL Studio] Diff failed: %s", tostring(res.error)); return end
       local lines = {
         { text = "Added tables: " .. table.concat(res.added_tables or {}, ", "), color = palette().good },
         { text = "Removed tables: " .. table.concat(res.removed_tables or {}, ", "), color = palette().err },
@@ -1996,6 +2763,170 @@ keymap.add {
   ["ctrl+enter"] = "sql-studio:run-query",
 }
 
+-- ============================================================================
+-- Floating Editor Action Bar for SQL Files & Scratchpads (▶ Run | Plan | Fmt)
+-- ============================================================================
+
+local function is_sql_doc(doc)
+  if not doc then return false end
+  if doc._sql_studio_scratchpad then return true end
+  local fn = (doc.filename or ""):lower()
+  if fn:match("%.sql$") then return true end
+  local syn_name = (doc.syntax and doc.syntax.name or ""):lower()
+  if syn_name:find("sql", 1, true) then return true end
+  return false
+end
+
+local function compute_sql_toolbar_layout(dv)
+  local P = palette()
+  local pad = math.floor(8 * SCALE)
+  local gap = math.floor(5 * SCALE)
+  local bh = math.floor(style.font:get_height() + 8 * SCALE)
+  local bar_pad = math.floor(5 * SCALE)
+
+  local conn = store.active_conn_id and find_conn(store.active_conn_id)
+  local is_on = store.active_conn_id and store.connected[store.active_conn_id] ~= nil
+  local db_label = conn and ((is_on and "● " or "○ ") .. (conn.name or conn.id)) or "No DB"
+
+  local run_label = dv.doc:has_selection() and "▶ Run Selection" or "▶ Run"
+  local specs = {
+    { id = "run",  label = run_label, fg = P.good, bg = col_alpha(P.good, 34), cmd = "sql-studio:run-query" },
+    { id = "plan", label = "Plan",    fg = P.txt,  bg = P.bg2,                 cmd = "sql-studio:explain-query" },
+    { id = "fmt",  label = "Fmt",     fg = P.txt,  bg = P.bg2,                 cmd = "sql-studio:format-sql" },
+  }
+
+  local db_w = math.floor(style.font:get_width(db_label) + 12 * SCALE)
+  local total_w = bar_pad * 2 + db_w + gap
+  for i, s in ipairs(specs) do
+    s.w = math.floor(style.font:get_width(s.label) + pad * 2)
+    total_w = total_w + s.w + (i < #specs and gap or 0)
+  end
+
+  local bar_h = bh + bar_pad * 2
+  local x0 = dv.position.x + dv.size.x - total_w - math.floor(18 * SCALE)
+  local y0 = dv.position.y + math.floor(10 * SCALE)
+  if x0 < dv.position.x + math.floor(48 * SCALE) then
+    x0 = dv.position.x + math.floor(48 * SCALE)
+  end
+
+  local cx = x0 + bar_pad
+  local by = y0 + bar_pad
+  local btns = {}
+  for _, s in ipairs(specs) do
+    btns[#btns + 1] = {
+      id = s.id, label = s.label, cmd = s.cmd, fg = s.fg, bg = s.bg,
+      x = cx, y = by, w = s.w, h = bh,
+    }
+    cx = cx + s.w + gap
+  end
+
+  return {
+    x = x0, y = y0, w = total_w, h = bar_h,
+    db_label = db_label, db_x = cx + math.floor(4 * SCALE), db_y = by, db_w = db_w, db_h = bh,
+    db_color = is_on and P.acc or P.dim,
+    btns = btns,
+  }
+end
+
+local orig_docview_draw = DocView.draw
+function DocView:draw(...)
+  orig_docview_draw(self, ...)
+  if not is_sql_doc(self.doc) or self.size.x < 180 * SCALE or self.size.y < 80 * SCALE then
+    self._sql_toolbar = nil
+    return
+  end
+  local P = palette()
+  local lay = compute_sql_toolbar_layout(self)
+  self._sql_toolbar = lay
+
+  core.push_clip_rect(self.position.x, self.position.y, self.size.x, self.size.y)
+  renderer.draw_rect(lay.x, lay.y, lay.w, lay.h, col_alpha(P.bg3, 240))
+  renderer.draw_rect(lay.x, lay.y, lay.w, 1, P.div)
+  renderer.draw_rect(lay.x, lay.y + lay.h - 1, lay.w, 1, P.div)
+  renderer.draw_rect(lay.x, lay.y, 1, lay.h, P.div)
+  renderer.draw_rect(lay.x + lay.w - 1, lay.y, 1, lay.h, P.div)
+
+  local hov = self._sql_toolbar_hover
+  for _, b in ipairs(lay.btns) do
+    local bg = (hov == b.id) and col_alpha(P.acc, 65) or b.bg
+    renderer.draw_rect(b.x, b.y, b.w, b.h, bg)
+    renderer.draw_rect(b.x, b.y, b.w, 1, P.div)
+    renderer.draw_rect(b.x, b.y + b.h - 1, b.w, 1, P.div)
+    common.draw_text(style.font, b.fg, b.label, "center", b.x, b.y, b.w, b.h)
+  end
+  common.draw_text(style.font, lay.db_color, lay.db_label, "left", lay.db_x, lay.db_y, lay.db_w, lay.db_h)
+  core.pop_clip_rect()
+end
+
+local orig_docview_mouse_moved = DocView.on_mouse_moved
+function DocView:on_mouse_moved(x, y, dx, dy)
+  local lay = self._sql_toolbar
+  if lay and is_sql_doc(self.doc) then
+    local hov = nil
+    for _, b in ipairs(lay.btns) do
+      if pt_in(b, x, y) then hov = b.id; break end
+    end
+    if hov ~= self._sql_toolbar_hover then
+      self._sql_toolbar_hover = hov
+      core.redraw = true
+    end
+    if hov then
+      self.cursor = "arrow"
+      return
+    end
+  elseif self._sql_toolbar_hover then
+    self._sql_toolbar_hover = nil
+  end
+  return orig_docview_mouse_moved(self, x, y, dx, dy)
+end
+
+local orig_docview_mouse_pressed = DocView.on_mouse_pressed
+function DocView:on_mouse_pressed(button, x, y, clicks)
+  local lay = self._sql_toolbar
+  if button == "left" and lay and is_sql_doc(self.doc) and pt_in(lay, x, y) then
+    for _, b in ipairs(lay.btns) do
+      if pt_in(b, x, y) then
+        core.set_active_view(self)
+        command.perform(b.cmd)
+        return true
+      end
+    end
+    return true
+  end
+  return orig_docview_mouse_pressed(self, button, x, y, clicks)
+end
+
+-- Keep in-memory SQL scratchpads / practice / DDL tabs clean (no save prompt & no Ctrl+S crash)
+local orig_doc_get_name = Doc.get_name
+function Doc:get_name()
+  if not self.filename and self._sql_studio_tab_title then
+    return self._sql_studio_tab_title
+  end
+  return orig_doc_get_name(self)
+end
+
+local orig_doc_is_dirty = Doc.is_dirty
+function Doc:is_dirty()
+  if self._sql_studio_scratchpad and not self.filename then
+    return false
+  end
+  return orig_doc_is_dirty(self)
+end
+
+local orig_doc_save = Doc.save
+function Doc:save(filename, abs_filename)
+  if self._sql_studio_scratchpad and not filename and not self.filename then
+    core.log("[SQL Studio] Scratchpad is in-memory — click '▶ Run' to execute (use Save As to export a .sql file).")
+    return
+  end
+  local res = orig_doc_save(self, filename, abs_filename)
+  if filename and self.filename then
+    self._sql_studio_scratchpad = nil
+    self._sql_studio_tab_title = nil
+  end
+  return res
+end
+
 -- Clean bridge shutdown on exit
 local orig_quit = core.quit
 function core.quit(force)
@@ -2010,4 +2941,11 @@ return {
   store = store,
   bridge = bridge,
   execute_sql = execute_sql,
+  ensure_practice_connection = ensure_practice_connection,
+  build_practice_entry = build_practice_entry,
+  get_practice_exercises = get_practice_exercises,
+  is_sql_doc = is_sql_doc,
+  PRACTICE_ENGINES = PRACTICE_ENGINES,
+  PRACTICE_ID = PRACTICE_ID,
+  PRACTICE_DB = PRACTICE_DB,
 }

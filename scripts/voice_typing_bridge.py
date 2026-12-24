@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
 """
-scripts/voice_typing_bridge.py ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â High-Fidelity Real-Time Voice Typing & Auto-Submit Engine
+scripts/voice_typing_bridge.py - High-Fidelity Real-Time Voice Typing & Auto-Submit Engine
 Captures microphone audio with circular pre-roll buffering, dynamic noise-floor tracking,
-software AGC normalization, and low-latency speech recognition via Groq Whisper large-v3.
+software AGC normalization, and low-latency speech recognition via Groq Whisper large-v3-turbo.
 
 Key Features:
-- 400ms circular pre-roll buffer to prevent clipped word onsets / initial consonants.
+- 800ms circular pre-roll buffer with full speech-onset preservation (no clipped consonants).
 - Dynamic noise floor tracking with debounced VAD (Voice Activity Detection).
+- Native sample-rate fallback with automatic resampling to 16 kHz mono PCM16.
 - Software Automatic Gain Control (AGC) peak normalization for faint laptop/desktop mics.
-- Groq whisper-large-v3 flagship model (0.25s - 0.45s inference) with persistent HTTP connection pool.
-- No Whisper priming prompt, so quiet clips are not filled in with a canned sentence.
-- Snappy adaptive silence timeout (0.8s for substantive speech) cutting latency in half.
-- Live interim streaming (~0.9s intervals) for real-time dictation feedback.
-- Stdin command loop. Lite XL writes several commands in one pipe write; a
-  PeekNamedPipe check must not be mixed with buffered readline(), or every
-  command after the first stays stuck in the stdio buffer and LISTEN never runs.
+- Groq whisper-large-v3-turbo with persistent HTTP connection pool & local fallback.
+- Hallucination & punctuation-only filtering preserving short real answers ("yes"/"no"/"ok").
+- Blocking stdin command loop (avoids Windows PeekNamedPipe + buffered readline stalls).
 """
 
 import os
@@ -23,6 +20,7 @@ import json
 import time
 import io
 import wave
+import base64
 import queue
 import threading
 import argparse
@@ -73,22 +71,78 @@ def load_keys():
                 keys = json.load(f)
         except Exception:
             keys = {}
-    # Fallback to env
-    for k in ["groq", "gemini"]:
+    # Normalize string/dict values and fallback to env
+    norm = {}
+    for k, v in (keys.items() if isinstance(keys, dict) else []):
+        if isinstance(v, str):
+            norm[k] = v.strip()
+        elif isinstance(v, dict):
+            norm[k] = str(v.get("api_key") or v.get("key") or "").strip()
+    keys = norm
+    for k in ["groq", "gemini", "cloudflare"]:
         if not keys.get(k):
-            env_val = os.environ.get(f"{k.upper()}_API_KEY") or os.environ.get("GOOGLE_API_KEY" if k == "gemini" else "")
-            if env_val:
-                keys[k] = env_val
+            if k == "cloudflare":
+                combined = os.environ.get("CLOUDFLARE_WORKERS_AI_KEY", "").strip()
+                if combined:
+                    keys["cloudflare"] = combined
+                else:
+                    cf_acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+                    cf_tok = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+                    if cf_acct and cf_tok:
+                        keys["cloudflare"] = f"{cf_acct}|{cf_tok}"
+            else:
+                env_val = os.environ.get(f"{k.upper()}_API_KEY") or os.environ.get("GOOGLE_API_KEY" if k == "gemini" else "")
+                if env_val:
+                    keys[k] = env_val.strip()
     return keys
 
-# ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ Voice Capture Engine ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬
+
+def _parse_cloudflare_key(raw: str) -> Tuple[str, str]:
+    """Parses Cloudflare Workers AI credentials stored as 'ACCOUNT_ID|API_TOKEN'."""
+    val = str(raw or "").strip()
+    if "|" not in val:
+        return "", ""
+    acct_id, token = val.split("|", 1)
+    return acct_id.strip(), token.strip()
+
+# -- Voice Capture Engine ------------------------------------------------------
+# Strong Whisper silence hallucinations (reject regardless of reported logprob)
+HALLUCINATION_PHRASES = {
+    "thanks for watching", "thank you for watching", "subscribe",
+    "subtitles", "subtitles by", "amara.org", "music", "applause",
+    "foreign", "thank you very much for watching", "please subscribe",
+    "like and subscribe",
+}
+# Short conversational phrases that may be real answers ("yes", "no", "ok") or
+# brief silence hallucinations; only drop when BOTH short (<1.0s) and uncertain.
 NOISE_PHRASES = {
-    "you", "thank you", "thanks", "thanks for watching", "thank you for watching",
-    "thank you very much", "subscribe", "subtitles", "subtitles by", "bye",
+    "you", "thank you", "thanks", "thank you very much", "bye",
     "bye bye", "goodbye", "okay", "ok", "um", "uh", "hmm", "hm", "ah", "oh",
     "so", "yeah", "yes", "no", "am", "the", "a", "i", "...", "please",
-    "sorry", "i'm sorry", "music", "applause", "foreign", "amara.org",
+    "sorry", "i'm sorry",
 }
+
+
+def _has_alnum(text: str) -> bool:
+    return any(ch.isalnum() for ch in (text or ""))
+
+
+def _resample_pcm16_mono(raw_bytes: bytes, src_rate: int, dst_rate: int = 16000) -> bytes:
+    """Lightweight linear resampling from native device sample rate to 16 kHz mono PCM16."""
+    if src_rate == dst_rate or not raw_bytes:
+        return raw_bytes
+    try:
+        import numpy as np
+        src = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
+        if src.size == 0:
+            return raw_bytes
+        dst_len = max(1, int(round(src.size * (dst_rate / float(src_rate)))))
+        x_src = np.linspace(0.0, 1.0, src.size, endpoint=False)
+        x_dst = np.linspace(0.0, 1.0, dst_len, endpoint=False)
+        dst = np.interp(x_dst, x_src, src)
+        return np.clip(dst, -32768, 32767).astype(np.int16).tobytes()
+    except Exception:
+        return raw_bytes
 
 
 def _build_multipart_wav(wav_bytes: bytes, fields: Dict[str, str]):
@@ -137,6 +191,7 @@ class VoiceEngine:
         self.sample_rate = 16000
         self.channels = 1
         self.keys = load_keys()
+        self._cf_account_id, self._cf_token = _parse_cloudflare_key(self.keys.get("cloudflare", ""))
         self.active_backend = self._resolve_backend()
 
         # Reusable HTTP/GenAI clients initialized asynchronously so mic opens without waiting ~1.4s
@@ -153,13 +208,16 @@ class VoiceEngine:
         # Cloud APIs may be rate-limited, but local Whisper benefits from
         # rolling partials because audio capture is already continuous.
         self.interim_enabled = (self.active_backend == "local")
-        log_diagnostic("engine_init", backend_choice=self.backend_choice, active_backend=self.active_backend, daemon=self.daemon, auto_submit=self.auto_submit, silence_sec=self.silence_sec, has_groq_key=bool(self.keys.get("groq")), has_gemini_key=bool(self.keys.get("gemini")))
+        log_diagnostic("engine_init", backend_choice=self.backend_choice, active_backend=self.active_backend, daemon=self.daemon, auto_submit=self.auto_submit, silence_sec=self.silence_sec, has_cloudflare=bool(self._cf_account_id and self._cf_token), has_groq_key=bool(self.keys.get("groq")), has_gemini_key=bool(self.keys.get("gemini")))
         self._init_clients_fast_check()
 
     def _resolve_backend(self) -> str:
+        has_cf = bool(self._cf_account_id and self._cf_token)
+        if self.backend_choice == "cloudflare" or (self.backend_choice == "auto" and has_cf):
+            return "cloudflare"
         if self.backend_choice == "groq" or (self.backend_choice == "auto" and self.keys.get("groq")):
             return "groq"
-        elif self.backend_choice == "gemini" or (self.backend_choice == "auto" and self.keys.get("gemini")):
+        elif self.backend_choice == "gemini":
             return "gemini"
         elif self.backend_choice == "local":
             return "local"
@@ -177,7 +235,13 @@ class VoiceEngine:
         return "stt", False, f"{self.active_backend.capitalize()} transcription error: {msg[:180]}"
 
     def _init_clients_fast_check(self):
-        if self.active_backend == "groq":
+        if self.active_backend == "cloudflare":
+            if not (self._cf_account_id and self._cf_token):
+                self._init_error = ("missing_key", "Cloudflare Workers AI credentials missing/invalid. Set 'ACCOUNT_ID|API_TOKEN' under Cloudflare (STT) in /api.")
+                self._client_ready_evt.set()
+                return
+            threading.Thread(target=self._warm_http_client, daemon=True).start()
+        elif self.active_backend == "groq":
             if not self.keys.get("groq"):
                 self._init_error = ("missing_key", "Groq API key not configured for Voice STT. Set it in /api.")
                 self._client_ready_evt.set()
@@ -196,7 +260,7 @@ class VoiceEngine:
         else:
             self._init_error = (
                 "missing_key",
-                "Speech-to-text requires a Groq or Gemini API key. Configure one via /api in the AI Sidebar.",
+                "Speech-to-text requires Cloudflare Workers AI or Groq credentials. Configure one via /api in the AI Sidebar.",
             )
             self._client_ready_evt.set()
 
@@ -336,16 +400,61 @@ class VoiceEngine:
                 uncertain = True
 
         cleaned = raw_text.strip(" \t\r\n\"'")
+        if not _has_alnum(cleaned):
+            return "", True
         if cleaned.endswith("...") and len(cleaned) <= 12:
             return "", True
         norm_cmp = cleaned.rstrip(".!?,;:").lower()
-        # Only reject noise phrases when BOTH tiny AND low-confidence - short
+        if norm_cmp in HALLUCINATION_PHRASES:
+            return "", True
+        # Only reject short conversational phrases when BOTH tiny AND low-confidence -
         # answers like "yes"/"no"/"okay" are legitimate in interviews/dictation.
         if norm_cmp in NOISE_PHRASES and duration_sec < 1.0 and uncertain:
             return "", True
         if len(cleaned) < 2:
             return "", True
         return cleaned, uncertain
+
+    def _post_cloudflare_whisper(self, wav_bytes: bytes) -> dict:
+        self._client_ready_evt.wait(timeout=3.0)
+        started = time.monotonic()
+        log_diagnostic("transcription_request", backend="cloudflare", bytes=len(wav_bytes))
+        url = f"https://api.cloudflare.com/client/v4/accounts/{self._cf_account_id}/ai/run/@cf/openai/whisper-large-v3-turbo"
+        headers = {
+            "Authorization": f"Bearer {self._cf_token}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "audio": base64.b64encode(wav_bytes).decode("ascii"),
+            "language": "en",
+        }
+        raw_body = None
+        if self._http_client is not None and not self._httpx_unavailable:
+            resp = self._http_client.post(url, headers=headers, json=payload)
+            log_diagnostic("transcription_response", backend="cloudflare", status=resp.status_code, elapsed_ms=round((time.monotonic() - started) * 1000))
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:180]}")
+            raw_body = resp.json()
+        else:
+            import urllib.request
+            import urllib.error
+            data_bytes = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(url, data=data_bytes, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=15.0) as r:
+                    body_txt = r.read().decode("utf-8", errors="replace")
+                    log_diagnostic("transcription_response", backend="cloudflare", transport="urllib", status=getattr(r, "status", 200), elapsed_ms=round((time.monotonic() - started) * 1000))
+                    raw_body = json.loads(body_txt)
+            except urllib.error.HTTPError as he:
+                err_body = he.read().decode("utf-8", errors="replace")
+                log_diagnostic("transcription_response", backend="cloudflare", transport="urllib", status=he.code, elapsed_ms=round((time.monotonic() - started) * 1000))
+                raise RuntimeError(f"HTTP {he.code}: {err_body[:180]}")
+
+        if not isinstance(raw_body, dict) or raw_body.get("success") is False:
+            errs = raw_body.get("errors") if isinstance(raw_body, dict) else None
+            raise RuntimeError(f"Cloudflare AI error: {str(errs or raw_body)[:180]}")
+        res = raw_body.get("result")
+        return res if isinstance(res, dict) else {"text": str(res or "")}
 
     def _post_groq_whisper(self, wav_bytes: bytes) -> dict:
         self._client_ready_evt.wait(timeout=3.0)
@@ -380,9 +489,12 @@ class VoiceEngine:
         req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=15.0) as r:
-                return json.loads(r.read().decode("utf-8", errors="replace"))
+                body_txt = r.read().decode("utf-8", errors="replace")
+                log_diagnostic("transcription_response", backend="groq", transport="urllib", status=getattr(r, "status", 200), elapsed_ms=round((time.monotonic() - started) * 1000))
+                return json.loads(body_txt)
         except urllib.error.HTTPError as he:
             err_body = he.read().decode("utf-8", errors="replace")
+            log_diagnostic("transcription_response", backend="groq", transport="urllib", status=he.code, elapsed_ms=round((time.monotonic() - started) * 1000))
             raise RuntimeError(f"HTTP {he.code}: {err_body[:180]}")
 
     def transcribe_audio_chunk(self, audio_bytes: bytes, is_interim: bool = False) -> Tuple[str, bool]:
@@ -393,7 +505,39 @@ class VoiceEngine:
         duration_sec = len(audio_bytes) / float(self.sample_rate * 2)
         proc_bytes = self._normalize_audio(audio_bytes)
 
-        # Backend 1: Groq Whisper large-v3 via persistent HTTP multipart connection
+        # Backend 0: Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo, ~3.5 hrs/day free, 720 RPM)
+        if self.active_backend == "cloudflare":
+            try:
+                wav_buffer = io.BytesIO()
+                with wave.open(wav_buffer, 'wb') as wf:
+                    wf.setnchannels(self.channels)
+                    wf.setsampwidth(2)
+                    wf.setframerate(self.sample_rate)
+                    wf.writeframes(proc_bytes)
+                data = self._post_cloudflare_whisper(wav_buffer.getvalue())
+                return self._parse_whisper_verbose(data, duration_sec)
+            except Exception as e:
+                log_diagnostic("transcription_error", backend="cloudflare", error_type=type(e).__name__, message=str(e)[:240])
+                code, fatal, msg = self._classify_stt_error(e)
+                now = time.time()
+                if fatal or not is_interim or (now - self._last_err_emit >= 4.0):
+                    self._last_err_emit = now
+                    log_event("error", code=code, message=msg, fatal=fatal)
+                # Auto-fallback: Cloudflare daily quota/network/auth failure -> Groq
+                if self.keys.get("groq"):
+                    self.active_backend = "groq"
+                    self._init_error = None
+                    log_event("status", state="stt_fallback", backend="groq")
+                elif fatal:
+                    self.shutdown()
+                    return "", True
+                else:
+                    log_event("status", state="listening")
+                    return "", True
+                if self.active_backend != "groq":
+                    return "", True
+
+        # Backend 1: Groq Whisper large-v3-turbo via persistent HTTP multipart connection
         if self.active_backend == "groq":
             try:
                 wav_buffer = io.BytesIO()
@@ -411,27 +555,21 @@ class VoiceEngine:
                 if fatal or not is_interim or (now - self._last_err_emit >= 4.0):
                     self._last_err_emit = now
                     log_event("error", code=code, message=msg, fatal=fatal)
-                # Auto-fallback: Groq quota/network failure -> Gemini, then local
-                # faster-whisper (zero cost) instead of dying. Auth stays fatal.
+                # Auto-fallback: Groq quota/network failure -> already-loaded local model (if any).
                 if code in ("quota", "network", "stt") and not fatal:
-                    if self.keys.get("gemini"):
-                        if self.gemini_client is None:
-                            self._warm_gemini_client()
-                        if self.gemini_client is not None:
-                            self.active_backend = "gemini"
-                            self._client_ready_evt.set()
-                            log_event("status", state="stt_fallback", backend="gemini")
-                    elif self.local_model is not None or True:
+                    if self.local_model is not None:
                         self.active_backend = "local"
-                        self._warm_local_model()
                         self._client_ready_evt.set()
                         log_event("status", state="stt_fallback", backend="local")
+                    else:
+                        # Avoid blocking/freezing the audio loop with a surprise CPU model load
+                        # during a transient Groq hiccup; report error and stay alive for retry.
+                        log_event("status", state="listening")
+                        return "", True
                 if fatal:
                     self.shutdown()
                     return "", True
-                if self.active_backend == "gemini":
-                    pass  # fall through to gemini branch below
-                elif self.active_backend == "local":
+                if self.active_backend == "local":
                     pass  # fall through to local branch below
                 else:
                     return "", True
@@ -463,7 +601,11 @@ class VoiceEngine:
                 )
                 text = resp.text.strip() if resp and resp.text else ""
                 cleaned = text.strip(" \t\r\n\"'")
+                if not _has_alnum(cleaned):
+                    return "", True
                 norm_cmp = cleaned.rstrip(".!?,;:").lower()
+                if norm_cmp in HALLUCINATION_PHRASES:
+                    return "", True
                 if norm_cmp in NOISE_PHRASES and duration_sec < 1.8:
                     return "", True
                 return cleaned, (len(cleaned) < 2)
@@ -517,7 +659,9 @@ class VoiceEngine:
                     condition_on_previous_text=False,
                 )
                 text = " ".join(seg.text for seg in segments).strip()
-                cleaned = text.strip(" \\t\\r\\n\\\"'")
+                cleaned = text.strip(" \t\r\n\"'")
+                if not _has_alnum(cleaned):
+                    return "", True
                 # Whisper can hallucinate a short filler repeatedly on silence
                 # (for example: "Oh. Oh. Oh."). Do not send that as a prompt.
                 words = [w.strip(".!?,;:").lower() for w in cleaned.split()]
@@ -535,6 +679,8 @@ class VoiceEngine:
                     log_diagnostic("local_hallucination_filtered", words=len(words), token=" ".join(words[:6])[:48])
                     return "", True
                 norm_cmp = cleaned.rstrip(".!?,;:").lower()
+                if norm_cmp in HALLUCINATION_PHRASES:
+                    return "", True
                 if norm_cmp in NOISE_PHRASES and duration_sec < 1.0:
                     return "", True
                 return cleaned, (len(cleaned) < 2)
@@ -606,28 +752,49 @@ class VoiceEngine:
                 continue
 
             self._drain_audio_queue()
+            capture_rate = self.sample_rate
             try:
                 stream = sd.RawInputStream(
-                    samplerate=self.sample_rate,
-                    blocksize=chunk_samples,
+                    samplerate=capture_rate,
+                    blocksize=int(capture_rate * chunk_duration),
                     channels=self.channels,
                     dtype='int16',
                     callback=audio_callback
                 )
-            except Exception as e:
-                log_diagnostic("transcription_error", backend=self.active_backend, error_type=type(e).__name__, message=str(e)[:240])
-                log_event("error", code="audio", message=f"Failed to open microphone: {e}", fatal=True)
-                if self.daemon:
-                    self.pause_listening()
-                    continue
-                return
+            except Exception as first_err:
+                native_rate = int(input_device.get("default_samplerate") or 48000)
+                if native_rate != capture_rate:
+                    try:
+                        capture_rate = native_rate
+                        stream = sd.RawInputStream(
+                            samplerate=capture_rate,
+                            blocksize=int(capture_rate * chunk_duration),
+                            channels=self.channels,
+                            dtype='int16',
+                            callback=audio_callback
+                        )
+                        log_diagnostic("mic_native_rate_fallback", requested=self.sample_rate, capture_rate=capture_rate, first_error=str(first_err)[:160])
+                    except Exception as e:
+                        log_diagnostic("transcription_error", backend=self.active_backend, error_type=type(e).__name__, message=str(e)[:240])
+                        log_event("error", code="audio", message=f"Failed to open microphone: {e}", fatal=True)
+                        if self.daemon:
+                            self.pause_listening()
+                            continue
+                        return
+                else:
+                    log_diagnostic("transcription_error", backend=self.active_backend, error_type=type(first_err).__name__, message=str(first_err)[:240])
+                    log_event("error", code="audio", message=f"Failed to open microphone: {first_err}", fatal=True)
+                    if self.daemon:
+                        self.pause_listening()
+                        continue
+                    return
 
             # Fast live ambient calibration using initial frames while pre-roll already records
             noise_floor = 280.0
             calib_vals = []
             active_threshold = float(self.user_threshold) if self.user_threshold is not None else 180.0
 
-            log_event("ready", backend=self.active_backend, threshold=round(active_threshold, 1), auto_submit=self.auto_submit, sample_rate=self.sample_rate, channels=self.channels)
+            log_event("ready", backend=self.active_backend, threshold=round(active_threshold, 1), auto_submit=self.auto_submit, sample_rate=self.sample_rate, capture_rate=capture_rate, channels=self.channels)
 
             pre_roll_buffer = collections.deque(maxlen=10)
             speech_buffer = bytearray()
@@ -661,6 +828,9 @@ class VoiceEngine:
                         pre_roll_buffer.clear()
                         continue
 
+                    if capture_rate != self.sample_rate:
+                        chunk = _resample_pcm16_mono(chunk, capture_rate, self.sample_rate)
+
                     samples = array("h")
                     samples.frombytes(chunk)
                     if len(samples) == 0:
@@ -669,18 +839,21 @@ class VoiceEngine:
                     mean_sample = sum(samples) / len(samples)
                     rms = math.sqrt(sum((sample - mean_sample) ** 2 for sample in samples) / len(samples))
 
-                    # Quick 240ms (3 frames) initial ambient noise adaptation without blocking stream startup
-                    if len(calib_vals) < 3 and self.user_threshold is None:
-                        calib_vals.append(rms)
-                        noise_floor = float(median(calib_vals))
-                        active_threshold = max(140.0, min(700.0, noise_floor + max(70.0, noise_floor * 0.35)))
+                    # Ambient noise calibration (~400ms), ignoring dead-zero startup frames
+                    # and obvious immediate speech bursts so the threshold never locks high/low.
+                    if len(calib_vals) < 5 and self.user_threshold is None:
+                        if rms >= 1.0 and not (not calib_vals and rms > 900.0):
+                            calib_vals.append(rms)
+                            ordered = sorted(calib_vals)
+                            noise_floor = float(ordered[len(ordered) // 3])
+                            active_threshold = max(140.0, min(700.0, noise_floor + max(70.0, noise_floor * 0.35)))
 
                     now = time.time()
                     if now - last_level_emit >= 0.2:
                         last_level_emit = now
                         log_event("level", rms=round(rms, 1), speaking=speaking)
 
-                    if not speaking and rms < active_threshold * 0.9:
+                    if not speaking and consecutive_sound_frames == 0 and rms < active_threshold * 0.95:
                         noise_floor = 0.95 * noise_floor + 0.05 * rms
                         if self.user_threshold is None:
                             active_threshold = max(140.0, min(700.0, noise_floor + max(70.0, noise_floor * 0.35)))
@@ -691,25 +864,28 @@ class VoiceEngine:
 
                     if is_sound:
                         consecutive_sound_frames += 1
-                        # Require 3 consecutive voiced frames (~240ms) to filter keyboard clicks & taps
-                        if not speaking and consecutive_sound_frames >= 3:
-                            speaking = True
-                            self._speech_seq += 1
-                            voiced_frames = consecutive_sound_frames
-                            silence_start = None
-                            speech_buffer = bytearray()
-                            for p_chunk in pre_roll_buffer:
-                                speech_buffer.extend(p_chunk)
-                            log_event("status", state="speaking")
-
-                        if speaking:
+                        if not speaking:
+                            # Always retain onset frames (including frames 1 & 2 before VAD triggers)
+                            # so initial consonants/syllables are never dropped.
+                            pre_roll_buffer.append(chunk)
+                            if consecutive_sound_frames >= 3:
+                                speaking = True
+                                self._speech_seq += 1
+                                voiced_frames = consecutive_sound_frames
+                                silence_start = None
+                                speech_buffer = bytearray()
+                                for p_chunk in pre_roll_buffer:
+                                    speech_buffer.extend(p_chunk)
+                                pre_roll_buffer.clear()
+                                log_event("status", state="speaking")
+                        else:
                             voiced_frames += 1
                             speech_buffer.extend(chunk)
                             silence_start = None
 
                             speech_duration = len(speech_buffer) / float(self.sample_rate * 2)
-                            interim_gap = 0.55 if self.continuous_mode else 0.75
-                            if self.interim_enabled and self.local_model is not None and speech_duration > 0.6 and (now - last_interim_time > interim_gap) and not self._interim_inflight.is_set():
+                            interim_gap = 1.2 if self.continuous_mode else 1.0
+                            if self.interim_enabled and self.local_model is not None and speech_duration > 0.8 and (now - last_interim_time > interim_gap) and not self._interim_inflight.is_set():
                                 last_interim_time = now
                                 seq_snap = self._speech_seq
                                 self._interim_inflight.set()
@@ -738,11 +914,10 @@ class VoiceEngine:
                             else:
                                 elapsed_silence = now - silence_start
                                 speech_duration = len(speech_buffer) / float(self.sample_rate * 2)
-                                # Continuous/interview mode: aggressive 0.8s endpointing
-                                # (research: ~0.7-0.9s is the latency/accuracy sweet spot).
-                                # Old max() made the 0.9s floor unreachable - always 1.25s.
+                                # Continuous/interview mode: allow natural thinking pauses (1.35s)
+                                # without chopping answers in half mid-sentence.
                                 if self.continuous_mode:
-                                    needed_silence = 0.8 if speech_duration <= 1.2 else 0.9
+                                    needed_silence = 1.15 if speech_duration <= 1.2 else 1.35
                                 else:
                                     needed_silence = self.silence_sec if speech_duration > 1.2 else max(self.silence_sec, 1.1)
 
@@ -844,10 +1019,10 @@ def stdin_watchdog(engine: VoiceEngine):
         if not _apply_stdin_command(engine, cmd):
             break
 
-# ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ Entrypoint ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬
+# -- Entrypoint ----------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(description="Lite XL Real-Time Voice Typing Engine")
-    parser.add_argument("--backend", type=str, default="local", choices=["auto", "groq", "gemini", "local", "sapi"])
+    parser.add_argument("--backend", type=str, default="auto", choices=["auto", "cloudflare", "groq", "gemini", "local", "sapi"])
     parser.add_argument("--no-auto-submit", action="store_true", help="Disable auto-submit on silence")
     parser.add_argument("--silence", type=float, default=1.25, help="Seconds of silence before auto-submitting")
     parser.add_argument("--threshold", type=float, default=None, help="RMS audio volume threshold")

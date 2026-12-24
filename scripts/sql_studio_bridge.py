@@ -150,6 +150,634 @@ def parse_uri(uri: str) -> Dict[str, Any]:
     return {"database": uri}
 
 
+PRACTICE_SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE departments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    code        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    budget      REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE employees (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    email         TEXT NOT NULL UNIQUE,
+    full_name     TEXT NOT NULL,
+    role          TEXT NOT NULL,
+    department_id INTEGER NOT NULL REFERENCES departments(id),
+    manager_id    INTEGER REFERENCES employees(id),
+    salary        REAL NOT NULL,
+    hired_at      TEXT NOT NULL
+);
+
+CREATE TABLE customers (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    email       TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    city        TEXT NOT NULL,
+    country     TEXT NOT NULL,
+    tier        TEXT NOT NULL CHECK (tier IN ('free', 'pro', 'enterprise')),
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE categories (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL
+);
+
+CREATE TABLE products (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    sku         TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    category_id INTEGER NOT NULL REFERENCES categories(id),
+    price       REAL NOT NULL CHECK (price >= 0),
+    stock       INTEGER NOT NULL DEFAULT 0,
+    active      INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE orders (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id  INTEGER NOT NULL REFERENCES customers(id),
+    sales_rep_id INTEGER REFERENCES employees(id),
+    status       TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'shipped', 'refunded')),
+    ordered_at   TEXT NOT NULL,
+    total_amount REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE order_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    product_id  INTEGER NOT NULL REFERENCES products(id),
+    quantity    INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price  REAL NOT NULL
+);
+
+CREATE TABLE tags (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE product_tags (
+    product_id  INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    tag_id      INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (product_id, tag_id)
+);
+
+CREATE TABLE reviews (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id  INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    customer_id INTEGER NOT NULL REFERENCES customers(id),
+    rating      INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    comment     TEXT,
+    created_at  TEXT NOT NULL
+);
+
+CREATE INDEX idx_employees_dept     ON employees(department_id);
+CREATE INDEX idx_employees_mgr      ON employees(manager_id);
+CREATE INDEX idx_products_category  ON products(category_id);
+CREATE INDEX idx_orders_customer    ON orders(customer_id);
+CREATE INDEX idx_orders_status      ON orders(status);
+CREATE INDEX idx_order_items_order  ON order_items(order_id);
+CREATE INDEX idx_reviews_product    ON reviews(product_id);
+
+CREATE VIEW v_order_summary AS
+SELECT
+    o.id AS order_id,
+    c.name AS customer_name,
+    c.tier AS customer_tier,
+    c.country,
+    e.full_name AS sales_rep,
+    o.status,
+    o.ordered_at,
+    COUNT(oi.id) AS line_items,
+    COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS computed_total
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+LEFT JOIN employees e ON e.id = o.sales_rep_id
+LEFT JOIN order_items oi ON oi.order_id = o.id
+GROUP BY o.id;
+"""
+
+
+def seed_practice_db(db_path: str, reset: bool = False) -> Dict[str, Any]:
+    """Create (or reset) the built-in SQLite Practice Sandbox database."""
+    target = Path(os.path.expanduser(db_path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    if not reset and target.is_file() and target.stat().st_size > 0:
+        try:
+            chk = sqlite3.connect(str(target), timeout=10)
+            cnt = chk.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchone()[0]
+            chk.close()
+            if cnt > 0:
+                return {"path": str(target), "seeded": False, "reset": False, "tables": cnt}
+        except Exception:
+            pass
+
+    # If resetting, remove old file cleanly (plus WAL/SHM sidecars if any)
+    if reset:
+        for suf in ("", "-wal", "-shm", "-journal"):
+            p = Path(str(target) + suf)
+            if p.exists():
+                p.unlink()
+
+    conn = sqlite3.connect(str(target), timeout=15)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript(PRACTICE_SCHEMA_SQL)
+
+        departments = [
+            ("ENG", "Engineering", 450000),
+            ("SLS", "Sales", 280000),
+            ("SUP", "Support", 160000),
+            ("PRD", "Product", 220000),
+        ]
+        conn.executemany(
+            "INSERT INTO departments (code, name, budget) VALUES (?, ?, ?)", departments
+        )
+
+        employees = [
+            ("ananya@acme.dev", "Ananya Sharma",  "VP Engineering",  1, None, 195000, "2020-03-10"),
+            ("rohan@acme.dev",  "Rohan Verma",    "Staff Engineer",  1, 1,    155000, "2021-01-18"),
+            ("maya@acme.dev",   "Maya Patel",     "Backend Engineer",1, 2,    128000, "2022-06-01"),
+            ("liam@acme.dev",   "Liam Chen",      "Data Engineer",   1, 2,    134000, "2022-09-12"),
+            ("sophia@acme.dev", "Sophia Reyes",   "VP Sales",        2, None, 178000, "2020-08-05"),
+            ("arjun@acme.dev",  "Arjun Nair",     "Account Exec",    2, 5,    112000, "2021-11-22"),
+            ("elena@acme.dev",  "Elena Novak",    "Account Exec",    2, 5,    106000, "2023-02-14"),
+            ("kabir@acme.dev",  "Kabir Mehta",    "Support Lead",    3, None, 102000, "2021-04-03"),
+            ("nora@acme.dev",   "Nora Lind",      "Support Specialist",3, 8,  78000,  "2023-07-19"),
+            ("dev@acme.dev",    "Dev Kulkarni",   "Product Manager", 4, None, 142000, "2021-09-01"),
+        ]
+        conn.executemany(
+            "INSERT INTO employees (email, full_name, role, department_id, manager_id, salary, hired_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            employees,
+        )
+
+        customers = [
+            ("aarav@example.com",  "Aarav Joshi",    "Bengaluru", "India",   "enterprise", "2024-01-12"),
+            ("priya@example.com",  "Priya Menon",    "Mumbai",    "India",   "pro",        "2024-02-05"),
+            ("noah@example.com",   "Noah Brooks",    "Austin",    "USA",     "enterprise", "2024-02-20"),
+            ("emma@example.com",   "Emma Walsh",     "London",    "UK",      "pro",        "2024-03-11"),
+            ("lucas@example.com",  "Lucas Meyer",    "Berlin",    "Germany", "free",       "2024-03-28"),
+            ("yuki@example.com",   "Yuki Tanaka",    "Tokyo",     "Japan",   "enterprise", "2024-04-09"),
+            ("ishaan@example.com", "Ishaan Gupta",   "Delhi",     "India",   "pro",        "2024-05-14"),
+            ("olivia@example.com", "Olivia Park",    "Toronto",   "Canada",  "free",       "2024-06-01"),
+            ("mateo@example.com",  "Mateo Silva",    "Madrid",    "Spain",   "pro",        "2024-07-03"),
+            ("chloe@example.com",  "Chloe Laurent",  "Paris",     "France",  "free",       "2024-08-19"),
+            ("zain@example.com",   "Zain Khan",      "Hyderabad", "India",   "enterprise", "2024-09-02"),
+            ("hannah@example.com", "Hannah Abbott",  "Seattle",   "USA",     "pro",        "2024-10-15"),
+        ]
+        conn.executemany(
+            "INSERT INTO customers (email, name, city, country, tier, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            customers,
+        )
+
+        categories = [
+            ("analytics", "Analytics"),
+            ("cloud",     "Cloud Infra"),
+            ("security",  "Security"),
+            ("devtools",  "Developer Tools"),
+            ("hardware",  "Hardware"),
+        ]
+        conn.executemany("INSERT INTO categories (slug, name) VALUES (?, ?)", categories)
+
+        products = [
+            ("AN-101", "Pulse BI Pro",        1, 49.0,  999, 1),
+            ("AN-102", "QueryLens Cloud",     1, 99.0,  999, 1),
+            ("CL-201", "EdgeNode Mini",       2, 199.0, 42,  1),
+            ("CL-202", "ClusterScale Pack",   2, 499.0, 18,  1),
+            ("SC-301", "VaultGuard SSO",      3, 149.0, 999, 1),
+            ("SC-302", "AuditTrail Pro",      3, 79.0,  999, 1),
+            ("DT-401", "LiteDeploy CLI",      4, 29.0,  999, 1),
+            ("DT-402", "SchemaSync Studio",   4, 59.0,  999, 1),
+            ("DT-403", "Legacy Diff Tool",    4, 19.0,  0,   0),
+            ("HW-501", "USB-C KeyFob Pro",    5, 65.0,  120, 1),
+            ("HW-502", "DeskDock Ultra",      5, 189.0, 34,  1),
+            ("HW-503", "ErgoKey 75%",         5, 159.0, 27,  1),
+        ]
+        conn.executemany(
+            "INSERT INTO products (sku, name, category_id, price, stock, active) VALUES (?, ?, ?, ?, ?, ?)",
+            products,
+        )
+
+        tags = [("bestseller",), ("enterprise",), ("new",), ("saas",), ("open-source",), ("bundle",)]
+        conn.executemany("INSERT INTO tags (name) VALUES (?)", tags)
+
+        product_tags = [
+            (1, 1), (1, 4), (2, 2), (2, 4), (3, 3), (4, 2), (4, 6),
+            (5, 1), (5, 2), (5, 4), (6, 4), (7, 1), (7, 5), (8, 3), (8, 4),
+            (10, 1), (11, 6), (12, 1), (12, 3),
+        ]
+        conn.executemany("INSERT INTO product_tags (product_id, tag_id) VALUES (?, ?)", product_tags)
+
+        # Orders + items (computed totals stay consistent!)
+        raw_orders = [
+            (1,  6, "shipped",  "2025-01-04", [(2, 3, 99.0),  (5, 2, 149.0)]),
+            (2,  6, "paid",     "2025-01-09", [(1, 2, 49.0),  (7, 1, 29.0)]),
+            (3,  7, "shipped",  "2025-01-15", [(4, 1, 499.0), (10, 5, 65.0)]),
+            (4,  7, "paid",     "2025-01-22", [(8, 2, 59.0),  (12, 1, 159.0)]),
+            (5,  6, "refunded", "2025-01-27", [(7, 1, 29.0)]),
+            (6,  5, "shipped",  "2025-02-02", [(4, 2, 499.0), (5, 3, 149.0), (6, 2, 79.0)]),
+            (7,  6, "paid",     "2025-02-08", [(1, 4, 49.0),  (11, 1, 189.0)]),
+            (8,  7, "pending",  "2025-02-14", [(7, 2, 29.0)]),
+            (9,  7, "shipped",  "2025-02-19", [(3, 2, 199.0), (10, 2, 65.0)]),
+            (10, 6, "pending",  "2025-02-23", [(12, 1, 159.0)]),
+            (11, 5, "shipped",  "2025-03-01", [(2, 5, 99.0),  (4, 1, 499.0), (5, 2, 149.0)]),
+            (12, 7, "paid",     "2025-03-06", [(1, 1, 49.0),  (8, 3, 59.0)]),
+            (1,  5, "paid",     "2025-03-10", [(11, 2, 189.0), (12, 2, 159.0)]),
+            (3,  6, "shipped",  "2025-03-14", [(2, 2, 99.0),  (6, 4, 79.0)]),
+            (6,  5, "paid",     "2025-03-19", [(3, 3, 199.0), (10, 4, 65.0)]),
+            (11, 6, "shipped",  "2025-03-22", [(6, 2, 79.0),  (8, 2, 59.0)]),
+            (2,  7, "refunded", "2025-03-25", [(12, 1, 159.0)]),
+            (4,  6, "pending",  "2025-03-29", [(1, 3, 49.0),  (7, 2, 29.0)]),
+        ]
+        for cust_id, rep_id, status, dt, items in raw_orders:
+            total = round(sum(q * p for _, q, p in items), 2)
+            cur = conn.execute(
+                "INSERT INTO orders (customer_id, sales_rep_id, status, ordered_at, total_amount) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (cust_id, rep_id, status, dt, total),
+            )
+            oid = cur.lastrowid
+            conn.executemany(
+                "INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (?, ?, ?, ?)",
+                [(oid, pid, q, p) for pid, q, p in items],
+            )
+
+        reviews = [
+            (1,  2,  5, "Clean dashboards and super fast filtering.", "2025-01-12"),
+            (2,  1,  5, "QueryLens cut our debugging time in half.",  "2025-01-18"),
+            (4,  3,  4, "Great scaling, docs could be clearer.",      "2025-01-25"),
+            (5,  6,  5, "SSO setup took ten minutes.",                "2025-02-10"),
+            (7,  4,  4, "Lightweight CLI, works reliably in CI.",     "2025-02-16"),
+            (8,  12, 5, "Best schema diff workflow we have used.",    "2025-03-09"),
+            (10, 3,  5, "Solid build quality.",                       "2025-01-30"),
+            (11, 7,  4, "Single cable setup is great.",               "2025-02-20"),
+            (12, 4,  5, "Tactile feel is amazing.",                   "2025-02-01"),
+            (12, 2,  2, "Had to return due to layout preference.",    "2025-03-26"),
+        ]
+        conn.executemany(
+            "INSERT INTO reviews (product_id, customer_id, rating, comment, created_at) VALUES (?, ?, ?, ?, ?)",
+            reviews,
+        )
+
+        conn.commit()
+        tbl_cnt = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchone()[0]
+        total_rows = (
+            len(departments) + len(employees) + len(customers) + len(categories)
+            + len(products) + len(product_tags) + len(tags) + len(raw_orders)
+            + sum(len(x[4]) for x in raw_orders) + len(reviews)
+        )
+        return {"path": str(target), "seeded": True, "reset": reset, "tables": tbl_cnt, "rows": total_rows}
+    finally:
+        conn.close()
+
+
+def _get_practice_rows() -> Dict[str, Any]:
+    """Canonical 10-table practice dataset shared by every sandbox SQL engine."""
+    departments = [
+        ("ENG", "Engineering", 450000),
+        ("SLS", "Sales", 280000),
+        ("SUP", "Support", 160000),
+        ("PRD", "Product", 220000),
+    ]
+    employees = [
+        ("ananya@acme.dev", "Ananya Sharma",  "VP Engineering",     1, None, 195000, "2020-03-10"),
+        ("rohan@acme.dev",  "Rohan Verma",    "Staff Engineer",     1, 1,    155000, "2021-01-18"),
+        ("maya@acme.dev",   "Maya Patel",     "Backend Engineer",   1, 2,    128000, "2022-06-01"),
+        ("liam@acme.dev",   "Liam Chen",      "Data Engineer",      1, 2,    134000, "2022-09-12"),
+        ("sophia@acme.dev", "Sophia Reyes",   "VP Sales",           2, None, 178000, "2020-08-05"),
+        ("arjun@acme.dev",  "Arjun Nair",     "Account Exec",       2, 5,    112000, "2021-11-22"),
+        ("elena@acme.dev",  "Elena Novak",    "Account Exec",       2, 5,    106000, "2023-02-14"),
+        ("kabir@acme.dev",  "Kabir Mehta",    "Support Lead",       3, None, 102000, "2021-04-03"),
+        ("nora@acme.dev",   "Nora Lind",      "Support Specialist", 3, 8,    78000,  "2023-07-19"),
+        ("dev@acme.dev",    "Dev Kulkarni",   "Product Manager",    4, None, 142000, "2021-09-01"),
+    ]
+    customers = [
+        ("aarav@example.com",  "Aarav Joshi",    "Bengaluru", "India",   "enterprise", "2024-01-12"),
+        ("priya@example.com",  "Priya Menon",    "Mumbai",    "India",   "pro",        "2024-02-05"),
+        ("noah@example.com",   "Noah Brooks",    "Austin",    "USA",     "enterprise", "2024-02-20"),
+        ("emma@example.com",   "Emma Walsh",     "London",    "UK",      "pro",        "2024-03-11"),
+        ("lucas@example.com",  "Lucas Meyer",    "Berlin",    "Germany", "free",       "2024-03-28"),
+        ("yuki@example.com",   "Yuki Tanaka",    "Tokyo",     "Japan",   "enterprise", "2024-04-09"),
+        ("ishaan@example.com", "Ishaan Gupta",   "Delhi",     "India",   "pro",        "2024-05-14"),
+        ("olivia@example.com", "Olivia Park",    "Toronto",   "Canada",  "free",       "2024-06-01"),
+        ("mateo@example.com",  "Mateo Silva",    "Madrid",    "Spain",   "pro",        "2024-07-03"),
+        ("chloe@example.com",  "Chloe Laurent",  "Paris",     "France",  "free",       "2024-08-19"),
+        ("zain@example.com",   "Zain Khan",      "Hyderabad", "India",   "enterprise", "2024-09-02"),
+        ("hannah@example.com", "Hannah Abbott",  "Seattle",   "USA",     "pro",        "2024-10-15"),
+    ]
+    categories = [
+        ("analytics", "Analytics"),
+        ("cloud",     "Cloud Infra"),
+        ("security",  "Security"),
+        ("devtools",  "Developer Tools"),
+        ("hardware",  "Hardware"),
+    ]
+    products = [
+        ("AN-101", "Pulse BI Pro",        1, 49.0,  999, 1),
+        ("AN-102", "QueryLens Cloud",     1, 99.0,  999, 1),
+        ("CL-201", "EdgeNode Mini",       2, 199.0, 42,  1),
+        ("CL-202", "ClusterScale Pack",   2, 499.0, 18,  1),
+        ("SC-301", "VaultGuard SSO",      3, 149.0, 999, 1),
+        ("SC-302", "AuditTrail Pro",      3, 79.0,  999, 1),
+        ("DT-401", "LiteDeploy CLI",      4, 29.0,  999, 1),
+        ("DT-402", "SchemaSync Studio",   4, 59.0,  999, 1),
+        ("DT-403", "Legacy Diff Tool",    4, 19.0,  0,   0),
+        ("HW-501", "USB-C KeyFob Pro",    5, 65.0,  120, 1),
+        ("HW-502", "DeskDock Ultra",      5, 189.0, 34,  1),
+        ("HW-503", "ErgoKey 75%",         5, 159.0, 27,  1),
+    ]
+    tags = [("bestseller",), ("enterprise",), ("new",), ("saas",), ("open-source",), ("bundle",)]
+    product_tags = [
+        (1, 1), (1, 4), (2, 2), (2, 4), (3, 3), (4, 2), (4, 6),
+        (5, 1), (5, 2), (5, 4), (6, 4), (7, 1), (7, 5), (8, 3), (8, 4),
+        (10, 1), (11, 6), (12, 1), (12, 3),
+    ]
+    raw_orders = [
+        (1,  6, "shipped",  "2025-01-04", [(2, 3, 99.0),  (5, 2, 149.0)]),
+        (2,  6, "paid",     "2025-01-09", [(1, 2, 49.0),  (7, 1, 29.0)]),
+        (3,  7, "shipped",  "2025-01-15", [(4, 1, 499.0), (10, 5, 65.0)]),
+        (4,  7, "paid",     "2025-01-22", [(8, 2, 59.0),  (12, 1, 159.0)]),
+        (5,  6, "refunded", "2025-01-27", [(7, 1, 29.0)]),
+        (6,  5, "shipped",  "2025-02-02", [(4, 2, 499.0), (5, 3, 149.0), (6, 2, 79.0)]),
+        (7,  6, "paid",     "2025-02-08", [(1, 4, 49.0),  (11, 1, 189.0)]),
+        (8,  7, "pending",  "2025-02-14", [(7, 2, 29.0)]),
+        (9,  7, "shipped",  "2025-02-19", [(3, 2, 199.0), (10, 2, 65.0)]),
+        (10, 6, "pending",  "2025-02-23", [(12, 1, 159.0)]),
+        (11, 5, "shipped",  "2025-03-01", [(2, 5, 99.0),  (4, 1, 499.0), (5, 2, 149.0)]),
+        (12, 7, "paid",     "2025-03-06", [(1, 1, 49.0),  (8, 3, 59.0)]),
+        (1,  5, "paid",     "2025-03-10", [(11, 2, 189.0), (12, 2, 159.0)]),
+        (3,  6, "shipped",  "2025-03-14", [(2, 2, 99.0),  (6, 4, 79.0)]),
+        (6,  5, "paid",     "2025-03-19", [(3, 3, 199.0), (10, 4, 65.0)]),
+        (11, 6, "shipped",  "2025-03-22", [(6, 2, 79.0),  (8, 2, 59.0)]),
+        (2,  7, "refunded", "2025-03-25", [(12, 1, 159.0)]),
+        (4,  6, "pending",  "2025-03-29", [(1, 3, 49.0),  (7, 2, 29.0)]),
+    ]
+    orders = []
+    order_items = []
+    for idx, (cust_id, rep_id, status, dt, items) in enumerate(raw_orders, start=1):
+        total = round(sum(q * p for _, q, p in items), 2)
+        orders.append((idx, cust_id, rep_id, status, dt, total))
+        for pid, q, p in items:
+            order_items.append((idx, pid, q, p))
+    reviews = [
+        (1,  2,  5, "Clean dashboards and super fast filtering.", "2025-01-12"),
+        (2,  1,  5, "QueryLens cut our debugging time in half.",  "2025-01-18"),
+        (4,  3,  4, "Great scaling, docs could be clearer.",      "2025-01-25"),
+        (5,  6,  5, "SSO setup took ten minutes.",                "2025-02-10"),
+        (7,  4,  4, "Lightweight CLI, works reliably in CI.",     "2025-02-16"),
+        (8,  12, 5, "Best schema diff workflow we have used.",    "2025-03-09"),
+        (10, 3,  5, "Solid build quality.",                       "2025-01-30"),
+        (11, 7,  4, "Single cable setup is great.",               "2025-02-20"),
+        (12, 4,  5, "Tactile feel is amazing.",                   "2025-02-01"),
+        (12, 2,  2, "Had to return due to layout preference.",    "2025-03-26"),
+    ]
+    total_rows = (
+        len(departments) + len(employees) + len(customers) + len(categories)
+        + len(products) + len(tags) + len(product_tags) + len(orders)
+        + len(order_items) + len(reviews)
+    )
+    return {
+        "departments": departments, "employees": employees, "customers": customers,
+        "categories": categories, "products": products, "tags": tags,
+        "product_tags": product_tags, "orders": orders, "order_items": order_items,
+        "reviews": reviews, "total_rows": total_rows,
+    }
+
+
+def _dialect_sandbox_ddl(engine: str) -> List[str]:
+    """Return ordered DDL statements to create the 10-table practice schema for any engine."""
+    if engine == "duckdb":
+        return [
+            "CREATE TABLE departments (id INTEGER PRIMARY KEY, code VARCHAR NOT NULL UNIQUE, name VARCHAR NOT NULL, budget DOUBLE NOT NULL DEFAULT 0)",
+            "CREATE TABLE employees (id INTEGER PRIMARY KEY, email VARCHAR NOT NULL UNIQUE, full_name VARCHAR NOT NULL, role VARCHAR NOT NULL, department_id INTEGER NOT NULL REFERENCES departments(id), manager_id INTEGER REFERENCES employees(id), salary DOUBLE NOT NULL, hired_at DATE NOT NULL)",
+            "CREATE TABLE customers (id INTEGER PRIMARY KEY, email VARCHAR NOT NULL UNIQUE, name VARCHAR NOT NULL, city VARCHAR NOT NULL, country VARCHAR NOT NULL, tier VARCHAR NOT NULL CHECK (tier IN ('free','pro','enterprise')), created_at DATE NOT NULL)",
+            "CREATE TABLE categories (id INTEGER PRIMARY KEY, slug VARCHAR NOT NULL UNIQUE, name VARCHAR NOT NULL)",
+            "CREATE TABLE products (id INTEGER PRIMARY KEY, sku VARCHAR NOT NULL UNIQUE, name VARCHAR NOT NULL, category_id INTEGER NOT NULL REFERENCES categories(id), price DOUBLE NOT NULL, stock INTEGER NOT NULL DEFAULT 0, active BOOLEAN NOT NULL DEFAULT TRUE)",
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), sales_rep_id INTEGER REFERENCES employees(id), status VARCHAR NOT NULL, ordered_at DATE NOT NULL, total_amount DOUBLE NOT NULL DEFAULT 0)",
+            "CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id), quantity INTEGER NOT NULL, unit_price DOUBLE NOT NULL)",
+            "CREATE TABLE tags (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL UNIQUE)",
+            "CREATE TABLE product_tags (product_id INTEGER NOT NULL REFERENCES products(id), tag_id INTEGER NOT NULL REFERENCES tags(id), PRIMARY KEY (product_id, tag_id))",
+            "CREATE TABLE reviews (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), customer_id INTEGER NOT NULL REFERENCES customers(id), rating INTEGER NOT NULL, comment VARCHAR, created_at DATE NOT NULL)",
+            "CREATE VIEW v_order_summary AS SELECT o.id AS order_id, c.name AS customer_name, c.tier AS customer_tier, c.country, e.full_name AS sales_rep, o.status, o.ordered_at, COUNT(oi.id) AS line_items, COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS computed_total FROM orders o JOIN customers c ON c.id = o.customer_id LEFT JOIN employees e ON e.id = o.sales_rep_id LEFT JOIN order_items oi ON oi.order_id = o.id GROUP BY o.id, c.name, c.tier, c.country, e.full_name, o.status, o.ordered_at",
+        ]
+    if engine == "postgres":
+        return [
+            "CREATE TABLE departments (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, budget NUMERIC(12,2) NOT NULL DEFAULT 0)",
+            "CREATE TABLE employees (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, email TEXT NOT NULL UNIQUE, full_name TEXT NOT NULL, role TEXT NOT NULL, department_id INTEGER NOT NULL REFERENCES departments(id), manager_id INTEGER REFERENCES employees(id), salary NUMERIC(12,2) NOT NULL, hired_at DATE NOT NULL)",
+            "CREATE TABLE customers (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, city TEXT NOT NULL, country TEXT NOT NULL, tier TEXT NOT NULL CHECK (tier IN ('free','pro','enterprise')), created_at DATE NOT NULL)",
+            "CREATE TABLE categories (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL)",
+            "CREATE TABLE products (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL, category_id INTEGER NOT NULL REFERENCES categories(id), price NUMERIC(10,2) NOT NULL CHECK (price >= 0), stock INTEGER NOT NULL DEFAULT 0, active BOOLEAN NOT NULL DEFAULT TRUE)",
+            "CREATE TABLE orders (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), sales_rep_id INTEGER REFERENCES employees(id), status TEXT NOT NULL CHECK (status IN ('pending','paid','shipped','refunded')), ordered_at DATE NOT NULL, total_amount NUMERIC(12,2) NOT NULL DEFAULT 0)",
+            "CREATE TABLE order_items (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, product_id INTEGER NOT NULL REFERENCES products(id), quantity INTEGER NOT NULL CHECK (quantity > 0), unit_price NUMERIC(10,2) NOT NULL)",
+            "CREATE TABLE tags (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+            "CREATE TABLE product_tags (product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE, tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY (product_id, tag_id))",
+            "CREATE TABLE reviews (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE, customer_id INTEGER NOT NULL REFERENCES customers(id), rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5), comment TEXT, created_at DATE NOT NULL)",
+            "CREATE INDEX idx_employees_dept ON employees(department_id)",
+            "CREATE INDEX idx_orders_customer ON orders(customer_id)",
+            "CREATE INDEX idx_orders_status ON orders(status)",
+            "CREATE INDEX idx_order_items_order ON order_items(order_id)",
+            "CREATE INDEX idx_products_category ON products(category_id)",
+            "CREATE VIEW v_order_summary AS SELECT o.id AS order_id, c.name AS customer_name, c.tier AS customer_tier, c.country, e.full_name AS sales_rep, o.status, o.ordered_at, COUNT(oi.id) AS line_items, COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS computed_total FROM orders o JOIN customers c ON c.id = o.customer_id LEFT JOIN employees e ON e.id = o.sales_rep_id LEFT JOIN order_items oi ON oi.order_id = o.id GROUP BY o.id, c.name, c.tier, c.country, e.full_name, o.status, o.ordered_at",
+        ]
+    if engine == "mysql":
+        return [
+            "CREATE TABLE departments (id INT AUTO_INCREMENT PRIMARY KEY, code VARCHAR(32) NOT NULL UNIQUE, name VARCHAR(120) NOT NULL, budget DECIMAL(12,2) NOT NULL DEFAULT 0) ENGINE=InnoDB",
+            "CREATE TABLE employees (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(190) NOT NULL UNIQUE, full_name VARCHAR(150) NOT NULL, role VARCHAR(120) NOT NULL, department_id INT NOT NULL, manager_id INT NULL, salary DECIMAL(12,2) NOT NULL, hired_at DATE NOT NULL, FOREIGN KEY (department_id) REFERENCES departments(id), FOREIGN KEY (manager_id) REFERENCES employees(id)) ENGINE=InnoDB",
+            "CREATE TABLE customers (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(190) NOT NULL UNIQUE, name VARCHAR(150) NOT NULL, city VARCHAR(120) NOT NULL, country VARCHAR(120) NOT NULL, tier ENUM('free','pro','enterprise') NOT NULL, created_at DATE NOT NULL) ENGINE=InnoDB",
+            "CREATE TABLE categories (id INT AUTO_INCREMENT PRIMARY KEY, slug VARCHAR(80) NOT NULL UNIQUE, name VARCHAR(120) NOT NULL) ENGINE=InnoDB",
+            "CREATE TABLE products (id INT AUTO_INCREMENT PRIMARY KEY, sku VARCHAR(64) NOT NULL UNIQUE, name VARCHAR(150) NOT NULL, category_id INT NOT NULL, price DECIMAL(10,2) NOT NULL, stock INT NOT NULL DEFAULT 0, active TINYINT(1) NOT NULL DEFAULT 1, FOREIGN KEY (category_id) REFERENCES categories(id)) ENGINE=InnoDB",
+            "CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, customer_id INT NOT NULL, sales_rep_id INT NULL, status ENUM('pending','paid','shipped','refunded') NOT NULL, ordered_at DATE NOT NULL, total_amount DECIMAL(12,2) NOT NULL DEFAULT 0, FOREIGN KEY (customer_id) REFERENCES customers(id), FOREIGN KEY (sales_rep_id) REFERENCES employees(id)) ENGINE=InnoDB",
+            "CREATE TABLE order_items (id INT AUTO_INCREMENT PRIMARY KEY, order_id INT NOT NULL, product_id INT NOT NULL, quantity INT NOT NULL, unit_price DECIMAL(10,2) NOT NULL, FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE, FOREIGN KEY (product_id) REFERENCES products(id)) ENGINE=InnoDB",
+            "CREATE TABLE tags (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL UNIQUE) ENGINE=InnoDB",
+            "CREATE TABLE product_tags (product_id INT NOT NULL, tag_id INT NOT NULL, PRIMARY KEY (product_id, tag_id), FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE, FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE) ENGINE=InnoDB",
+            "CREATE TABLE reviews (id INT AUTO_INCREMENT PRIMARY KEY, product_id INT NOT NULL, customer_id INT NOT NULL, rating INT NOT NULL, comment TEXT, created_at DATE NOT NULL, FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE, FOREIGN KEY (customer_id) REFERENCES customers(id)) ENGINE=InnoDB",
+            "CREATE INDEX idx_orders_customer ON orders(customer_id)",
+            "CREATE INDEX idx_orders_status ON orders(status)",
+            "CREATE INDEX idx_order_items_order ON order_items(order_id)",
+            "CREATE INDEX idx_products_category ON products(category_id)",
+            "CREATE VIEW v_order_summary AS SELECT o.id AS order_id, c.name AS customer_name, c.tier AS customer_tier, c.country, e.full_name AS sales_rep, o.status, o.ordered_at, COUNT(oi.id) AS line_items, COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS computed_total FROM orders o JOIN customers c ON c.id = o.customer_id LEFT JOIN employees e ON e.id = o.sales_rep_id LEFT JOIN order_items oi ON oi.order_id = o.id GROUP BY o.id, c.name, c.tier, c.country, e.full_name, o.status, o.ordered_at",
+        ]
+    if engine == "mssql":
+        return [
+            "CREATE TABLE departments (id INT IDENTITY(1,1) PRIMARY KEY, code NVARCHAR(32) NOT NULL UNIQUE, name NVARCHAR(120) NOT NULL, budget DECIMAL(12,2) NOT NULL DEFAULT 0)",
+            "CREATE TABLE employees (id INT IDENTITY(1,1) PRIMARY KEY, email NVARCHAR(190) NOT NULL UNIQUE, full_name NVARCHAR(150) NOT NULL, role NVARCHAR(120) NOT NULL, department_id INT NOT NULL REFERENCES departments(id), manager_id INT NULL REFERENCES employees(id), salary DECIMAL(12,2) NOT NULL, hired_at DATE NOT NULL)",
+            "CREATE TABLE customers (id INT IDENTITY(1,1) PRIMARY KEY, email NVARCHAR(190) NOT NULL UNIQUE, name NVARCHAR(150) NOT NULL, city NVARCHAR(120) NOT NULL, country NVARCHAR(120) NOT NULL, tier NVARCHAR(20) NOT NULL CHECK (tier IN ('free','pro','enterprise')), created_at DATE NOT NULL)",
+            "CREATE TABLE categories (id INT IDENTITY(1,1) PRIMARY KEY, slug NVARCHAR(80) NOT NULL UNIQUE, name NVARCHAR(120) NOT NULL)",
+            "CREATE TABLE products (id INT IDENTITY(1,1) PRIMARY KEY, sku NVARCHAR(64) NOT NULL UNIQUE, name NVARCHAR(150) NOT NULL, category_id INT NOT NULL REFERENCES categories(id), price DECIMAL(10,2) NOT NULL, stock INT NOT NULL DEFAULT 0, active BIT NOT NULL DEFAULT 1)",
+            "CREATE TABLE orders (id INT IDENTITY(1,1) PRIMARY KEY, customer_id INT NOT NULL REFERENCES customers(id), sales_rep_id INT NULL REFERENCES employees(id), status NVARCHAR(20) NOT NULL CHECK (status IN ('pending','paid','shipped','refunded')), ordered_at DATE NOT NULL, total_amount DECIMAL(12,2) NOT NULL DEFAULT 0)",
+            "CREATE TABLE order_items (id INT IDENTITY(1,1) PRIMARY KEY, order_id INT NOT NULL REFERENCES orders(id) ON DELETE CASCADE, product_id INT NOT NULL REFERENCES products(id), quantity INT NOT NULL, unit_price DECIMAL(10,2) NOT NULL)",
+            "CREATE TABLE tags (id INT IDENTITY(1,1) PRIMARY KEY, name NVARCHAR(80) NOT NULL UNIQUE)",
+            "CREATE TABLE product_tags (product_id INT NOT NULL REFERENCES products(id) ON DELETE CASCADE, tag_id INT NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY (product_id, tag_id))",
+            "CREATE TABLE reviews (id INT IDENTITY(1,1) PRIMARY KEY, product_id INT NOT NULL REFERENCES products(id) ON DELETE CASCADE, customer_id INT NOT NULL REFERENCES customers(id), rating INT NOT NULL CHECK (rating BETWEEN 1 AND 5), comment NVARCHAR(MAX), created_at DATE NOT NULL)",
+            "CREATE INDEX idx_orders_customer ON orders(customer_id)",
+            "CREATE INDEX idx_orders_status ON orders(status)",
+            "CREATE VIEW v_order_summary AS SELECT o.id AS order_id, c.name AS customer_name, c.tier AS customer_tier, c.country, e.full_name AS sales_rep, o.status, o.ordered_at, COUNT(oi.id) AS line_items, COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS computed_total FROM orders o JOIN customers c ON c.id = o.customer_id LEFT JOIN employees e ON e.id = o.sales_rep_id LEFT JOIN order_items oi ON oi.order_id = o.id GROUP BY o.id, c.name, c.tier, c.country, e.full_name, o.status, o.ordered_at",
+        ]
+    raise ValueError(f"Unsupported sandbox engine: {engine}")
+
+
+_DROP_ORDER = [
+    "reviews", "product_tags", "tags", "order_items", "orders",
+    "products", "categories", "customers", "employees", "departments",
+]
+
+
+def _seed_server_rows(cur: Any, engine: str, ph: str, data: Dict[str, Any]) -> None:
+    bool_map = (lambda v: bool(v)) if engine in ("postgres", "duckdb") else (lambda v: v)
+    def run_many(table_cols: str, vals: List[tuple]) -> None:
+        ncols = len(vals[0])
+        placeholders = ", ".join([ph] * ncols)
+        cur.executemany(f"INSERT INTO {table_cols} VALUES ({placeholders})", vals)
+
+    if engine == "duckdb":
+        run_many("departments (id, code, name, budget)", [(i, *r) for i, r in enumerate(data["departments"], 1)])
+        run_many("employees (id, email, full_name, role, department_id, manager_id, salary, hired_at)", [(i, *r) for i, r in enumerate(data["employees"], 1)])
+        run_many("customers (id, email, name, city, country, tier, created_at)", [(i, *r) for i, r in enumerate(data["customers"], 1)])
+        run_many("categories (id, slug, name)", [(i, *r) for i, r in enumerate(data["categories"], 1)])
+        run_many("products (id, sku, name, category_id, price, stock, active)", [(i, r[0], r[1], r[2], r[3], r[4], bool_map(r[5])) for i, r in enumerate(data["products"], 1)])
+        run_many("tags (id, name)", [(i, *r) for i, r in enumerate(data["tags"], 1)])
+        run_many("product_tags (product_id, tag_id)", data["product_tags"])
+        run_many("orders (id, customer_id, sales_rep_id, status, ordered_at, total_amount)", data["orders"])
+        run_many("order_items (id, order_id, product_id, quantity, unit_price)", [(i, *r) for i, r in enumerate(data["order_items"], 1)])
+        run_many("reviews (id, product_id, customer_id, rating, comment, created_at)", [(i, *r) for i, r in enumerate(data["reviews"], 1)])
+    else:
+        run_many("departments (code, name, budget)", data["departments"])
+        run_many("employees (email, full_name, role, department_id, manager_id, salary, hired_at)", data["employees"])
+        run_many("customers (email, name, city, country, tier, created_at)", data["customers"])
+        run_many("categories (slug, name)", data["categories"])
+        run_many("products (sku, name, category_id, price, stock, active)", [(r[0], r[1], r[2], r[3], r[4], bool_map(r[5])) for r in data["products"]])
+        run_many("tags (name)", data["tags"])
+        run_many("product_tags (product_id, tag_id)", data["product_tags"])
+        run_many("orders (customer_id, sales_rep_id, status, ordered_at, total_amount)", [(r[1], r[2], r[3], r[4], r[5]) for r in data["orders"]])
+        run_many("order_items (order_id, product_id, quantity, unit_price)", data["order_items"])
+        run_many("reviews (product_id, customer_id, rating, comment, created_at)", data["reviews"])
+
+
+def seed_sandbox(engine: str, cfg_or_path: Any, reset: bool = False) -> Dict[str, Any]:
+    """Seed (or reset) a flexible Practice Sandbox for sqlite, duckdb, postgres, mysql, or mssql."""
+    eng = (engine or "sqlite").lower().strip()
+    if eng == "sqlite":
+        path = cfg_or_path if isinstance(cfg_or_path, str) else (cfg_or_path.get("database") or cfg_or_path.get("uri") or "")
+        return seed_practice_db(path, reset=reset)
+
+    cfg = cfg_or_path if isinstance(cfg_or_path, dict) else {"uri": str(cfg_or_path), "database": str(cfg_or_path)}
+    data = _get_practice_rows()
+
+    if eng == "duckdb":
+        if not HAS_DUCKDB:
+            raise RuntimeError("duckdb is not installed. Run: pip install duckdb")
+        target = Path(os.path.expanduser(cfg.get("database") or cfg.get("uri") or ""))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not reset and target.is_file() and target.stat().st_size > 0:
+            chk = duckdb.connect(str(target))
+            try:
+                cnt = chk.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='main' AND table_type='BASE TABLE'").fetchone()[0]
+                if cnt > 0:
+                    return {"engine": "duckdb", "path": str(target), "seeded": False, "reset": False, "tables": cnt}
+            finally:
+                chk.close()
+        if reset and target.exists():
+            target.unlink()
+        conn = duckdb.connect(str(target))
+        try:
+            for stmt in _dialect_sandbox_ddl("duckdb"):
+                conn.execute(stmt)
+            _seed_server_rows(conn, "duckdb", "?", data)
+            return {"engine": "duckdb", "path": str(target), "seeded": True, "reset": reset, "tables": 10, "rows": data["total_rows"]}
+        finally:
+            conn.close()
+
+    if eng == "mssql":
+        # Connect to `master` first when seeding so CREATE DATABASE works on a fresh container
+        target_db = cfg.get("database") or "practice"
+        seed_cfg = {**cfg, "engine": eng, "database": "master", "uri": "", "is_practice": False}
+    else:
+        target_db = cfg.get("database") or "practice"
+        seed_cfg = {**cfg, "engine": eng, "is_practice": False}
+    sess = ConnectionSession("_seed", seed_cfg)
+    sess.connect()
+    try:
+        cur = sess.conn.cursor()
+        if eng == "postgres":
+            cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")
+            cnt = cur.fetchone()[0]
+            if not reset and cnt > 0:
+                return {"engine": "postgres", "seeded": False, "reset": False, "tables": cnt}
+            # Drop ALL views and base tables (including user-created practice objects!)
+            cur.execute("SELECT table_name FROM information_schema.views WHERE table_schema = 'public'")
+            for (vname,) in cur.fetchall():
+                cur.execute(f"DROP VIEW IF EXISTS {quote_ident(vname, 'postgres')} CASCADE")
+            cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")
+            for (tname,) in cur.fetchall():
+                cur.execute(f"DROP TABLE IF EXISTS {quote_ident(tname, 'postgres')} CASCADE")
+            for stmt in _dialect_sandbox_ddl("postgres"):
+                cur.execute(stmt)
+            _seed_server_rows(cur, "postgres", "%s", data)
+            sess.conn.commit()
+            return {"engine": "postgres", "seeded": True, "reset": reset, "tables": 10, "rows": data["total_rows"]}
+
+        if eng == "mysql":
+            cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'")
+            cnt = cur.fetchone()[0]
+            if not reset and cnt > 0:
+                return {"engine": "mysql", "seeded": False, "reset": False, "tables": cnt}
+            # Drop ALL views and base tables (including user-created practice tables like `abh`!)
+            cur.execute("SET FOREIGN_KEY_CHECKS = 0")
+            cur.execute("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()")
+            for tname, ttype in cur.fetchall():
+                qt = quote_ident(tname, "mysql")
+                if "VIEW" in str(ttype).upper():
+                    cur.execute(f"DROP VIEW IF EXISTS {qt}")
+                else:
+                    cur.execute(f"DROP TABLE IF EXISTS {qt}")
+            cur.execute("SET FOREIGN_KEY_CHECKS = 1")
+            for stmt in _dialect_sandbox_ddl("mysql"):
+                cur.execute(stmt)
+            _seed_server_rows(cur, "mysql", "%s", data)
+            sess.conn.commit()
+            return {"engine": "mysql", "seeded": True, "reset": reset, "tables": 10, "rows": data["total_rows"]}
+
+        if eng == "mssql":
+            # Ensure target database exists
+            sess.conn.autocommit = True
+            cur.execute(f"IF DB_ID(N'{target_db}') IS NULL CREATE DATABASE [{target_db}]")
+            cur.execute(f"USE [{target_db}]")
+            cur.execute("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'")
+            cnt = cur.fetchone()[0]
+            if not reset and cnt > 0:
+                return {"engine": "mssql", "seeded": False, "reset": False, "tables": cnt}
+            # Drop ALL views, FK constraints, and base tables (including user-created practice objects!)
+            cur.execute("SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS")
+            for vschema, vname in cur.fetchall():
+                cur.execute(f"DROP VIEW {quote_ident(vschema, 'mssql')}.{quote_ident(vname, 'mssql')}")
+            cur.execute("""
+                SELECT OBJECT_SCHEMA_NAME(parent_object_id), OBJECT_NAME(parent_object_id), name
+                FROM sys.foreign_keys
+            """)
+            for fschema, ftable, fname in cur.fetchall():
+                cur.execute(f"ALTER TABLE {quote_ident(fschema, 'mssql')}.{quote_ident(ftable, 'mssql')} DROP CONSTRAINT {quote_ident(fname, 'mssql')}")
+            cur.execute("SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'")
+            for tschema, tname in cur.fetchall():
+                cur.execute(f"DROP TABLE {quote_ident(tschema, 'mssql')}.{quote_ident(tname, 'mssql')}")
+            for stmt in _dialect_sandbox_ddl("mssql"):
+                cur.execute(stmt)
+            _seed_server_rows(cur, "mssql", "?", data)
+            return {"engine": "mssql", "seeded": True, "reset": reset, "tables": 10, "rows": data["total_rows"]}
+
+        raise ValueError(f"Unsupported sandbox engine: {eng}")
+    finally:
+        sess.close()
+
+
 def quote_ident(name: str, engine: str) -> str:
     if engine == "mysql":
         return "`" + name.replace("`", "``") + "`"
@@ -174,6 +802,42 @@ def strip_sql_comments(sql: str) -> str:
     sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
     sql = re.sub(r"'(?:''|[^'])*'", "''", sql)
     return sql
+
+
+def strip_comments_keep_literals(sql: str) -> str:
+    """Remove -- and /* */ SQL comments while preserving quoted string literals."""
+    out: List[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(sql[i])
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        out.append(sql[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i += 2
+            out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def classify_safety(sql: str) -> Dict[str, Any]:
@@ -256,9 +920,21 @@ class ConnectionSession:
             db_path = self.database or ":memory:"
             if db_path != ":memory:":
                 db_path = os.path.expanduser(db_path)
+                if self.cfg.get("is_practice"):
+                    seed_practice_db(db_path, reset=False)
             self.conn = sqlite3.connect(db_path, timeout=15, isolation_level=None)
             self.conn.execute("PRAGMA foreign_keys = ON")
             self.version = f"SQLite {sqlite3.sqlite_version}"
+        elif eng == "duckdb":
+            if not HAS_DUCKDB:
+                raise RuntimeError("duckdb is not installed. Run: pip install duckdb")
+            db_path = self.database or ":memory:"
+            if db_path != ":memory:":
+                db_path = os.path.expanduser(db_path)
+                if self.cfg.get("is_practice"):
+                    seed_sandbox("duckdb", {"database": db_path}, reset=False)
+            self.conn = duckdb.connect(db_path)
+            self.version = f"DuckDB {getattr(duckdb, '__version__', '')}".strip()
         elif eng == "postgres":
             if not HAS_PSYCOPG2:
                 raise RuntimeError("psycopg2 is not installed. Run: pip install psycopg2-binary")
@@ -301,19 +977,25 @@ class ConnectionSession:
             cur.execute("SELECT VERSION()")
             self.version = f"MySQL {(cur.fetchone() or [''])[0]}"
             cur.close()
-        elif eng == "duckdb":
-            if not HAS_DUCKDB:
-                raise RuntimeError("duckdb is not installed. Run: pip install duckdb")
-            self.conn = duckdb.connect(self.database or ":memory:")
-            self.version = f"DuckDB {getattr(duckdb, '__version__', '')}".strip()
         elif eng == "mssql":
             if not HAS_PYODBC:
                 raise RuntimeError("pyodbc is not installed. Run: pip install pyodbc")
-            cs = self.uri or (
-                f"DRIVER={{ODBC Driver 17 for SQL Server}};"
-                f"SERVER={self.host},{int(self.port or 1433)};"
-                f"DATABASE={self.database};UID={self.user};PWD={self.password}"
-            )
+            # Build a proper ODBC connection string (never pass a mssql:// URI directly to pyodbc!)
+            if self.uri and "DRIVER=" in self.uri.upper():
+                cs = self.uri
+            else:
+                avail = list(pyodbc.drivers())
+                drv = next(
+                    (d for d in ("ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server", "SQL Server") if d in avail),
+                    "ODBC Driver 18 for SQL Server",
+                )
+                trust = "Encrypt=yes;TrustServerCertificate=yes;" if "18" in drv else ""
+                db_name = self.database or "master"
+                cs = (
+                    f"DRIVER={{{drv}}};"
+                    f"SERVER={self.host},{int(self.port or 1433)};"
+                    f"DATABASE={db_name};UID={self.user};PWD={self.password};{trust}"
+                )
             self.conn = pyodbc.connect(cs, autocommit=self.auto_commit, timeout=10)
             self.version = "SQL Server"
         else:
@@ -382,10 +1064,19 @@ class ConnectionSession:
 
     def execute_query(self, sql: str, max_rows: int = 200, params: Optional[List[Any]] = None) -> List[Dict[str, Any]]:
         self.ensure_open()
-        stmts = [sql] if params else split_statements(sql)
+        if params:
+            stmts = [sql]
+        else:
+            raw_stmts = split_statements(sql)
+            stmts = [s for s in raw_stmts if strip_comments_keep_literals(s).strip()]
         results: List[Dict[str, Any]] = []
+        schema_changed = False
+        data_changed = False
         for stmt in stmts:
             t0 = time.perf_counter()
+            clean_up = re.sub(r"\s+", " ", strip_comments_keep_literals(stmt)).strip().upper()
+            is_ddl = bool(re.match(r"^(CREATE|ALTER|DROP|RENAME|TRUNCATE|USE|ATTACH|DETACH|COMMENT)\b", clean_up))
+            is_dml = bool(re.match(r"^(INSERT|UPDATE|DELETE|REPLACE|MERGE)\b", clean_up))
             cur = self.conn.cursor()
             try:
                 if params:
@@ -393,6 +1084,35 @@ class ConnectionSession:
                 else:
                     cur.execute(stmt)
                 elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+                if is_ddl:
+                    schema_changed = True
+                if is_dml:
+                    data_changed = True
+                # Keep self.database synced after USE <db> on MySQL / MSSQL
+                if re.match(r"^USE\b", clean_up):
+                    try:
+                        if self.engine == "mysql":
+                            cur.execute("SELECT DATABASE()")
+                            r_db = cur.fetchone()
+                            if r_db and r_db[0]:
+                                self.database = str(r_db[0])
+                        elif self.engine == "mssql":
+                            cur.execute("SELECT DB_NAME()")
+                            r_db = cur.fetchone()
+                            if r_db and r_db[0]:
+                                self.database = str(r_db[0])
+                    except Exception:
+                        pass
+                    results.append({
+                        "sql": stmt,
+                        "columns": ["Active Database"],
+                        "rows": [[self.database]],
+                        "row_count": 1,
+                        "truncated": False,
+                        "affected": 0,
+                        "elapsed_ms": elapsed_ms,
+                    })
+                    continue
                 if cur.description:
                     cols = [d[0] for d in cur.description]
                     raw_rows = cur.fetchmany(max_rows + 1)
@@ -423,6 +1143,11 @@ class ConnectionSession:
                     cur.close()
                 except Exception:
                     pass
+        self._last_query_meta = {
+            "schema_changed": schema_changed,
+            "data_changed": data_changed,
+            "active_db": self.database,
+        }
         return results
 
     # ------------------------------------------------------------------
@@ -719,8 +1444,11 @@ class ConnectionSession:
         return self._finalize_schema(tables, views, indexes, triggers, functions, edges, include_inferred)
 
     def _schema_mysql(self, include_counts: bool, include_inferred: bool) -> Dict[str, Any]:
-        db_name = self.database
         cur = self.conn.cursor()
+        cur.execute("SELECT DATABASE()")
+        live_db = cur.fetchone()
+        db_name = str(live_db[0]) if (live_db and live_db[0]) else self.database
+        self.database = db_name
         cur.execute("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s ORDER BY TABLE_TYPE, TABLE_NAME", (db_name,))
         all_objs = cur.fetchall()
         table_names = [r[0] for r in all_objs if "BASE" in str(r[1])]
@@ -922,7 +1650,15 @@ class ConnectionSession:
     # ------------------------------------------------------------------
     def explain(self, sql: str, analyze: bool = False) -> Dict[str, Any]:
         self.ensure_open()
-        stmt = split_statements(sql)[0] if split_statements(sql) else sql
+        # Strip comments first (preserving string literals) so leading comments or semicolons
+        # inside comments never leave SQLite/Postgres with an empty/incomplete statement.
+        cleaned_all = strip_comments_keep_literals(sql or "")
+        candidates = [s.strip().rstrip(";").strip() for s in split_statements(cleaned_all)]
+        stmt = next((c for c in candidates if c), "")
+        # Avoid double-prefixing if the user already wrote EXPLAIN / EXPLAIN QUERY PLAN
+        stmt = re.sub(r"^\s*EXPLAIN\s+(?:QUERY\s+PLAN\s+)?(?:\([^)]*\)\s+)?(?:ANALYZE\s+)?", "", stmt, flags=re.I).strip()
+        if not stmt:
+            raise ValueError("No executable SQL statement found to explain. Select or enter a query first.")
         if self.engine == "sqlite":
             res = self.execute_query(f"EXPLAIN QUERY PLAN {stmt}", max_rows=500)[0]
             warnings = [r[3] for r in res["rows"] if len(r) >= 4 and "SCAN " in str(r[3]).upper() and "INDEX" not in str(r[3]).upper()]
@@ -1302,6 +2038,30 @@ def handle_request(req: Dict[str, Any]) -> Dict[str, Any]:
         if action == "ping":
             return ok({"drivers": {k: {"status": v[0], "ready": v[1], "install": v[2]} for k, v in DRIVER_HINTS.items()}, "sqlparse": HAS_SQLPARSE})
 
+        if action == "seed_practice_db":
+            res = seed_practice_db(req.get("path", ""), bool(req.get("reset", False)))
+            return ok(res)
+
+        if action == "seed_sandbox":
+            eng = req.get("engine", "sqlite")
+            cfg = req.get("config") or {"database": req.get("path", ""), "uri": req.get("path", "")}
+            res = seed_sandbox(eng, cfg, bool(req.get("reset", False)))
+            return ok(res)
+
+        if action in ("sandbox_status", "start_sandbox_container", "stop_sandbox_container"):
+            sdir = str(Path(__file__).resolve().parent)
+            if sdir not in sys.path:
+                sys.path.insert(0, sdir)
+            import setup_sql_sandbox as ssb  # type: ignore
+            if action == "sandbox_status":
+                return ok(ssb.get_status())
+            if action == "start_sandbox_container":
+                res = ssb.start_container(req.get("engine", ""))
+                return ok(res) if res.get("ok") else err(res.get("error", "Container start failed"))
+            if action == "stop_sandbox_container":
+                res = ssb.stop_container(req.get("engine"))
+                return ok(res) if res.get("ok") else err(res.get("error", "Container stop failed"))
+
         if action == "connect":
             cid = req["conn_id"]
             sess = ConnectionSession(cid, req.get("config", {}))
@@ -1376,7 +2136,15 @@ def handle_request(req: Dict[str, Any]) -> Dict[str, Any]:
                 if safety["dangerous"]:
                     return err("Blocked by Safe-Mode Guard: " + "; ".join(safety["reasons"]), blocked_safety=safety)
             results = sess.execute_query(sql, max_rows=max_rows)
-            return ok({"results": results, "in_tx": sess.in_tx, "auto_commit": sess.auto_commit})
+            qmeta = getattr(sess, "_last_query_meta", {})
+            return ok({
+                "results": results,
+                "in_tx": sess.in_tx,
+                "auto_commit": sess.auto_commit,
+                "schema_changed": bool(qmeta.get("schema_changed")),
+                "data_changed": bool(qmeta.get("data_changed")),
+                "active_db": qmeta.get("active_db", sess.database),
+            })
 
         if action == "explain":
             return ok(sess.explain(req.get("sql", ""), bool(req.get("analyze", False))))

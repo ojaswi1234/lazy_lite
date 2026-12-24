@@ -181,6 +181,7 @@ function ActivityBar:get_auth_label()
   local tname = (tdef and tdef.short) or "AGY"
 
   if cur_tool == "cloud_api" then return "API Key Manager" end
+  if cur_tool == "gemini" then return "Gemini / API Keys" end
   local email, _, is_cli_authed = get_agy_account_info()
   local is_authed = (inst and inst.auth_status == "logged_in") or is_cli_authed
 
@@ -380,10 +381,11 @@ function ActivityBar:on_mouse_pressed(button, x, y, clicks)
     local email, ini, is_cli_authed = get_agy_account_info()
     local is_authed = (inst and inst.auth_status == "logged_in") or is_cli_authed
     
-    local cur_tool = config.ai_sidebar and config.ai_sidebar.active_tool or "agy"
-    if cur_tool == "cloud_api" then
+    local cur_tool = config.ai_sidebar and config.ai_sidebar.active_tool or "cloud_api"
+    local get_sb = rawget(_G, "get_sidebar_node")
+    if cur_tool == "cloud_api" or cur_tool == "gemini" then
       if inst then
-        local sidebar = _G.get_sidebar_node and _G.get_sidebar_node(true)
+        local sidebar = get_sb and get_sb(true)
         if not sidebar or sidebar.active_view ~= inst then
           command.perform("antigravity:toggle")
         end

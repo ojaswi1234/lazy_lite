@@ -2724,10 +2724,16 @@ command.add(nil, {
   end,
 
   ["lsp:stop-servers"] = function()
+    config.plugins.lsp.is_enabled = false
     lsp.stop_servers()
+    local ac = package.loaded["plugins.autocomplete"]
+    if ac and ac.close then ac.close() end
+    local gt = package.loaded["plugins.ghost_text"]
+    if gt and gt.clear then gt.clear() end
   end,
 
   ["lsp:start-servers"] = function()
+    config.plugins.lsp.is_enabled = true
     lsp.start_servers()
   end,
 

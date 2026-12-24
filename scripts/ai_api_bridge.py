@@ -133,6 +133,7 @@ def load_keys():
         "anthropic": ["ANTHROPIC_API_KEY"],
         "ollama": ["OLLAMA_API_KEY", "OLLAMA_BASE_URL", "OLLAMA_HOST"],
         "elevenlabs": ["ELEVENLABS_API_KEY", "XI_API_KEY"],
+        "cloudflare": ["CLOUDFLARE_WORKERS_AI_KEY"],
     }
     for provider, env_vars in env_fallbacks.items():
         if not keys.get(provider):
@@ -141,6 +142,11 @@ def load_keys():
                 if val:
                     keys[provider] = val
                     break
+    if not keys.get("cloudflare"):
+        cf_acct = (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+        cf_tok = (os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+        if cf_acct and cf_tok:
+            keys["cloudflare"] = f"{cf_acct}|{cf_tok}"
     return keys
 
 def get_ollama_config(api_key):
@@ -249,12 +255,34 @@ def validate_single_key(p, api_key):
                 if _el_status("/v1/voices") == 200:
                     return p, "valid"
             return p, "expired"
+        elif p == "cloudflare":
+            raw = str(api_key or "").strip()
+            if "|" not in raw:
+                return p, "expired"
+            acct_id, tok = [part.strip() for part in raw.split("|", 1)]
+            if not acct_id or not tok:
+                return p, "expired"
+            url = f"https://api.cloudflare.com/client/v4/accounts/{acct_id}/ai/models/search?per_page=1"
+            headers = {"Authorization": f"Bearer {tok}"}
+            try:
+                import httpx
+                r = httpx.get(url, headers=headers, timeout=5.0)
+                return p, ("valid" if r.status_code == 200 else "expired")
+            except ImportError:
+                import urllib.request
+                import urllib.error
+                req = urllib.request.Request(url, headers=headers, method="GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        return p, ("valid" if int(resp.status) == 200 else "expired")
+                except urllib.error.HTTPError:
+                    return p, "expired"
     except Exception:
         return p, "expired"
     return p, "expired"
 
 def validate_keys(keys):
-    providers = ["gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute", "elevenlabs"]
+    providers = ["gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute", "cloudflare"]
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
         futures = {executor.submit(validate_single_key, p, keys.get(p, "")): p for p in providers}
@@ -5725,6 +5753,7 @@ def main():
     parser.add_argument("--autopilot", action="store_true")
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--no-editor-automation", action="store_true", help="Disable Lite XL editor UI automation while keeping coding/MCP tools active")
+    parser.add_argument("--plan-mode", action="store_true", help="Read-only task decomposition mode: inspects workspace and emits [PLAN_JSON:{...}] with sequential steps")
     parser.add_argument("--workspace", type=str)
     parser.add_argument("--team-config", type=str)
     parser.add_argument("--set-key", type=str)
@@ -5764,7 +5793,6 @@ def main():
         cmd_str = args.open_cli_terminal
         if sys.platform == "win32":
             import subprocess
-            import shutil
             banner = (
                 "echo ======================================================== & "
                 "echo   Aether / Antigravity CLI Authentication & "
@@ -7185,7 +7213,7 @@ def main():
 
     if args.get_keys:
         masked = {}
-        for p in ["gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute", "elevenlabs"]:
+        for p in ["gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute", "cloudflare"]:
             k = keys.get(p, "")
             if k:
                 if len(k) > 10:
@@ -7736,6 +7764,15 @@ def main():
             print(f"MISSING_API_KEY:{args.provider}", flush=True)
             sys.exit(1)
         _ensure_stdin_watchdog()
+        if args.plan_mode:
+            run_plan_agent(
+                provider=args.provider,
+                model_name=args.model,
+                api_key=api_key,
+                prompt=args.prompt or "",
+                workspace=args.workspace,
+            )
+            sys.exit(0)
         enable_t = False
         if args.disable_tools:
             enable_t = False
@@ -7760,6 +7797,157 @@ def main():
             no_editor_automation=args.no_editor_automation,
             disable_tools=args.disable_tools
         )
+
+def _extract_plan_json(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Extract and validate a structured sequential plan JSON object from LLM output."""
+    if not raw_text:
+        return None
+    candidates: List[str] = []
+    # Check fenced JSON block first
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", raw_text, flags=re.S | re.I):
+        candidates.append(m.group(1))
+    # Fallback: outermost {...} object
+    start = raw_text.find("{")
+    end = raw_text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(raw_text[start:end + 1])
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("steps"), list) and len(obj["steps"]) > 0:
+            clean_steps = []
+            for i, s in enumerate(obj["steps"][:8], start=1):
+                if isinstance(s, str):
+                    title = s.strip()[:90]
+                    detail = ""
+                elif isinstance(s, dict):
+                    title = str(s.get("title") or s.get("step") or f"Step {i}").strip()[:90]
+                    detail = str(s.get("detail") or s.get("description") or "").strip()[:320]
+                else:
+                    continue
+                if title:
+                    clean_steps.append({"id": i, "title": title, "detail": detail, "status": "pending"})
+            if clean_steps:
+                return {
+                    "title": str(obj.get("title") or "Execution Plan").strip()[:80],
+                    "summary": str(obj.get("summary") or "").strip()[:280],
+                    "steps": clean_steps,
+                }
+    return None
+
+
+def run_plan_agent(provider: str, model_name: Optional[str], api_key: Optional[str], prompt: str, workspace: Optional[str] = None) -> None:
+    """Strictly read-only on-demand planner (/plan): inspects repo, emits Markdown blueprint + [PLAN_JSON:{...}]."""
+    import asyncio
+    from langchain_core.messages import SystemMessage, HumanMessage
+    from langchain_core.tools import tool
+
+    ws = os.path.abspath(workspace) if workspace else os.getcwd()
+
+    @tool
+    def plan_list_dir(path: str = ".") -> str:
+        """List files and folders inside the workspace (read-only)."""
+        target = os.path.abspath(os.path.join(ws, path))
+        try:
+            items = sorted(os.listdir(target))[:120]
+            return "\n".join(items) if items else "(empty directory)"
+        except Exception as e:
+            return f"Error: {e}"
+
+    @tool
+    def plan_read_file(filepath: str, start_line: int = 1, end_line: int = 160) -> str:
+        """Read a slice of a file inside the workspace (read-only)."""
+        target = filepath if os.path.isabs(filepath) else os.path.join(ws, filepath)
+        try:
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            s = max(1, int(start_line or 1))
+            e = min(len(lines), int(end_line or (s + 159)))
+            return "".join(f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1))[:12000]
+        except Exception as ex:
+            return f"Error: {ex}"
+
+    read_tools = [plan_list_dir, plan_read_file]
+
+    sys_prompt = (
+        "You are an expert software planning agent running in STRICT READ-ONLY PLAN MODE.\n"
+        f"Active workspace: {ws}\n"
+        "Use `plan_list_dir` and `plan_read_file` if you need to inspect existing files (max 3 rounds). "
+        "Do NOT write code or claim you edited anything.\n"
+        "When ready, output ONLY a valid JSON object inside ```json ... ``` with this exact schema:\n"
+        "{\n"
+        '  "title": "Short plan title",\n'
+        '  "summary": "1-2 sentence approach summary",\n'
+        '  "steps": [\n'
+        '    {"id": 1, "title": "Short imperative step (3-7 words)", "detail": "Exact files and changes for this step"}\n'
+        "  ]\n"
+        "}\n"
+        "Keep steps sequential, concrete, and minimal (3 to 7 steps)."
+    )
+
+    async def _run() -> Optional[Dict[str, Any]]:
+        print("[STATUS:Inspecting workspace for plan]", flush=True)
+        base_llm = create_llm(provider, model_name, api_key)
+        if not base_llm:
+            print("Error: Unable to initialize selected AI model for /plan.", flush=True)
+            return None
+        tool_llm = base_llm.bind_tools(read_tools)
+        msgs = [SystemMessage(content=sys_prompt), HumanMessage(content=prompt)]
+        final_text = ""
+        for round_idx in range(4):
+            cur = tool_llm if round_idx < 3 else base_llm
+            try:
+                resp = await cur.ainvoke(msgs)
+            except Exception as ex:
+                if cur is tool_llm:
+                    resp = await base_llm.ainvoke(msgs)
+                else:
+                    print(f"Error generating plan: {ex}", flush=True)
+                    return None
+            tcs = getattr(resp, "tool_calls", None) or []
+            if not tcs and getattr(resp, "content", None):
+                tcs, clean_c = parse_pseudo_tool_calls(_msg_content_to_text(resp.content), available_tools=read_tools)
+                if tcs:
+                    resp.tool_calls = tcs
+                    resp.content = clean_c
+            if round_idx >= 3:
+                resp.tool_calls = []
+            msgs.append(resp)
+            if tcs and round_idx < 3:
+                for tc in tcs[:6]:
+                    name = tc.get("name", "")
+                    args_t = tc.get("args") or {}
+                    print(f"[STATUS:Planning ({name})]", flush=True)
+                    t_fn = plan_list_dir if name == "plan_list_dir" else (plan_read_file if name == "plan_read_file" else None)
+                    res_str = t_fn.invoke(args_t) if t_fn else f"Unknown tool: {name}"
+                    from langchain_core.messages import ToolMessage
+                    msgs.append(ToolMessage(content=str(res_str), tool_call_id=tc.get("id") or f"call_{round_idx}_{name}"))
+                continue
+            final_text = _msg_content_to_text(getattr(resp, "content", ""))
+            break
+
+        plan = _extract_plan_json(final_text)
+        if not plan:
+            print(final_text.strip() or "Could not build a structured plan. Try adding more detail after /plan.", flush=True)
+            return None
+
+        # Emit human-readable Markdown blueprint first, then machine-readable [PLAN_JSON:{...}] tag
+        md = [f"### 📋 Plan: {plan['title']}"]
+        if plan.get("summary"):
+            md.append(plan["summary"])
+        md.append("")
+        for st in plan["steps"]:
+            detail = f" — {st['detail']}" if st.get("detail") else ""
+            md.append(f"{st['id']}. **{st['title']}**{detail}")
+        md.append("\nExecuting steps sequentially (use **Pause** / **Skip** / **✕** in the plan bar if needed).")
+        print("\n".join(md), flush=True)
+        print(f"\n[PLAN_JSON:{json.dumps(plan, ensure_ascii=False)}]", flush=True)
+        return plan
+
+    asyncio.run(_run())
+
 
 if __name__ == "__main__":
     main()

@@ -9,6 +9,7 @@
 --   3. Language-specific multi-line idiom patterns (C, C++, Python, JS, TS, Go, Rust, Java, SQL, Lua, Bash, PHP, HTML, CSS)
 --   4. Best-ranked LSP / autocomplete suffix (strictly language-filtered via autocomplete.matches_filter)
 --   5. Proximity-scored single-word fallback (±80 lines)
+--   6. Optional toggleable Groq Cloud FIM (async, non-blocking, sensitive-file safe, LRU cached)
 --
 -- Keybindings:
 --   Tab         -> Accept full ghost suggestion (atomic undo + smart cursor spot)
@@ -24,6 +25,7 @@ local keymap    = require "core.keymap"
 local Doc       = require "core.doc"
 local DocView   = require "core.docview"
 local translate = require "core.doc.translate"
+local ok_proc, process = pcall(require, "process")
 
 local _DEFAULT_GHOST_COLOR = { 140, 148, 136, 155 }
 
@@ -35,6 +37,11 @@ config.plugins.ghost_text = common.merge({
   line_window = 120,
   word_window = 80,
   color = nil, -- uses dimmed style.syntax["comment"] by default
+  cloud_enabled = true,
+  cloud_model = "qwen/qwen3.8-27b",
+  cloud_debounce_sec = 0.55,
+  cloud_max_tokens = 96,
+  follow_lsp_state = true,
   config_spec = {
     name = "Ghost Text Autocomplete",
     {
@@ -53,6 +60,41 @@ config.plugins.ghost_text = common.merge({
       min = 1,
       max = 5,
     },
+    {
+      label = "Enable Cloud FIM (Groq)",
+      description = "Optional async multi-line code completion using your Groq API key (skips sensitive files).",
+      path = "cloud_enabled",
+      type = "toggle",
+      default = true,
+    },
+    {
+      label = "Cloud FIM Model",
+      description = "Groq model for inline Fill-in-the-Middle completions.",
+      path = "cloud_model",
+      type = "selection",
+      default = "qwen/qwen3.8-27b",
+      values = {
+        { "Qwen 3.8 27B (Fastest)", "qwen/qwen3.8-27b" },
+        { "GPT-OSS 20B",            "openai/gpt-oss-20b" },
+        { "GPT-OSS 120B (Larger)",  "openai/gpt-oss-120b" },
+      },
+    },
+    {
+      label = "Cloud Idle Debounce (s)",
+      description = "Idle delay before sending a Groq Cloud FIM request.",
+      path = "cloud_debounce_sec",
+      type = "number",
+      default = 0.55,
+      min = 0.25,
+      max = 2.0,
+    },
+    {
+      label = "Pause When LSP Is Stopped",
+      description = "Automatically disable all ghost text (local + Groq FIM) and cancel in-flight requests when LSP is shut down.",
+      path = "follow_lsp_state",
+      type = "toggle",
+      default = true,
+    },
   }
 }, config.plugins.ghost_text)
 
@@ -63,7 +105,7 @@ local ghost = {
   text = nil,        -- exact text to insert (without cursor sentinel)
   cursor_offset = nil, -- optional byte offset from insert start where cursor lands
   lines = {},        -- display lines
-  source = nil,      -- "struct" | "line" | "pattern" | "lsp" | "word"
+  source = nil,      -- "struct" | "line" | "pattern" | "lsp" | "word" | "cloud"
   active = false,
 }
 
@@ -584,10 +626,15 @@ end
 --------------------------------------------------------------------------------
 -- Master Ghost Text Computer (returns text, cursor_offset, source)
 --------------------------------------------------------------------------------
+local function is_lsp_disabled()
+  if config.plugins.ghost_text.follow_lsp_state == false then return false end
+  return config.plugins.lsp ~= nil and config.plugins.lsp.is_enabled == false
+end
+
 local function compute_ghost_text(doc, line, col)
   if not config.plugins.ghost_text.enabled then return nil end
+  if is_lsp_disabled() then return nil end
   if not is_editor_doc(doc) then return nil end
-  if is_ac_open() then return nil end
 
   local line_text = (doc.lines[line] or ""):gsub("[\r\n]+$", "")
   local prefix_on_line = line_text:sub(1, math.max(0, col - 1))
@@ -658,33 +705,317 @@ local function compute_ghost_text(doc, line, col)
   return nil
 end
 
+-- Tier 6: Optional async Groq Cloud Fill-in-the-Middle (FIM)
+local CLOUD_CACHE_MAX = 30
+local CLOUD_BACKOFF_SEC = 20.0
+local CLOUD_PREFIX_LINES = 30
+local CLOUD_SUFFIX_LINES = 10
+local CLOUD_PREFIX_MAX_CHARS = 1200
+local CLOUD_SUFFIX_MAX_CHARS = 500
+
+local cloud_gen = 0
+local cloud_proc = nil
+local cloud_req_path = nil
+local cloud_backoff_until = 0
+local cloud_cache_order = {}
+local cloud_cache_map = {}
+
+local function resolve_python_bin()
+  if PLATFORM == "Windows" then
+    for _, p in ipairs({
+      "C:\\Python314\\python.exe",
+      "C:\\Python313\\python.exe",
+      "C:\\Python312\\python.exe",
+      "C:\\Python311\\python.exe",
+      "C:\\Python310\\python.exe",
+    }) do
+      if system.get_file_info(p) then return p end
+    end
+    return "python"
+  end
+  return "python3"
+end
+
+local function is_sensitive_file(filename)
+  if not filename or filename == "" then return false end
+  local base = filename:match("([^/\\]+)$") or filename
+  local low = base:lower()
+  if low == ".env" or low:match("^%.env%.") or low:match("%.env$") then return true end
+  if low == "ai_api_keys.json" or low == "mcp_config.json" then return true end
+  if low:match("^id_rsa") or low:match("^id_ed25519") then return true end
+  if low:match("%.pem$") or low:match("%.key$") then return true end
+  if low:match("_key") or low:match("secret") or low:match("credential")
+     or low:match("token") or low:match("password") then
+    return true
+  end
+  return false
+end
+
+local function cloud_cache_get(key)
+  local val = cloud_cache_map[key]
+  if val == nil then return nil end
+  for i = #cloud_cache_order, 1, -1 do
+    if cloud_cache_order[i] == key then
+      table.remove(cloud_cache_order, i)
+      break
+    end
+  end
+  cloud_cache_order[#cloud_cache_order + 1] = key
+  return val
+end
+
+local function cloud_cache_put(key, val)
+  if cloud_cache_map[key] ~= nil then
+    for i = #cloud_cache_order, 1, -1 do
+      if cloud_cache_order[i] == key then
+        table.remove(cloud_cache_order, i)
+        break
+      end
+    end
+  elseif #cloud_cache_order >= CLOUD_CACHE_MAX then
+    local oldest = table.remove(cloud_cache_order, 1)
+    if oldest then cloud_cache_map[oldest] = nil end
+  end
+  cloud_cache_order[#cloud_cache_order + 1] = key
+  cloud_cache_map[key] = val
+end
+
+local function clear_cloud_cache()
+  cloud_cache_order = {}
+  cloud_cache_map = {}
+end
+
+local function cancel_cloud()
+  cloud_gen = cloud_gen + 1
+  if cloud_proc then
+    local p = cloud_proc
+    cloud_proc = nil
+    pcall(function()
+      if p:running() then p:terminate() end
+    end)
+    pcall(function()
+      if p:running() then p:kill() end
+    end)
+  end
+  if cloud_req_path then
+    local rp = cloud_req_path
+    cloud_req_path = nil
+    pcall(os.remove, rp)
+  end
+end
+
+local function set_active_ghost(doc, line, col, text, cursor_offset, source)
+  ghost.doc = doc
+  ghost.line = line
+  ghost.col = col
+  ghost.text = text
+  ghost.cursor_offset = cursor_offset
+  ghost.source = source
+  ghost.lines = {}
+  for l in (text .. "\n"):gmatch("(.-)\n") do
+    table.insert(ghost.lines, l)
+  end
+  ghost.active = true
+  core.redraw = true
+end
+
+local function build_fim_context(doc, line, col)
+  local line_text = (doc.lines[line] or ""):gsub("[\r\n]+$", "")
+  local pre_start = math.max(1, line - CLOUD_PREFIX_LINES)
+  local pre_parts = {}
+  for l = pre_start, line - 1 do
+    pre_parts[#pre_parts + 1] = (doc.lines[l] or ""):gsub("[\r\n]+$", "")
+  end
+  pre_parts[#pre_parts + 1] = line_text:sub(1, math.max(0, col - 1))
+  local prefix = table.concat(pre_parts, "\n")
+  if #prefix > CLOUD_PREFIX_MAX_CHARS then
+    prefix = prefix:sub(#prefix - CLOUD_PREFIX_MAX_CHARS + 1)
+  end
+
+  local suf_end = math.min(#doc.lines, line + CLOUD_SUFFIX_LINES)
+  local suf_parts = { line_text:sub(col) }
+  for l = line + 1, suf_end do
+    suf_parts[#suf_parts + 1] = (doc.lines[l] or ""):gsub("[\r\n]+$", "")
+  end
+  local suffix = table.concat(suf_parts, "\n")
+  if #suffix > CLOUD_SUFFIX_MAX_CHARS then
+    suffix = suffix:sub(1, CLOUD_SUFFIX_MAX_CHARS)
+  end
+  return prefix, suffix
+end
+
+local function can_trigger_cloud(doc, line, col)
+  if not config.plugins.ghost_text.enabled then return false end
+  if not config.plugins.ghost_text.cloud_enabled then return false end
+  if is_lsp_disabled() then return false end
+  if not ok_proc or not process then return false end
+  if not is_editor_doc(doc) then return false end
+  if is_sensitive_file(doc.filename) then return false end
+  if system.get_time() < cloud_backoff_until then return false end
+  local line_text = (doc.lines[line] or ""):gsub("[\r\n]+$", "")
+  local prefix_on_line = line_text:sub(1, math.max(0, col - 1))
+  local after_cursor = line_text:sub(col)
+  if after_cursor ~= "" and not after_cursor:match("^[%)%]%};'\"%s>]*$") then
+    return false
+  end
+  -- Skip bare comment markers before any hint text is typed
+  local trimmed_pre = prefix_on_line:match("^%s*(.-)%s*$") or ""
+  if trimmed_pre == "//" or trimmed_pre == "#" or trimmed_pre == "--"
+     or trimmed_pre == "/*" or trimmed_pre == "<!--" or trimmed_pre == "///" then
+    return false
+  end
+  return true
+end
+
+local function schedule_cloud_fim(doc, line, col)
+  cancel_cloud()
+  if not can_trigger_cloud(doc, line, col) then return end
+
+  local prefix, suffix = build_fim_context(doc, line, col)
+  local non_ws = prefix:gsub("%s+", "")
+  if #non_ws < 6 then return end
+
+  local lang = get_file_lang(doc)
+  local model = config.plugins.ghost_text.cloud_model or "qwen/qwen3.8-27b"
+  local pre_key = prefix:sub(math.max(1, #prefix - 200))
+  local suf_key = suffix:sub(1, 80)
+  local cache_key = lang .. "|" .. model .. "|" .. pre_key .. "|" .. suf_key
+
+  local cached = cloud_cache_get(cache_key)
+  if cached and #cached > 0 then
+    set_active_ghost(doc, line, col, cached, nil, "cloud")
+    return
+  end
+
+  local script_path = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "ghost_text_groq.py"
+  if not system.get_file_info(script_path) then return end
+
+  local my_gen = cloud_gen
+  local wait_sec = math.max(0.15, tonumber(config.plugins.ghost_text.cloud_debounce_sec) or 0.55)
+  local max_tokens = math.max(32, math.min(256, tonumber(config.plugins.ghost_text.cloud_max_tokens) or 96))
+  local fname = doc.filename and (doc.filename:match("([^/\\]+)$") or doc.filename) or ("untitled." .. lang)
+
+  core.add_thread(function()
+    coroutine.yield(wait_sec)
+    if my_gen ~= cloud_gen then return end
+    if not can_trigger_cloud(doc, line, col) then return end
+    if not (core.active_view and core.active_view.doc == doc) then return end
+    local l1, c1, l2, c2 = doc:get_selection()
+    if l1 ~= l2 or c1 ~= c2 or l1 ~= line or c1 ~= col then return end
+
+    local ok_j, json = pcall(require, "plugins.lsp.json")
+    if not ok_j or not json or not json.encode or not json.decode then return end
+
+    local tmpdir = USERDIR .. PATHSEP .. "tempfiles"
+    if common.mkdirp then pcall(common.mkdirp, tmpdir) end
+    local req_path = tmpdir .. PATHSEP .. ("ghost_groq_req_%d.json"):format(my_gen)
+    local payload = json.encode({
+      prefix = prefix,
+      suffix = suffix,
+      language = lang,
+      filename = fname,
+      model = model,
+      max_tokens = max_tokens,
+    })
+    local fh = io.open(req_path, "wb")
+    if not fh then return end
+    fh:write(payload)
+    fh:close()
+    cloud_req_path = req_path
+
+    local proc = process.start(
+      { resolve_python_bin(), "-u", script_path, req_path },
+      {
+        stdin = process.REDIRECT_DISCARD,
+        stdout = process.REDIRECT_PIPE,
+        stderr = process.REDIRECT_PIPE,
+      }
+    )
+    if not proc then
+      pcall(os.remove, req_path)
+      if cloud_req_path == req_path then cloud_req_path = nil end
+      return
+    end
+    if my_gen ~= cloud_gen then
+      pcall(function() if proc:running() then proc:terminate() end end)
+      pcall(os.remove, req_path)
+      return
+    end
+    cloud_proc = proc
+
+    local out = ""
+    local deadline = system.get_time() + 8.0
+    while proc:running() do
+      if my_gen ~= cloud_gen or system.get_time() > deadline then
+        pcall(function() proc:terminate() end)
+        pcall(function() if proc:running() then proc:kill() end end)
+        if cloud_proc == proc then cloud_proc = nil end
+        pcall(os.remove, req_path)
+        if cloud_req_path == req_path then cloud_req_path = nil end
+        return
+      end
+      local ch = proc:read_stdout(16384)
+      if ch and #ch > 0 then out = out .. ch end
+      coroutine.yield(0.02)
+    end
+    while true do
+      local ch = proc:read_stdout(16384)
+      if not ch or #ch == 0 then break end
+      out = out .. ch
+    end
+    if cloud_proc == proc then cloud_proc = nil end
+    if cloud_req_path == req_path then cloud_req_path = nil end
+    pcall(os.remove, req_path)
+
+    if my_gen ~= cloud_gen then return end
+    if not out:match("%S") then return end
+    local pok, parsed = pcall(json.decode, out)
+    if not pok or type(parsed) ~= "table" then return end
+
+    if parsed.rate_limited == true then
+      cloud_backoff_until = system.get_time() + CLOUD_BACKOFF_SEC
+      return
+    end
+    if parsed.ok ~= true or type(parsed.text) ~= "string" or #parsed.text == 0 then
+      return
+    end
+
+    cloud_cache_put(cache_key, parsed.text)
+
+    if not can_trigger_cloud(doc, line, col) then return end
+    if not (core.active_view and core.active_view.doc == doc) then return end
+    local cl1, cc1, cl2, cc2 = doc:get_selection()
+    if cl1 ~= cl2 or cc1 ~= cc2 or cl1 ~= line or cc1 ~= col then return end
+
+    set_active_ghost(doc, line, col, parsed.text, nil, "cloud")
+  end)
+end
+
 local function update_ghost(doc)
   if not doc then
     clear_ghost()
+    cancel_cloud()
     return
   end
   local line1, col1, line2, col2 = doc:get_selection()
   if line1 ~= line2 or col1 ~= col2 then
     clear_ghost()
+    cancel_cloud()
     return
   end
 
   local candidate, c_off, src = compute_ghost_text(doc, line1, col1)
   if candidate and #candidate > 0 then
-    ghost.doc = doc
-    ghost.line = line1
-    ghost.col = col1
-    ghost.text = candidate
-    ghost.cursor_offset = c_off
-    ghost.source = src
-    ghost.lines = {}
-    for l in (candidate .. "\n"):gmatch("(.-)\n") do
-      table.insert(ghost.lines, l)
+    set_active_ghost(doc, line1, col1, candidate, c_off, src)
+    -- Strong local hits (struct/line/pattern/lsp) don't trigger cloud FIM
+    if src == "word" then
+      schedule_cloud_fim(doc, line1, col1)
+    else
+      cancel_cloud()
     end
-    ghost.active = true
-    core.redraw = true
   else
     clear_ghost()
+    schedule_cloud_fim(doc, line1, col1)
   end
 end
 
@@ -695,6 +1026,13 @@ local ghost_pending_time = 0
 local ghost_worker_running = false
 
 local function schedule_ghost_update(doc)
+  if is_lsp_disabled() then
+    ghost_gen = ghost_gen + 1
+    ghost_pending_doc = nil
+    clear_ghost()
+    cancel_cloud()
+    return
+  end
   ghost_gen = ghost_gen + 1
   ghost_pending_doc = doc
   local deb = config.plugins.ghost_text.debounce_sec or 0.08
@@ -723,12 +1061,45 @@ local function schedule_ghost_update(doc)
   end
 end
 
--- Hook Document changes to update ghost text
+-- Compute (line, col) after advancing `byte_offset` bytes inside `inserted_text` from `(start_line, start_col)`
+local function advance_pos(start_line, start_col, inserted_text, byte_offset)
+  local slice = byte_offset and inserted_text:sub(1, byte_offset) or inserted_text
+  local nl = 0
+  local last_nl = 0
+  for pos in slice:gmatch("()\n") do
+    nl = nl + 1
+    last_nl = pos
+  end
+  if nl == 0 then
+    return start_line, start_col + #slice
+  end
+  return start_line + nl, (#slice - last_nl) + 1
+end
+
+-- Hook Document changes to update ghost text (with zero-API continuation slicing)
 local doc_raw_insert = Doc.raw_insert
 function Doc:raw_insert(line, col, text, undo_stack, time)
-  doc_raw_insert(self, line, col, text, undo_stack, time)
-  if is_editor_doc(self) and self == (core.active_view and core.active_view.doc) then
-    schedule_ghost_update(self)
+  local sliced = false
+  -- Guard against huge pastes while keeping normal typing & accept-word slicing instant
+  if not is_lsp_disabled()
+     and is_editor_doc(self) and self == (core.active_view and core.active_view.doc)
+     and ghost.active and ghost.doc == self and ghost.line == line and ghost.col == col
+     and ghost.text and text and #text > 0 and #text <= 64
+     and ghost.text:sub(1, #text) == text then
+    local rest = ghost.text:sub(#text + 1)
+    if #rest > 0 then
+      local fl, fc = advance_pos(line, col, text, #text)
+      local src = ghost.source
+      doc_raw_insert(self, line, col, text, undo_stack, time)
+      set_active_ghost(self, fl, fc, rest, nil, src)
+      sliced = true
+    end
+  end
+  if not sliced then
+    doc_raw_insert(self, line, col, text, undo_stack, time)
+    if is_editor_doc(self) and self == (core.active_view and core.active_view.doc) then
+      schedule_ghost_update(self)
+    end
   end
 end
 
@@ -744,8 +1115,11 @@ end
 local doc_set_selection = Doc.set_selection
 function Doc:set_selection(line1, col1, line2, col2, swap)
   doc_set_selection(self, line1, col1, line2, col2, swap)
-  if ghost.active and (ghost.line ~= line1 or ghost.col ~= col1 or ghost.doc ~= self or not is_editor_doc(self)) then
-    clear_ghost()
+  if (ghost.active or cloud_proc) and (ghost.line ~= line1 or ghost.col ~= col1 or ghost.doc ~= self or not is_editor_doc(self)) then
+    if ghost.active and (ghost.line ~= line1 or ghost.col ~= col1 or ghost.doc ~= self or not is_editor_doc(self)) then
+      clear_ghost()
+    end
+    cancel_cloud()
   end
 end
 
@@ -758,10 +1132,10 @@ local function get_ghost_color()
   return _DEFAULT_GHOST_COLOR
 end
 
--- Render Ghost Text Inline (always hidden when autocomplete popup is open!)
+-- Render Ghost Text Inline (stays visible even while autocomplete popup is open, like VS Code)
 local old_draw_line_text = DocView.draw_line_text
 function DocView:draw_line_text(line, x, y)
-  if is_ac_open() or not (ghost.active and ghost.doc == self.doc and core.active_view == self and is_editor_doc(self.doc) and line == ghost.line and ghost.lines and #ghost.lines > 0) then
+  if not (ghost.active and ghost.doc == self.doc and core.active_view == self and is_editor_doc(self.doc) and line == ghost.line and ghost.lines and #ghost.lines > 0) then
     return old_draw_line_text(self, line, x, y)
   end
 
@@ -864,26 +1238,20 @@ function DocView:draw_overlay()
   end
 end
 
--- Compute (line, col) after advancing `byte_offset` bytes inside `inserted_text` from `(start_line, start_col)`
-local function advance_pos(start_line, start_col, inserted_text, byte_offset)
-  local slice = byte_offset and inserted_text:sub(1, byte_offset) or inserted_text
-  local nl = 0
-  local last_nl = 0
-  for pos in slice:gmatch("()\n") do
-    nl = nl + 1
-    last_nl = pos
-  end
-  if nl == 0 then
-    return start_line, start_col + #slice
-  end
-  return start_line + nl, (#slice - last_nl) + 1
-end
-
 -- Commands & Predicates for Tab Accept, Ctrl+Right Accept Word, Esc Reject
 local function has_ghost()
   local av = core.active_view
   if not av or not is_editor_doc(av.doc) then return false end
   if is_ac_open() then return false end
+  return ghost.active
+     and (av:is(DocView) or av:extends(DocView))
+     and av.doc == ghost.doc
+     and ghost.text ~= nil
+end
+
+local function has_ghost_any()
+  local av = core.active_view
+  if not av or not is_editor_doc(av.doc) then return false end
   return ghost.active
      and (av:is(DocView) or av:extends(DocView))
      and av.doc == ghost.doc
@@ -903,10 +1271,17 @@ command.add(has_ghost, {
     doc:set_selection(fl, fc, fl, fc)
   end,
 
+  ["ghost-text:reject"] = function()
+    if has_ghost() then clear_ghost() end
+  end
+})
+
+command.add(has_ghost_any, {
   ["ghost-text:accept-word"] = function()
-    if not has_ghost() then return end
+    if not has_ghost_any() then return end
     local text = ghost.text
     local doc = ghost.doc
+    local src = ghost.source
     local l, c = ghost.line, ghost.col
     -- Take leading whitespace + next word/token (up to newline)
     local chunk = text:match("^([^\n%w_]*[%w_]+)") or text:match("^(%s+)") or text:sub(1, 1)
@@ -917,23 +1292,13 @@ command.add(has_ghost, {
     local fl, fc = advance_pos(l, c, chunk, #chunk)
     doc:set_selection(fl, fc, fl, fc)
     if #rest > 0 then
-      ghost.doc = doc
-      ghost.line = fl
-      ghost.col = fc
-      ghost.text = rest
-      ghost.cursor_offset = nil
-      ghost.lines = {}
-      for gl in (rest .. "\n"):gmatch("(.-)\n") do
-        table.insert(ghost.lines, gl)
-      end
-      ghost.active = true
-      core.redraw = true
+      -- Cancel any debounce scheduled by doc:insert so the remaining cloud/multi-line ghost stays intact
+      ghost_gen = ghost_gen + 1
+      ghost_pending_doc = nil
+      cancel_cloud()
+      set_active_ghost(doc, fl, fc, rest, nil, src)
     end
   end,
-
-  ["ghost-text:reject"] = function()
-    if has_ghost() then clear_ghost() end
-  end
 })
 
 keymap.add {
@@ -943,7 +1308,26 @@ keymap.add {
 }
 
 return {
-  clear = clear_ghost,
+  clear = function()
+    clear_ghost()
+    cancel_cloud()
+  end,
   update = update_ghost,
   compute = compute_ghost_text,
+  is_sensitive_file = is_sensitive_file,
+  clear_cloud_cache = clear_cloud_cache,
+  cloud_status = function()
+    return {
+      enabled = config.plugins.ghost_text.cloud_enabled,
+      model = config.plugins.ghost_text.cloud_model,
+      backoff_remaining = math.max(0, cloud_backoff_until - system.get_time()),
+      cache_size = #cloud_cache_order,
+      in_flight = (cloud_proc ~= nil),
+    }
+  end,
+  _test_set_backoff = function(sec)
+    cloud_backoff_until = system.get_time() + (sec or 0)
+  end,
+  _test_set_ghost = set_active_ghost,
+  _test_get_ghost = function() return ghost end,
 }

@@ -45,6 +45,8 @@ config.plugins.autocomplete = common.merge({
   ml_ranking = true,
   ml_stars = true,
   import_autocomplete = true,
+  follow_lsp_state = true,
+  snippets_on_manual_only = true,
   config_spec = {
     name = "Autocomplete",
     {
@@ -68,6 +70,20 @@ config.plugins.autocomplete = common.merge({
       type = "toggle",
       default = true,
     },
+    {
+      label = "Pause When LSP Is Stopped",
+      description = "Automatically close and suppress autocomplete popup and snippets when LSP is shut down.",
+      path = "follow_lsp_state",
+      type = "toggle",
+      default = true,
+    },
+    {
+      label = "Show Snippets Only on Ctrl+Space",
+      description = "Hide snippet suggestions during normal typing and show them when you press Ctrl+Space (VS Code-style).",
+      path = "snippets_on_manual_only",
+      type = "toggle",
+      default = true,
+    },
   },
 }, config.plugins.autocomplete)
 
@@ -79,6 +95,7 @@ autocomplete.icons = {}
 autocomplete.on_close = nil
 
 local triggered_manually = false
+local manual_snippet_session = false
 local partial = ""
 local suggestions_offset = 1
 local suggestions_idx = 1
@@ -377,13 +394,18 @@ local function get_active_view()
   return nil
 end
 
-local function get_partial_symbol()
+local function get_partial_symbol(opt_line, opt_col)
   local av = get_active_view()
   if not av or not av.doc then return "" end
   local doc = av.doc
-  local line, col = doc:get_selection()
+  local line, col
+  if opt_line and opt_col then
+    line, col = opt_line, opt_col
+  else
+    line, col = doc:get_selection()
+  end
   local line_text = doc.lines[line] or ""
-  local before = line_text:sub(1, col - 1)
+  local before = line_text:sub(1, math.max(0, col - 1))
   local sym = before:match("([%a_!%$][%w_%-%$]*)$") or before:match("([%w_%-%$]+)$") or ""
   return sym
 end
@@ -401,12 +423,29 @@ local function is_member_access_at(doc, line, col, partial_str)
   return false
 end
 
+local function is_snippet_item(it)
+  if type(it) ~= "table" then return false end
+  local info = type(it.info) == "string" and it.info:lower() or ""
+  -- Never hide real LSP methods/functions/types that merely use snippet parameter placeholders
+  if info == "method" or info == "function" or info == "constructor"
+     or info == "class" or info == "field" or info == "property"
+     or info == "variable" or info == "module" or info == "interface"
+     or info == "struct" or info == "enum" or info == "constant" then
+    return false
+  end
+  if info == "snippet" or info:find("snippet", 1, true) then return true end
+  if it.is_snippet == true then return true end
+  if it.snippet_fn ~= nil then return true end
+  return false
+end
+
 local function reset_suggestions()
   local had_suggestions = #suggestions > 0
   suggestions_offset = 1
   suggestions_idx = 1
   suggestions = {}
   triggered_manually = false
+  manual_snippet_session = false
   box_rect = { x = 0, y = 0, w = 0, h = 0 }
 
   local av = get_active_view()
@@ -472,13 +511,8 @@ local function matches_filter(filename, syntax_name, pattern)
     local ok, hit = pcall(function() return fn_low:find(pat_low) end)
     if ok and hit then return true end
     -- If file has a known extension, strictly reject non-matching extension patterns
+    -- (Never let canonical alias fallback cross-contaminate e.g. C++ `%.h$` into `.c` files!)
     if has_ext and (EXT_TO_CANON[file_ext or ""] or fn_low:match("dockerfile$")) then
-      -- Still allow exact canonical header/source match (e.g., .c/.h <-> C)
-      local f_canon = doc_lang_key(fn, syntax_name)
-      local p_canon = pattern_to_canon(pattern)
-      if p_canon then
-        return f_canon == p_canon
-      end
       return false
     end
   end
@@ -497,7 +531,7 @@ end
 autocomplete.matches_filter = matches_filter
 autocomplete.doc_lang_key = doc_lang_key
 
-local function update_suggestions()
+local function update_suggestions(opt_line, opt_col)
   local av = get_active_view()
   if not av or not av.doc then return end
   local doc = av.doc
@@ -505,7 +539,12 @@ local function update_suggestions()
   local syntax_name = doc.syntax and doc.syntax.name or ""
 
   -- Detect member access (`.`, `->`, `::`, Lua `:`) and import contexts
-  local line, col = doc:get_selection()
+  local line, col
+  if opt_line and opt_col then
+    line, col = opt_line, opt_col
+  else
+    line, col = doc:get_selection()
+  end
   local import_ctx = (import_ac and config.plugins.autocomplete.import_autocomplete ~= false)
     and import_ac.detect_context(doc, line, col) or nil
   local is_strict_import = import_ctx ~= nil and import_ctx.strict == true
@@ -516,6 +555,7 @@ local function update_suggestions()
 
   local all_items = {}
   local has_lsp_items = false
+  local allow_snippets = (config.plugins.autocomplete.snippets_on_manual_only == false) or manual_snippet_session
 
   -- 0. Project-local import & export helper (instant, works before LSP warms up)
   if import_ac and config.plugins.autocomplete.import_autocomplete ~= false then
@@ -529,7 +569,9 @@ local function update_suggestions()
   for _, v in pairs(autocomplete.map_manually) do
     if matches_filter(filename, syntax_name, v.files) then
       for _, item in pairs(v.items) do
-        table.insert(all_items, item)
+        if allow_snippets or not is_snippet_item(item) then
+          table.insert(all_items, item)
+        end
         has_lsp_items = true
       end
     end
@@ -558,11 +600,13 @@ local function update_suggestions()
       end
     end
 
-    -- 3. Registered plugins, snippets, and open-docs symbols
+    -- 3. Registered plugins, snippets (manual Ctrl+Space by default), and open-docs symbols
     for _, v in pairs(autocomplete.map) do
       if matches_filter(filename, syntax_name, v.files) then
         for _, item in pairs(v.items) do
-          table.insert(all_items, item)
+          if allow_snippets or not is_snippet_item(item) then
+            table.insert(all_items, item)
+          end
         end
       end
     end
@@ -983,19 +1027,33 @@ local function is_assessment_active()
   return _cached_assessment_mod ~= nil and _cached_assessment_mod.is_active and _cached_assessment_mod.is_active() or false
 end
 
-local function show_autocomplete()
+local function is_lsp_disabled()
+  if config.plugins.autocomplete.follow_lsp_state == false then return false end
+  return config.plugins.lsp ~= nil and config.plugins.lsp.is_enabled == false
+end
+
+local function show_autocomplete(opt_line, opt_col)
+  if is_lsp_disabled() then
+    if #suggestions > 0 then reset_suggestions() end
+    return
+  end
   local av = get_active_view()
   if av and av.doc and not is_command_view_active() and not is_assessment_active() then
-    local line, col = av.doc:get_selection()
+    local line, col
+    if opt_line and opt_col then
+      line, col = opt_line, opt_col
+    else
+      line, col = av.doc:get_selection()
+    end
     local import_ctx = (import_ac and config.plugins.autocomplete.import_autocomplete ~= false)
       and import_ac.detect_context(av.doc, line, col) or nil
     if import_ctx and import_ctx.strict then
       partial = import_ctx.partial or ""
-      update_suggestions()
-      last_line, last_col = av.doc:get_selection()
+      update_suggestions(line, col)
+      last_line, last_col = line, col
       return
     end
-    partial = get_partial_symbol()
+    partial = get_partial_symbol(line, col)
     local is_member_access = is_member_access_at(av.doc, line, col, partial)
     if is_member_access and not triggered_manually then
       -- Clear stale non-LSP popup; LSP completion will reopen with real member symbols
@@ -1005,8 +1063,8 @@ local function show_autocomplete()
     local min_len = config.plugins.autocomplete.min_len or 1
 
     if #partial >= min_len or triggered_manually then
-      update_suggestions()
-      last_line, last_col = av.doc:get_selection()
+      update_suggestions(line, col)
+      last_line, last_col = line, col
     else
       reset_suggestions()
     end
@@ -1126,13 +1184,28 @@ RootView.on_mouse_moved = function(self, x, y, dx, dy)
   return old_root_view_on_mouse_moved(self, x, y, dx, dy)
 end
 
+local function advance_insert_pos(line, col, text)
+  if not text or text == "" then return line, col end
+  local nl, last_nl = 0, 0
+  for pos in text:gmatch("()\n") do
+    nl = nl + 1
+    last_nl = pos
+  end
+  if nl == 0 then
+    return line, col + #text
+  end
+  return line + nl, (#text - last_nl) + 1
+end
+
 local doc_raw_insert = Doc.raw_insert
 function Doc:raw_insert(line, col, text, undo_stack, time)
   doc_raw_insert(self, line, col, text, undo_stack, time)
   if core.active_view and core.active_view.doc ~= self then return end
   local av = get_active_view()
   if av and av.doc == self and not is_command_view_active() then
-    show_autocomplete()
+    -- Doc:raw_insert runs BEFORE Doc:text_input calls move_to_cursor; pass exact post-insert cursor!
+    local l_after, c_after = advance_insert_pos(line, col, text)
+    show_autocomplete(l_after, c_after)
   end
 end
 
@@ -1142,7 +1215,8 @@ function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
   if core.active_view and core.active_view.doc ~= self then return end
   local av = get_active_view()
   if av and av.doc == self and not is_command_view_active() then
-    show_autocomplete()
+    -- Doc:raw_remove runs BEFORE cursor updates; pass exact post-remove cursor!
+    show_autocomplete(line1, col1)
   elseif #suggestions > 0 then
     reset_suggestions()
   end
@@ -1193,6 +1267,10 @@ end
 
 -- Public APIs
 function autocomplete.open(on_close)
+  if is_lsp_disabled() then
+    reset_suggestions()
+    return
+  end
   triggered_manually = true
   if on_close then
     autocomplete.on_close = on_close
@@ -1215,13 +1293,20 @@ function autocomplete.is_open()
 end
 
 function autocomplete.complete(completions, on_close)
+  if is_lsp_disabled() then
+    reset_suggestions()
+    return
+  end
+  local keep_manual = manual_snippet_session
   reset_suggestions()
+  manual_snippet_session = keep_manual
   autocomplete.map_manually = {}
   autocomplete.add(completions, true)
   autocomplete.open(on_close)
 end
 
 function autocomplete.can_complete()
+  if is_lsp_disabled() then return false end
   if #partial >= (config.plugins.autocomplete.min_len or 1) then return true end
   local av = get_active_view()
   if av and av.doc and import_ac and config.plugins.autocomplete.import_autocomplete ~= false then
@@ -1241,6 +1326,11 @@ end
 
 command.add(nil, {
   ["autocomplete:trigger"] = function()
+    if is_lsp_disabled() then
+      reset_suggestions()
+      return
+    end
+    manual_snippet_session = true
     autocomplete.open()
     local av = core.active_view
     if av and av.doc then
@@ -1338,5 +1428,9 @@ keymap.add {
   ["down"]   = "autocomplete:next",
   ["escape"] = "autocomplete:cancel",
 }
+
+-- Test/introspection hooks (lightweight, read-only)
+autocomplete._is_snippet_item = is_snippet_item
+autocomplete._get_suggestions = function() return suggestions end
 
 return autocomplete

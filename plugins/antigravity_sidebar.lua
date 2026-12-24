@@ -970,16 +970,17 @@ config.antigravity = {
 -- config.ai_sidebar holds detected tools and per-tool state (model, session)
 config.ai_sidebar = config.ai_sidebar or {}
 local _ai_sidebar_defaults = {
-  active_tool   = "agy",   -- id of currently selected tool
+  active_tool   = "cloud_api", -- default to Cloud API (NVIDIA provider)
   detected      = {},       -- map: id → { bin = path }
   detected_list = {},       -- ordered list of detected tool descriptors
   -- Per-tool state (model selection, last session)
   tool_state    = {},
   -- Custom tools added by user via + button
   custom_tools  = {},
-  no_editor_auto = false,   -- stop AI from automating Lite XL editor UI while keeping tools & MCP active
-  voice_tts      = false,   -- read aloud final output via ElevenLabs (auto-enabled on Voice Mode prompts)
+  no_editor_auto = true,    -- editor UI automation disabled by default (tools & MCP remain active; click EdAuto to enable)
+  voice_tts      = false,   -- read aloud final output via free Edge Neural TTS (auto-enabled in Interview Mode)
   voice_auto_submit = true, -- auto-submit high-confidence Voice transcripts after pause (false = review before sending)
+  voice_stt_backend = "auto", -- "auto" (Cloudflare Workers AI -> Groq), "cloudflare", "groq", "gemini", "local", or "win"
   elevenlabs_voice_id  = "EXAVITQu4vr4xnSDxMaL",
   elevenlabs_speed     = 1.0,
   elevenlabs_stability = 0.52,
@@ -3224,6 +3225,66 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
     core.redraw = true
     self:_run_image_gen_action(tab, ai_sess, card, "generate")
     return
+  elseif prompt == "/plan" or prompt:match("^/plan%s+(.*)$") then
+    local arg = (prompt:match("^/plan%s+(.*)$") or ""):match("^%s*(.-)%s*$")
+    local tab = self:state()
+    if arg == "" then
+      local msg
+      if tab.plan and tab.plan.steps and #tab.plan.steps > 0 then
+        local done_n = 0
+        for _, st in ipairs(tab.plan.steps) do if st.status == "done" then done_n = done_n + 1 end end
+        msg = string.format("Active plan: **%s** (%d/%d done, phase: `%s`).\nUse `/plan run`, `/plan pause`, `/plan skip`, or `/plan clear`.", tostring(tab.plan.title), done_n, #tab.plan.steps, tostring(tab.plan.phase))
+      else
+        msg = "Usage: `/plan <task>` to break a complex task into sequential read-only steps before executing.\nCommands: `/plan run` · `/plan pause` · `/plan skip` · `/plan clear`"
+      end
+      self:_add_session("ai", msg)
+      core.redraw = true
+      return
+    elseif arg == "clear" or arg == "cancel" then
+      tab.plan = nil
+      tab._is_plan_turn = false
+      self:_add_session("ai", "Active plan cleared.")
+      core.redraw = true
+      return
+    elseif arg == "pause" then
+      if tab.plan then
+        tab.plan.phase = "paused"
+        core.log("AI Sidebar: Plan paused (current step will finish cleanly).")
+        core.redraw = true
+      end
+      return
+    elseif arg == "skip" then
+      if tab.plan then
+        self:_skip_plan_step(tab)
+      end
+      return
+    elseif arg == "run" or arg == "resume" or arg == "start" then
+      if tab.plan and tab.plan.steps and #tab.plan.steps > 0 then
+        tab.plan.phase = "running"
+        self:_run_next_plan_step(tab)
+      else
+        self:_add_session("ai", "No active plan yet. Start one with `/plan <task>`.")
+        core.redraw = true
+      end
+      return
+    end
+    -- New on-demand read-only plan request!
+    tab.plan = {
+      task = arg,
+      title = "Planning...",
+      summary = "",
+      steps = {},
+      phase = "planning",
+      current_idx = 0,
+      collapsed = false,
+      completed_notes = {},
+    }
+    tab._is_plan_turn = true
+    local plan_prompt = (config.ai_sidebar.active_tool == "cloud_api") and arg
+      or ("Create a concise sequential implementation plan (3-7 numbered steps, read-only, do NOT edit files yet) for:\n" .. arg)
+    self:_add_session("user", prompt)
+    self:submit(plan_prompt, true, true)
+    return
   elseif prompt == "/team clear" then
     os.remove(USERDIR .. PATHSEP .. "scripts/.team_config.json")
     self:_add_session("ai", "Active team swarm disbanded successfully. You are now speaking to the single base model.")
@@ -3589,6 +3650,20 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
     return
   end
 
+  -- Text-input parity for Interview Mode: typed replies get the same persona rotation,
+  -- editor snapshot, analyst notes, transcript capture, and duration check as voice turns.
+  if self.interview_active and self.interview_system_prompt and not hidden and not is_auto_continuation then
+    if #prompt_text > 0 then
+      local wrapped = self:_wrap_interview_turn(prompt_text)
+      self:_add_session("user", prompt_text)
+      self:submit(wrapped, false, true)
+      self:state().input = ""
+      self:state().cursor = 0
+      core.redraw = true
+      return
+    end
+  end
+
   -- Snapshot and clear pending composer attachments for this turn
   -- If AI is already running: send HITL approvals to stdin, otherwise enqueue message for after completion
   local cur_tab = self:state()
@@ -3707,6 +3782,13 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
   self._voice_turn_pending = nil
   self:state().status              = "running"
   self:state()._ai_buf             = ""
+  self:state()._subtitle_hold      = (self.interview_active == true and config.ai_sidebar and config.ai_sidebar.voice_tts == true) or nil
+  self:state()._subtitle_done_at   = nil
+  if self:state()._subtitle_hold then
+    self._subtitle_state = { active = false, tab = self:state(), prefix = "", chunk_words = {}, shown_words = 0, started_at = 0, dur_sec = 0 }
+  else
+    self._subtitle_state = nil
+  end
   self:state()._ai_displayed_chars = 0
   self:state().started_at          = os.time()
   self:state()._chat_start_time    = system.get_time()
@@ -3799,6 +3881,12 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
         table.insert(argv, "--dangerously-skip-permissions")
       end
       needs_pty = true
+    end
+
+    -- On-demand /plan mode: strictly read-only blueprint generation (zero write/edit tools!)
+    if current_tab._is_plan_turn and tool_id == "cloud_api" and argv then
+      table.insert(argv, "--plan-mode")
+      current_tab._is_plan_turn = false
     end
 
     -- Interview mode: force single sequential interviewer - strip team swarm config
@@ -4031,7 +4119,7 @@ keymap.add({
   ["ctrl+delete"] = "antigravity:delete-conversation",
   })
 
--- ── Voice Typing & ElevenLabs TTS Readout Engine ────────────────────────────
+-- ── Voice Typing & Edge Neural TTS Readout Engine ───────────────────────────
 function AGView:_set_voice_error(msg, is_fatal)
   if not msg or msg == "" then
     self.voice_error = nil
@@ -4056,7 +4144,7 @@ function AGView:_ensure_tts_proc()
   end
   local script = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "voice_tts_bridge.py"
   if not system.get_file_info(script) then
-    self:_set_voice_error("ElevenLabs TTS script missing: scripts/voice_tts_bridge.py", true)
+    self:_set_voice_error("Edge Neural TTS script missing: scripts/voice_tts_bridge.py", true)
     return nil
   end
   local proc, err = process.start({ resolve_python_bin(), "-u", script }, {
@@ -4079,6 +4167,47 @@ function AGView:_ensure_tts_proc()
       local stderr_acc = ""
       local saw_evt_err = false
 
+      local function _release_subtitle_hold(sub_tab, show_full)
+        local st = sub_tab or (self._subtitle_state and self._subtitle_state.tab) or self:state()
+        if st then
+          st._subtitle_hold = nil
+          st._subtitle_done_at = nil
+          local last_s = st.sessions and st.sessions[#st.sessions]
+          if show_full and last_s and last_s.role == "ai" then
+            last_s.text = st._ai_buf or last_s.text or ""
+            st._ai_displayed_chars = #(st._ai_buf or "")
+            last_s._stream_done = (st.process == nil)
+            last_s.blocks = nil
+            st.scroll_to_bottom = true
+          end
+        end
+        self._subtitle_state = nil
+        core.redraw = true
+      end
+
+      local function _tick_subtitle_reveal()
+        local ss = self._subtitle_state
+        if not ss or not ss.active or not ss.tab then return end
+        local words = ss.chunk_words
+        if not words or #words == 0 then return end
+        local elapsed = math.max(0, system.get_time() - (ss.started_at or 0))
+        local frac = (ss.dur_sec and ss.dur_sec > 0) and math.min(1.0, elapsed / ss.dur_sec) or 1.0
+        local target_n = math.max(1, math.min(#words, math.floor(frac * #words + 0.5)))
+        if target_n ~= ss.shown_words then
+          ss.shown_words = target_n
+          local part = table.concat(words, " ", 1, target_n)
+          local combined = (#ss.prefix > 0) and (ss.prefix .. " " .. part) or part
+          local last_s = ss.tab.sessions and ss.tab.sessions[#ss.tab.sessions]
+          if last_s and last_s.role == "ai" then
+            last_s.text = combined
+            last_s.blocks = nil
+            last_s._stream_done = false
+            ss.tab.scroll_to_bottom = true
+            core.redraw = true
+          end
+        end
+      end
+
       local function consume_tts_stdout(chunk)
         if not chunk or #chunk == 0 then return end
         line_acc = line_acc .. chunk
@@ -4088,29 +4217,53 @@ function AGView:_ensure_tts_proc()
           if line and #line > 2 and ok_json and json and json.decode then
             local p_ok, evt = pcall(json.decode, line)
             if p_ok and type(evt) == "table" and evt.event then
-              if evt.event == "speaking" then
+              if evt.event == "subtitle" and evt.text and #evt.text > 0 then
+                local ss = self._subtitle_state
+                if self.interview_active and ss and ss.tab and ss.tab._subtitle_hold then
+                  -- Commit previous chunk cleanly before starting the next spoken chunk
+                  if ss.active and ss.chunk_words and #ss.chunk_words > 0 then
+                    local prev_full = table.concat(ss.chunk_words, " ")
+                    ss.prefix = (#ss.prefix > 0) and (ss.prefix .. " " .. prev_full) or prev_full
+                  end
+                  local words = {}
+                  for w in tostring(evt.text):gmatch("%S+") do
+                    table.insert(words, w)
+                  end
+                  ss.active = true
+                  ss.chunk_words = words
+                  ss.shown_words = 0
+                  ss.started_at = system.get_time()
+                  local dur_ms = tonumber(evt.dur_ms) or 0
+                  ss.dur_sec = (dur_ms > 0) and math.max(0.35, dur_ms / 1000.0) or math.max(0.7, #evt.text / 15.0)
+                  _tick_subtitle_reveal()
+                end
+              elseif evt.event == "subtitle_done" then
+                if self._subtitle_state and self._subtitle_state.tab and self._subtitle_state.tab._subtitle_hold then
+                  _release_subtitle_hold(self._subtitle_state.tab, true)
+                end
+              elseif evt.event == "speaking" then
                 self.tts_speaking = (evt.speaking == true)
                 if evt.speaking == true then
                   self.voice_error = nil
                   self.voice_error_at = nil
+                  -- Prevent speaker-to-mic feedback loop if mic was left open
+                  if self.voice_active then
+                    self:stop_voice(true)
+                  end
+                elseif self._subtitle_state and self._subtitle_state.tab and self._subtitle_state.tab._subtitle_hold then
+                  _release_subtitle_hold(self._subtitle_state.tab, true)
                 end
                 core.redraw = true
-              elseif evt.event == "missing_key" then
-                self.tts_speaking = false
-                saw_evt_err = true
-                self:_set_voice_error(evt.message or "ElevenLabs API key not configured. Run '/api' -> ElevenLabs (TTS) -> Set Key.", false)
+              elseif evt.event == "status" and evt.state == "tts_voice_retry" then
+                core.log("[Voice TTS] Retrying with %s", tostring(evt.voice or "default"))
               elseif evt.event == "error" and evt.message then
                 self.tts_speaking = false
                 saw_evt_err = true
-                local is_fatal = (evt.code == "auth" or evt.code == "dependency")
-                if evt.code == "quota" then
-                  -- ElevenLabs quota/rate limit: back off 10 min instead of
-                  -- spamming 429s on every response
-                  self._tts_quota_until = system.get_time() + 600
-                  self:_set_voice_error("[Voice TTS] ElevenLabs quota/rate limit hit - TTS paused for 10 min. " .. tostring(evt.message), false)
-                else
-                  self:_set_voice_error("[Voice TTS] " .. tostring(evt.message), is_fatal)
+                if self._subtitle_state and self._subtitle_state.tab and self._subtitle_state.tab._subtitle_hold then
+                  _release_subtitle_hold(self._subtitle_state.tab, true)
                 end
+                local is_fatal = (evt.code == "auth" or evt.code == "dependency")
+                self:_set_voice_error("[Voice TTS] " .. tostring(evt.message), is_fatal)
               end
             end
           end
@@ -4120,11 +4273,12 @@ function AGView:_ensure_tts_proc()
       local active_proc = self.tts_proc
       while self.tts_proc and active_proc == self.tts_proc and self.tts_proc:running() do
         consume_tts_stdout(self.tts_proc:read_stdout(4096))
+        _tick_subtitle_reveal()
         local ech = self.tts_proc:read_stderr(4096)
         if ech and #ech > 0 then
           stderr_acc = (stderr_acc .. ech):sub(-2048)
         end
-        coroutine.yield(0.05)
+        coroutine.yield(0.04)
       end
 
       if active_proc then
@@ -4162,8 +4316,7 @@ end
 
 function AGView:speak_tts(text, kind)
   if not text or text == "" then return end
-  -- Skip TTS while quota cooldown is active
-  if self._tts_quota_until and system.get_time() < self._tts_quota_until then return end
+  -- Edge Neural TTS runs primary (zero API key, zero quota) inside voice_tts_bridge.py
   self._tts_quota_until = nil
 
   -- Filter out system messages and status updates from TTS
@@ -4199,22 +4352,21 @@ function AGView:speak_tts(text, kind)
   local proc = self:_ensure_tts_proc()
   if not proc then return end
 
-  -- Voice selection: use interviewer voice rotation if interview active with AI Teams
+  -- Voice selection: match exact speaking persona during Interview Mode with AI Teams
   local vid = (config.ai_sidebar and config.ai_sidebar.elevenlabs_voice_id) or "EXAVITQu4vr4xnSDxMaL"
   if self.interview_active and (config.ai_sidebar and config.ai_sidebar.use_teams_for_interview) then
-    -- Determine interviewer type based on question content or rotation
-    local interview_type = self.interview_config.interview_type or "mixed"
     local voices = self.interviewer_voices
-
-    -- Rotate through voices: technical -> behavioral -> hr -> repeat
-    if interview_type == "technical" then
+    local spk = (self._interview_last_speaker or ""):lower()
+    if spk:find("tech", 1, true) or spk:find("engineer", 1, true) or spk:find("architect", 1, true) then
       vid = voices.technical
-    elseif interview_type == "hr" then
+    elseif spk:find("behav", 1, true) or spk:find("product", 1, true) or spk:find("manager", 1, true) then
+      vid = voices.behavioral
+    elseif spk:find("hr", 1, true) or spk:find("recruit", 1, true) or spk:find("people", 1, true) then
       vid = voices.hr
-    else -- mixed: rotate based on question count
-      local voice_order = {voices.technical, voices.behavioral, voices.hr}
-      self.interview_voice_rotation = (self.interview_voice_rotation or 0) + 1
-      vid = voice_order[((self.interview_voice_rotation - 1) % #voice_order) + 1]
+    else
+      local voice_order = { voices.technical, voices.behavioral, voices.hr }
+      local idx = math.max(1, self.interview_team_idx or 1)
+      vid = voice_order[((idx - 1) % #voice_order) + 1]
     end
   end
 
@@ -4282,7 +4434,7 @@ function AGView:toggle_voice_tts()
   config.ai_sidebar.voice_tts = not (config.ai_sidebar.voice_tts == true)
   if config.ai_sidebar.voice_tts then
     self:_ensure_tts_proc()
-    core.log("[Voice TTS] ElevenLabs readout enabled for AI responses.")
+    core.log("[Voice TTS] Free Edge Neural TTS readout enabled for AI responses.")
   else
     self:stop_tts()
     core.log("[Voice TTS] Always-on readout disabled (still reads back Voice-mode prompts).")
@@ -4292,25 +4444,25 @@ end
 
 function AGView:select_elevenlabs_voice()
   local voices = {
-    { text = "Sarah — Soft Natural Female (Default)", id = "EXAVITQu4vr4xnSDxMaL" },
-    { text = "Rachel — Calm & Clear Female",          id = "21m00Tcm4TlvDq8ikWAM" },
-    { text = "Aria — Expressive Female",              id = "9BWtsMINqrJLrRacOk9x" },
-    { text = "Charlotte — Articulate Female",         id = "XB0fDUnXU5powFXDhCwa" },
-    { text = "George — Warm Narrator",                id = "JBFqnCBsd6RMkjVDRZzb" },
-    { text = "Adam — Deep Crisp",                     id = "pNInz6obpgDQGcFmaJgB" },
-    { text = "Custom Voice ID...",                    id = "__custom__" },
+    { text = "Ava — Warm Natural Female (Default)",            id = "en-US-AvaMultilingualNeural" },
+    { text = "Emma — Calm & Clear Female",                     id = "en-US-EmmaMultilingualNeural" },
+    { text = "Aria — Expressive Female",                       id = "en-US-AriaNeural" },
+    { text = "Neerja — Expressive Indian English Female",      id = "en-IN-NeerjaExpressiveNeural" },
+    { text = "Andrew — Warm Narrator Male",                    id = "en-US-AndrewMultilingualNeural" },
+    { text = "Brian — Deep Crisp Male",                        id = "en-US-BrianMultilingualNeural" },
+    { text = "Custom Edge Voice Name...",                      id = "__custom__" },
   }
-  core.command_view:enter("Select ElevenLabs Voice", {
+  core.command_view:enter("Select Edge Neural Voice", {
     submit = function(text, item)
       local vid = item and item.id or nil
       if vid == "__custom__" or (not vid and text and #text > 5) then
         if vid == "__custom__" then
-          core.command_view:enter("Enter ElevenLabs Voice ID", {
+          core.command_view:enter("Enter Edge Voice Name (e.g. en-US-AvaMultilingualNeural)", {
             submit = function(custom_id)
               custom_id = (custom_id or ""):match("^%s*(.-)%s*$")
               if #custom_id > 0 then
                 config.ai_sidebar.elevenlabs_voice_id = custom_id
-                core.log("[Voice TTS] Voice ID updated: %s", custom_id)
+                core.log("[Voice TTS] Voice updated: %s", custom_id)
               end
             end
           })
@@ -4346,15 +4498,8 @@ function AGView:_ensure_voice_proc()
   if self.voice_proc and self.voice_proc:running() then
     return self.voice_proc
   end
-  -- Backend selection: default "local" = faster-whisper offline STT (accurate).
-  -- "win" = Windows SAPI (fast/light but inaccurate). "auto"/"groq"/"gemini" = cloud.
-  -- Voice transcription is local-only. This does not affect cloud chat providers.
-  -- Keep Groq/Gemini available for normal AI Sidebar conversations.
-  local configured_stt_backend = (config.ai_sidebar and config.ai_sidebar.voice_stt_backend) or "local"
-  local stt_backend = "local"
-  if configured_stt_backend ~= "local" then
-    core.log("[VoiceDiag] ignoring voice STT backend=%s; local-only STT enforced", tostring(configured_stt_backend))
-  end
+  -- Respect configured STT backend ("auto" = Groq Whisper -> Gemini -> local faster-whisper)
+  local stt_backend = (config.ai_sidebar and config.ai_sidebar.voice_stt_backend) or "auto"
   local argv
   if stt_backend == "win" then
     local ps1 = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "voice_win_speech.ps1"
@@ -4365,7 +4510,7 @@ function AGView:_ensure_voice_proc()
       self:_set_voice_error("Voice typing bridge script not found: " .. tostring(script), true)
       return nil
     end
-    argv = { resolve_python_bin(), "-u", script, "--daemon", "--silence", "1.25" }
+    argv = { resolve_python_bin(), "-u", script, "--daemon", "--backend", tostring(stt_backend), "--silence", "1.35" }
     if config.ai_sidebar and config.ai_sidebar.voice_auto_submit == false then
       table.insert(argv, "--no-auto-submit")
     end
@@ -4462,96 +4607,36 @@ function AGView:_ensure_voice_proc()
                 end
               elseif evt.event == "interim" and evt.text and #evt.text > 0 then
                 if self.voice_active then
-                  self:state().input = clean_fillers(evt.text)
+                  self:state().input = evt.text
                   self:state().cursor = #(self:state().input)
                   core.redraw = true
                 end
               elseif evt.event == "final" and evt.text and #evt.text > 0 then
                 if self.voice_active then
                   evt.text = clean_fillers(evt.text)
-                  if #evt.text == 0 then return false end
+                  if #evt.text > 0 then
                   self:state().input = evt.text
                   self:state().cursor = #(self:state().input)
                   self.voice_speaking = false
                   core.redraw = true
+                  local word_cnt = 0
+                  for _ in evt.text:gmatch("%S+") do word_cnt = word_cnt + 1 end
                   local can_submit = (evt.auto_submit and (not config.ai_sidebar or config.ai_sidebar.voice_auto_submit ~= false))
-                    or (self.interview_active and evt.text ~= nil)
+                    or (self.interview_active and not evt.uncertain and word_cnt >= 2)
                   if can_submit then
                     local q = (self:state().input or ""):match("^%s*(.-)%s*$")
                     if q and #q > 0 then
                       self:_ensure_tts_proc()
                       self._voice_turn_pending = true
 
-                      -- Interview mode: inject interview context
+                      -- Interview mode: use shared _wrap_interview_turn (same path as typed replies)
                       if self.interview_active and self.interview_system_prompt then
-                        -- Pause TTS if speaking (interruption) - will resume after candidate finishes
                         if self.tts_speaking then
                           self:pause_tts()
                         end
                         self:stop_voice(true)
 
-                        -- Build interview-aware prompt with editor context (live watcher snapshot)
-                        -- Only include snapshot if it changed since last prompt OR changed <15s ago (cost control)
-                        local editor_ctx = ""
-                        local snap = self._interview_editor_snap
-                        local snap_file = self._interview_editor_file
-                        local snap_age = self._interview_editor_changed_at and (system.get_time() - self._interview_editor_changed_at) or 999
-                        local snap_hash = self._interview_editor_hash
-                        local include_snap = snap and snap_file and #snap > 0
-                          and snap:find("%S") and #snap:gsub("%s", "") > 20
-                          and (snap_hash ~= self._interview_last_sent_editor_hash or snap_age < 15)
-                        if include_snap then
-                          self._interview_last_sent_editor_hash = snap_hash
-                          local truncated = #snap > 3000 and snap:sub(-3000) or snap
-                          local changed_flag = snap_age < 10 and " [RECENTLY CHANGED - candidate may still be editing]" or ""
-                          editor_ctx = "\n\nCURRENT EDITOR CONTEXT:\nFile: " .. snap_file .. changed_flag .. "\n```\n" .. truncated .. "\n```\nYou can see what the candidate is coding. Review it, ask about it, or suggest improvements. If code changed recently, comment on the latest edits."
-                        end
-
-                        -- Compact transcript so a switched model/provider keeps full interview context
-                        local transcript_ctx = ""
-                        local responses = self.interview_responses or {}
-                        if #responses > 0 then
-                          local parts = {}
-                          local start_idx = math.max(1, #responses - 4) -- last 4 exchanges only (cost control)
-                          for i = start_idx, #responses do
-                            local r = responses[i]
-                            if r and r.q and #r.q > 0 then
-                              local qs = #r.q > 300 and r.q:sub(1, 300) .. "..." or r.q
-                              table.insert(parts, "Q" .. i .. ": " .. qs)
-                            end
-                          end
-                          if #parts > 0 then
-                            transcript_ctx = "\n\nINTERVIEW SO FAR (recent exchanges):\n" .. table.concat(parts, "\n")
-                          end
-                        end
-
-                        -- Sequential team persona: rotate interviewer each turn (skip synthesizer)
-                        local persona_ctx = ""
-                        if self.interview_active and self.interview_team and #self.interview_team > 0 then
-                          self.interview_team_idx = (self.interview_team_idx or 0) + 1
-                          local panel = self.interview_team
-                          -- Rotate through non-synthesizer personas only
-                          local speakers = {}
-                          for _, p in ipairs(panel) do
-                            if not p.name:find("Synthesizer") then table.insert(speakers, p) end
-                          end
-                          if #speakers > 0 then
-                            local persona = speakers[((self.interview_team_idx - 1) % #speakers) + 1]
-                            persona_ctx = "\n\nCURRENT SPEAKER: " .. persona.name .. " - " .. persona.role ..
-                              "\nSpeak AS this interviewer now. You have seen all prior answers in the transcript - decide whether to follow up, probe deeper, or move on."
-                          end
-                        end
-
-                        local notes_ctx = self:_interview_analyst_context()
-                        -- Token saver: full briefing (JD+resume+rules) was sent on the first
-                        -- turn and lives in thread history - resend only condensed rules.
-                        local turn_rules = "\n\n[INTERVIEW TURN - condensed briefing]\nYou are the interviewer. Full JD/resume briefing is in this thread's history. Rules: talk naturally like a real interviewer, NEVER say 'Question 1/2/...', no bullets or section titles, ask follow-ups on weak answers and probe deeper on strong ones, keep the conversation flowing. For practical tasks you MAY create files/folders and review the candidate's editor code using your tools - do it, don't just describe it."
-                        local interview_prompt = persona_ctx .. turn_rules .. transcript_ctx .. notes_ctx .. "\n\nCandidate's response: " .. q .. editor_ctx .. "\n\nContinue the interview naturally. If this was an interruption, acknowledge it briefly and let them continue. Otherwise, ask a follow-up question or move to the next topic. Remember: NO 'Question X' numbering - just talk like a real interviewer."
-
-                        -- Track question count
-                        self.interview_questions_asked = (self.interview_questions_asked or 0) + 1
-                        table.insert(self.interview_responses, {q = q, a = ""})
-
+                        local interview_prompt = self:_wrap_interview_turn(q)
                         self:submit(interview_prompt, false, true)
                         self:state().input = ""
                         self:state().cursor = 0
@@ -4559,8 +4644,7 @@ function AGView:_ensure_voice_proc()
                         self:state().history_idx = 1
                         core.redraw = true
 
-                        -- Restart voice for next turn - but ONLY after TTS finishes,
-                        -- otherwise the mic picks up the AI's own voice (echo feedback loop)
+                        -- Restart voice for next turn - ONLY after TTS finishes (prevents echo loop)
                         core.add_thread(function()
                           local waited = 0
                           while self.interview_active
@@ -4568,6 +4652,18 @@ function AGView:_ensure_voice_proc()
                             and waited < 240 do
                             coroutine.yield(0.5)
                             waited = waited + 0.5
+                          end
+                          -- Grace window so ElevenLabs can finish synthesizing and flip tts_speaking=true
+                          if self.interview_active and config.ai_sidebar and config.ai_sidebar.voice_tts then
+                            local grace = 0
+                            while self.interview_active and not self.tts_speaking and grace < 1.8 do
+                              coroutine.yield(0.2)
+                              grace = grace + 0.2
+                            end
+                            while self.interview_active and self.tts_speaking and waited < 240 do
+                              coroutine.yield(0.4)
+                              waited = waited + 0.4
+                            end
                           end
                           if self.interview_active and not self.voice_active then
                             self:start_voice()
@@ -4593,6 +4689,7 @@ function AGView:_ensure_voice_proc()
                       core.log("[Voice] Transcript ready — review and press Enter to send.")
                     end
                     core.redraw = true
+                  end
                   end
                 end
               end
@@ -4664,15 +4761,17 @@ function AGView:start_voice()
 
   local auto_cmd = (config.ai_sidebar and config.ai_sidebar.voice_auto_submit == false)
     and "AUTO_SUBMIT_OFF\n" or "AUTO_SUBMIT_ON\n"
+  local cont_cmd = self.interview_active and "CONTINUOUS_ON\n" or "CONTINUOUS_OFF\n"
+  local start_cmds = auto_cmd .. cont_cmd .. "LISTEN\n"
   local ok_w = pcall(function()
-    proc:write(auto_cmd .. "LISTEN\n")
+    proc:write(start_cmds)
   end)
   if not ok_w then
     pcall(function() proc:kill() end)
     if self.voice_proc == proc then self.voice_proc = nil end
     proc = self:_ensure_voice_proc()
     if not proc then return end
-    ok_w = pcall(function() proc:write(auto_cmd .. "LISTEN\n") end)
+    ok_w = pcall(function() proc:write(start_cmds) end)
     if not ok_w then
       self:_set_voice_error("Could not signal voice typing daemon.", true)
       return
@@ -4942,6 +5041,44 @@ local function sanitize_ai_output(out, tab)
     end)
   end
   out = out:gsub("\r\n", "\n"):gsub("\r", "\n")
+  -- Extract structured [PLAN_JSON:{...}] emitted by --plan-mode (strips tag from chat display)
+  if tab and (tab._plan_partial and tab._plan_partial ~= "") then
+    out = tab._plan_partial .. out
+    tab._plan_partial = nil
+  end
+  out = out:gsub("[ \t]*%[PLAN_JSON:([^\n]*%])[ \t]*\n*", function(pj_raw)
+    if tab and tab.plan then
+      local clean_json = pj_raw:gsub("%]%s*$", "")
+      local ok_j, json = pcall(require, "plugins.lsp.json")
+      if ok_j and json and json.decode then
+        local ok_d, parsed = pcall(json.decode, clean_json)
+        if ok_d and type(parsed) == "table" and type(parsed.steps) == "table" and #parsed.steps > 0 then
+          tab.plan.title = tostring(parsed.title or "Execution Plan")
+          tab.plan.summary = tostring(parsed.summary or "")
+          tab.plan.steps = {}
+          for i, s in ipairs(parsed.steps) do
+            tab.plan.steps[i] = {
+              id = tonumber(s.id) or i,
+              title = tostring(s.title or ("Step " .. i)),
+              detail = tostring(s.detail or ""),
+              status = "pending",
+            }
+          end
+          tab.plan._parsed = true
+          tab.plan.current_idx = 0
+          core.redraw = true
+        end
+      end
+    end
+    return ""
+  end)
+  if tab and #out > 0 then
+    local pj_tail = out:find("%[PLAN_JSON:[^%]\n]*$")
+    if pj_tail then
+      tab._plan_partial = out:sub(pj_tail)
+      out = out:sub(1, pj_tail - 1)
+    end
+  end
   out = out:gsub("[ \t]*%[STATUS:([^\n]*%])[ \t]*\n*", function(st_block)
     local st = (st_block:match("^(.-)%]%s*$") or st_block:gsub("%]%s*$", "")):match("^%s*(.-)%s*$")
     if tab then tab.progress_status = st end
@@ -5340,8 +5477,14 @@ function AGView:_poll_background_tasks()
         if not tc.selected_model or (fetch_tool_id == "cloud_api" and _is_non_chat_cloud_model(tc.selected_model)) then
           local pick = parsed[1].name
           if fetch_tool_id == "cloud_api" then
+            local nv_fallback = nil
             for _, m in ipairs(parsed) do
-              if m.name == "gemini/gemini-2.5-flash" then pick = m.name; break end
+              if m.name == "nvidia/nvidia/nemotron-3.5-bolt-e4b" then pick = m.name; tc.active_provider = "nvidia"; break end
+              if not nv_fallback and m.name:match("^nvidia[/\\]") then nv_fallback = m.name end
+            end
+            if not tc.active_provider and nv_fallback then
+              pick = nv_fallback
+              tc.active_provider = "nvidia"
             end
           end
           tc.selected_model = pick
@@ -5666,6 +5809,9 @@ function AGView:_poll_background_tasks()
             local spoken_txt = tab._ai_buf
             if spoken_txt and spoken_txt:match("%S") and not spoken_txt:match("^%*%(") then
               tab._tts_final_spoken = true
+              if tab._subtitle_hold then
+                tab._subtitle_done_at = system.get_time()
+              end
               self:speak_tts(spoken_txt, "final")
 
               -- Record interviewer answer into transcript for model-switch context
@@ -5683,7 +5829,14 @@ function AGView:_poll_background_tasks()
                   self:resume_tts()
                 end)
               end
+            elseif tab._subtitle_hold then
+              tab._subtitle_hold = nil
+              self._subtitle_state = nil
             end
+          elseif tab._subtitle_hold then
+            -- Task failed or user stopped: release hold immediately so text/error is visible
+            tab._subtitle_hold = nil
+            self._subtitle_state = nil
           end
 
           -- Finalize AI Edit Checkpoint / Isolated Worktree Diff & trigger Notification
@@ -5809,6 +5962,19 @@ function AGView:_poll_background_tasks()
             self._history_stale = false
             self:fetch_history()
           end
+
+          -- Capture interviewer's actual response into transcript for multi-turn / team context
+          if self.interview_active and self.interview_responses and #self.interview_responses > 0 and recorded_ai and #recorded_ai > 0 then
+            local last_iv = self.interview_responses[#self.interview_responses]
+            if last_iv and (not last_iv.a or last_iv.a == "") then
+              last_iv.a = recorded_ai
+            end
+          end
+
+          -- Advance on-demand /plan sequential runner (no-op when tab.plan is nil)
+          if tab.plan then
+            self:_on_plan_turn_finished(tab, recorded_ai, task_failed, tab.stopped_by_user)
+          end
         end
 
         local elapsed = os.time() - (tab._chat_started_at or os.time())
@@ -5851,10 +6017,21 @@ function AGView:_poll_background_tasks()
         end
       end
 
+      -- Interview subtitle hold: keep AI bubble hidden until audio playback starts
+      -- (with a 15s safety timeout if TTS is offline/unreachable so text never disappears).
+      if tab._subtitle_hold and tab._subtitle_done_at and not self.tts_speaking
+        and (not self._subtitle_state or not self._subtitle_state.active)
+        and (system.get_time() - tab._subtitle_done_at > 15) then
+        tab._subtitle_hold = nil
+        tab._subtitle_done_at = nil
+        self._subtitle_state = nil
+        dirty = true
+      end
+
       -- Re-evaluate live process & typewriter state after reading/exit
       is_active_process = (tab.process ~= nil)
       ai_len = tab._ai_buf and #tab._ai_buf or 0
-      is_typing = tab._ai_displayed_chars and (tab._ai_displayed_chars < ai_len)
+      is_typing = (not tab._subtitle_hold) and tab._ai_displayed_chars and (tab._ai_displayed_chars < ai_len)
 
       -- Typewriter effect logic (scales adaptively on large outputs so huge buffers don't peg CPU for seconds)
       if is_typing then
@@ -5867,7 +6044,13 @@ function AGView:_poll_background_tasks()
       -- Update text if dirty (rate-limit full block cache invalidation while streaming)
       if dirty and tab.sessions[#tab.sessions] and tab.sessions[#tab.sessions].role == "ai" then
         local last_s = tab.sessions[#tab.sessions]
-        last_s.text = utf8_safe_sub(tab._ai_buf, 1, tab._ai_displayed_chars or 0)
+        if tab._subtitle_hold then
+          if not self._subtitle_state or not self._subtitle_state.active then
+            last_s.text = ""
+          end
+        else
+          last_s.text = utf8_safe_sub(tab._ai_buf, 1, tab._ai_displayed_chars or 0)
+        end
         if tab._pending_gen_images and #tab._pending_gen_images > 0 then
           last_s.gen_images = last_s.gen_images or {}
           local seen_g = {}
@@ -5882,18 +6065,18 @@ function AGView:_poll_background_tasks()
           last_s._raw_content_h = nil
         end
         local now_b = system.get_time()
-        local finished = (tab.process == nil) and ((tab._ai_displayed_chars or 0) >= (tab._ai_buf and #tab._ai_buf or 0))
+        local finished = (not tab._subtitle_hold) and (tab.process == nil) and ((tab._ai_displayed_chars or 0) >= (tab._ai_buf and #tab._ai_buf or 0))
         if finished or not last_s._last_blk_inv or (now_b - last_s._last_blk_inv) >= 0.066 then
           last_s._last_blk_inv = now_b
           last_s.blocks = nil -- invalidate cache
         end
-        tab.sessions[#tab.sessions]._stream_done = (not is_active_process and tab._ai_displayed_chars >= ai_len)
+        tab.sessions[#tab.sessions]._stream_done = finished
         tab.scroll_to_bottom = true
         core.redraw = true
       end
 
       -- Re-evaluate typing after advancing displayed_chars this frame
-      is_typing = tab._ai_displayed_chars and (tab._ai_displayed_chars < ai_len)
+      is_typing = (not tab._subtitle_hold) and tab._ai_displayed_chars and (tab._ai_displayed_chars < ai_len)
 
       -- Check for queued follow-up message or autonomous task continuation
       if not is_active_process and not is_typing and tab.status == "idle" and tab.pending_completion_check then
@@ -6045,8 +6228,14 @@ function AGView:_warm_model_cache()
     if not tc.selected_model or (id == "cloud_api" and _is_non_chat_cloud_model(tc.selected_model)) then
       local pick = self.model_list[1].name
       if id == "cloud_api" then
+        local nv_fallback = nil
         for _, m in ipairs(self.model_list) do
-          if m.name == "gemini/gemini-2.5-flash" then pick = m.name; break end
+          if m.name == "nvidia/nvidia/nemotron-3.5-bolt-e4b" then pick = m.name; tc.active_provider = "nvidia"; break end
+          if not nv_fallback and m.name:match("^nvidia[/\\]") then nv_fallback = m.name end
+        end
+        if not tc.active_provider and nv_fallback then
+          pick = nv_fallback
+          tc.active_provider = "nvidia"
         end
       end
       tc.selected_model = pick
@@ -6131,9 +6320,9 @@ end
 
 local _CLOUD_PROVIDER_ORDER = {
   { id = "all",       label = "All" },
-  { id = "gemini",    label = "Gemini" },
-  { id = "groq",      label = "Groq" },
   { id = "nvidia",    label = "NVIDIA" },
+  { id = "groq",      label = "Groq" },
+  { id = "gemini",    label = "Gemini" },
   { id = "amd",       label = "AMD" },
   { id = "openai",    label = "OpenAI" },
   { id = "anthropic", label = "Claude" },
@@ -7934,8 +8123,84 @@ function AGView:draw()
     end
   end
 
-  -- Restrict chat history rendering to stop above the queue strip / composer
-  local chat_bot = inp_y - (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) - pad
+  -- On-demand /plan live collapsible checklist strip (0 px when no plan is active!)
+  local plan_total_h = 0
+  self._plan_btns = {}
+  local active_plan = self:state().plan
+  if active_plan and active_plan.steps then
+    local pf = style.small_font or style.font
+    local ph_hdr = math.floor(24 * SCALE)
+    local p_row_h = math.floor(pf:get_height() + 6 * SCALE)
+    local vis_steps = active_plan.collapsed and 0 or math.min(#active_plan.steps, 6)
+    plan_total_h = ph_hdr + (vis_steps > 0 and (vis_steps * p_row_h + 6 * SCALE) or 0)
+    local plan_y = inp_y - (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) - plan_total_h - 6 * SCALE
+
+    renderer.draw_rect(inp_x, plan_y, inp_w, plan_total_h, P.bg_darker)
+    draw_rect_outline(inp_x, plan_y, inp_w, plan_total_h, active_plan.phase == "running" and P.fg_accent or P.border)
+
+    local done_n = 0
+    for _, st in ipairs(active_plan.steps) do
+      if st.status == "done" or st.status == "skipped" then done_n = done_n + 1 end
+    end
+    local chev = active_plan.collapsed and "▸ " or "▾ "
+    local phase_lbl
+    if active_plan.phase == "planning" then phase_lbl = "Planning..."
+    elseif active_plan.phase == "ready" then phase_lbl = string.format("Plan ready · %d steps", #active_plan.steps)
+    elseif active_plan.phase == "done" then phase_lbl = string.format("Plan done · %d/%d", done_n, #active_plan.steps)
+    elseif active_plan.phase == "paused" then phase_lbl = string.format("Plan paused · %d/%d", done_n, #active_plan.steps)
+    else phase_lbl = string.format("Plan %d/%d", done_n, #active_plan.steps)
+    end
+
+    -- Right-side compact control buttons
+    local pbx = inp_x + inp_w - 6 * SCALE
+    local function add_pbtn(id, lbl, col)
+      local bw = pf:get_width(lbl) + 12 * SCALE
+      local bh = math.floor(18 * SCALE)
+      pbx = pbx - bw
+      local by = plan_y + math.floor((ph_hdr - bh) / 2)
+      renderer.draw_rect(pbx, by, bw, bh, P.bg_input)
+      draw_rect_outline(pbx, by, bw, bh, col or P.border)
+      renderer.draw_text(pf, lbl, pbx + 6 * SCALE, by + math.floor((bh - pf:get_height()) / 2), col or P.fg)
+      self._plan_btns[id] = { x = pbx, y = by, w = bw, h = bh }
+      pbx = pbx - 4 * SCALE
+    end
+    add_pbtn("clear", "✕", P.fg_muted)
+    if active_plan.phase == "ready" then
+      add_pbtn("run", "▶ Run", _COLOR_CACHE_15)
+    elseif active_plan.phase == "running" then
+      add_pbtn("skip", "Skip", P.fg_muted)
+      add_pbtn("pause", "Pause", P.fg_accent)
+    elseif active_plan.phase == "paused" then
+      add_pbtn("skip", "Skip", P.fg_muted)
+      add_pbtn("run", "▶ Resume", _COLOR_CACHE_15)
+    end
+
+    local hdr_text = truncate_text(pf, chev .. phase_lbl, math.max(30 * SCALE, pbx - (inp_x + 8 * SCALE)))
+    renderer.draw_text(pf, hdr_text, inp_x + 8 * SCALE, plan_y + math.floor((ph_hdr - pf:get_height()) / 2), P.fg_accent)
+    self._plan_btns["toggle"] = { x = inp_x, y = plan_y, w = math.max(20, pbx - inp_x), h = ph_hdr }
+
+    if vis_steps > 0 then
+      renderer.draw_rect(inp_x, plan_y + ph_hdr - 1, inp_w, 1, P.border)
+      local sy = plan_y + ph_hdr + 3 * SCALE
+      local start_s = math.max(1, math.min(active_plan.current_idx - 2, #active_plan.steps - vis_steps + 1))
+      if active_plan.current_idx == 0 then start_s = 1 end
+      for si = start_s, math.min(#active_plan.steps, start_s + vis_steps - 1) do
+        local st = active_plan.steps[si]
+        local icon, icol = "○ ", P.fg_muted
+        if st.status == "in_progress" then icon, icol = "● ", P.fg_accent
+        elseif st.status == "done" then icon, icol = "✓ ", _COLOR_CACHE_15
+        elseif st.status == "failed" then icon, icol = "✗ ", _COLOR_CACHE_14
+        elseif st.status == "skipped" then icon, icol = "– ", P.fg_muted
+        end
+        local line_txt = truncate_text(pf, icon .. st.id .. ". " .. st.title, inp_w - 16 * SCALE)
+        renderer.draw_text(pf, line_txt, inp_x + 8 * SCALE, sy + math.floor((p_row_h - pf:get_height()) / 2), icol)
+        sy = sy + p_row_h
+      end
+    end
+  end
+
+  -- Restrict chat history rendering to stop above the plan bar / queue strip / composer
+  local chat_bot = inp_y - (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) - (plan_total_h > 0 and (plan_total_h + 6 * SCALE) or 0) - pad
 
   local drag_hover = self:_active_drag_info()
   local flash_active = (self._drop_flash_until or 0) > system.get_time()
@@ -9399,12 +9664,15 @@ function AGView:draw()
     local mf     = style.font
     local sf     = style.code_font or style.font
     local item_h = mf:get_height() + 4 * SCALE -- Reduced height for compactness
-    local is_cloud = ((config.ai_sidebar.active_tool or "agy") == "cloud_api")
+    local cur_tool_mp = config.ai_sidebar.active_tool or "cloud_api"
+    -- Show provider toggle strip in both Cloud API mode AND Gemini mode (so switching providers never hides it!)
+    local is_cloud = (cur_tool_mp == "cloud_api" or cur_tool_mp == "gemini")
     local list   = self.model_list or {}
     local active_prov = nil
     if is_cloud then
       local tc = self:_tool_cfg("cloud_api")
-      local fallback_p = tc.active_provider or (tc.selected_model and tc.selected_model:match("^([^/]+)/")) or "all"
+      local fallback_p = (cur_tool_mp == "gemini") and "gemini"
+        or tc.active_provider or (tc.selected_model and tc.selected_model:match("^([^/]+)/")) or "nvidia"
       active_prov = self._mpicker_filter_prov or fallback_p
       list = self:_get_cloud_models_for_provider(active_prov)
     end
@@ -9907,7 +10175,7 @@ function AGView:draw()
         renderer.draw_text(style.font, "Validating keys in background...", mx + pad, ty, P.fg_muted)
         ty = ty + lh + 4 * SCALE
       end
-      local providers = { "gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute", "elevenlabs" }
+      local providers = { "nvidia", "groq", "gemini", "amd", "openai", "anthropic", "ollama", "omniroute", "cloudflare" }
       local data = (self.api_key_status and self.api_key_status.data) or {}
       local seen = {}
       for _, p in ipairs(providers) do seen[p] = true end
@@ -9922,7 +10190,7 @@ function AGView:draw()
         local p_name = p:sub(1,1):upper() .. p:sub(2)
         if p == "nvidia" then p_name = "NVIDIA"
         elseif p == "amd" then p_name = "AMD Cloud"
-        elseif p == "elevenlabs" then p_name = "ElevenLabs (TTS)" end
+        elseif p == "cloudflare" then p_name = "Cloudflare (STT)" end
         if p:find("MCP::") then
            local srv_name, ek = p:match("MCP::(.-)::(.*)")
            p_name = "[MCP:" .. (srv_name or "unknown") .. "] " .. (ek or "Key")
@@ -9964,7 +10232,7 @@ function AGView:draw()
             table.insert(self._api_btns, { p = p, text = "Edit", action = "Edit", x = edit_x, y = by1, w = edit_w, h = by2 - by1 })
           end
 
-          if p ~= "elevenlabs" and not p:find("^MCP::") then
+          if p ~= "cloudflare" and not p:find("^MCP::") then
             local use_w = 38 * SCALE
             local use_x = edit_x - use_w - 4 * SCALE
             local is_use_hover = self._api_hover_btn and self._api_hover_btn == p and self._api_hover_action == "Use"
@@ -12395,6 +12663,125 @@ function AGView:_rehydrate_thread_messages(thread_id, checkpoint_id, fork_info)
   end)
 end
 
+function AGView:_run_next_plan_step(tab)
+  local plan = tab and tab.plan
+  if not plan or not plan.steps then return end
+  if tab.status == "running" then return end
+  local next_idx = nil
+  for i, st in ipairs(plan.steps) do
+    if st.status == "pending" then next_idx = i; break end
+  end
+  if not next_idx then
+    plan.phase = "done"
+    core.log("AI Sidebar: Plan complete!")
+    core.redraw = true
+    return
+  end
+  local st = plan.steps[next_idx]
+  st.status = "in_progress"
+  plan.current_idx = next_idx
+  plan.phase = "running"
+  local done_summary = {}
+  for i = 1, next_idx - 1 do
+    local prev = plan.steps[i]
+    done_summary[#done_summary + 1] = string.format("- Step %d [%s]: %s", i, prev.status, prev.title)
+  end
+  local ctx = (#done_summary > 0) and ("\nCompleted so far:\n" .. table.concat(done_summary, "\n") .. "\n") or ""
+  local step_prompt = string.format(
+    "Plan goal: %s\n%s\nExecute ONLY Step %d/%d: %s%s\nKeep changes minimal, focused, and concise.",
+    tostring(plan.task or plan.title),
+    ctx,
+    next_idx,
+    #plan.steps,
+    st.title,
+    (st.detail and st.detail ~= "") and ("\nDetails: " .. st.detail) or ""
+  )
+  core.redraw = true
+  self:submit(step_prompt, true, false)
+end
+
+function AGView:_skip_plan_step(tab)
+  local plan = tab and tab.plan
+  if not plan or not plan.steps then return end
+  local idx = plan.current_idx
+  if idx and plan.steps[idx] and (plan.steps[idx].status == "in_progress" or plan.steps[idx].status == "pending") then
+    plan.steps[idx].status = "skipped"
+  else
+    for i, st in ipairs(plan.steps) do
+      if st.status == "pending" then st.status = "skipped"; plan.current_idx = i; break end
+    end
+  end
+  if tab.status ~= "running" and plan.phase == "running" then
+    self:_run_next_plan_step(tab)
+  else
+    core.redraw = true
+  end
+end
+
+function AGView:_on_plan_turn_finished(tab, recorded_ai, task_failed, stopped_by_user)
+  local plan = tab and tab.plan
+  if not plan then return end
+  if plan.phase == "planning" then
+    if plan.steps and #plan.steps > 0 then
+      plan.phase = "running"
+      core.add_thread(function()
+        coroutine.yield(0.15)
+        if tab.plan and tab.plan.phase == "running" and tab.status ~= "running" then
+          self:_run_next_plan_step(tab)
+        end
+      end)
+    else
+      -- Fallback parse if model returned JSON without [PLAN_JSON:] tag
+      local jraw = (recorded_ai or ""):match("```json%s*(%b{})%s*```") or (recorded_ai or ""):match("(%b{})")
+      local parsed = nil
+      if jraw then
+        local ok_j, json = pcall(require, "plugins.lsp.json")
+        if ok_j and json and json.decode then
+          local ok_d, d = pcall(json.decode, jraw)
+          if ok_d and type(d) == "table" and type(d.steps) == "table" and #d.steps > 0 then parsed = d end
+        end
+      end
+      if parsed then
+        plan.title = tostring(parsed.title or "Execution Plan")
+        plan.steps = {}
+        for i, s in ipairs(parsed.steps) do
+          plan.steps[i] = { id = tonumber(s.id) or i, title = tostring(s.title or ("Step " .. i)), detail = tostring(s.detail or ""), status = "pending" }
+        end
+        plan.phase = "running"
+        core.add_thread(function()
+          coroutine.yield(0.15)
+          if tab.plan and tab.plan.phase == "running" and tab.status ~= "running" then
+            self:_run_next_plan_step(tab)
+          end
+        end)
+      else
+        plan.phase = "paused"
+      end
+    end
+    core.redraw = true
+    return
+  end
+  if plan.phase == "running" then
+    local idx = plan.current_idx
+    if idx and plan.steps[idx] and plan.steps[idx].status == "in_progress" then
+      if task_failed or stopped_by_user then
+        plan.steps[idx].status = "failed"
+        plan.phase = "paused"
+        core.redraw = true
+        return
+      else
+        plan.steps[idx].status = "done"
+      end
+    end
+    core.add_thread(function()
+      coroutine.yield(0.15)
+      if tab.plan and tab.plan.phase == "running" and tab.status ~= "running" then
+        self:_run_next_plan_step(tab)
+      end
+    end)
+  end
+end
+
 function AGView:on_mouse_pressed(button, mx, my, clicks)
   AGView.super.on_mouse_pressed(self, button, mx, my, clicks)
   if not self.visible or not self.size or self.size.x <= 1 then return false end
@@ -12869,6 +13256,10 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
                   local srv_name = btn.p:match("^MCP::([^:]+)")
                   if srv_name and self.tool_health_map then self.tool_health_map[srv_name] = nil end
                   self:reload_tools_and_skills(true)
+                elseif (btn.p == "cloudflare" or btn.p == "groq" or btn.p == "gemini") and self.voice_proc then
+                  pcall(function() self.voice_proc:write("QUIT\n") end)
+                  pcall(function() self.voice_proc:kill() end)
+                  self.voice_proc = nil
                 end
                 self:submit("/api")
               end)
@@ -13467,10 +13858,16 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
               self._mpicker_filter_prov = pr.id
               self.model_scroll_y = 0
               self.model_target_scroll_y = 0
-              if pr.id ~= "all" and (config.ai_sidebar.active_tool or "agy") == "cloud_api" then
+              -- Switch into cloud_api seamlessly when picking a provider from Gemini mode too
+              local cur_t = config.ai_sidebar.active_tool or "cloud_api"
+              if cur_t == "gemini" then
+                config.ai_sidebar.active_tool = "cloud_api"
+              end
+              if pr.id ~= "all" and (config.ai_sidebar.active_tool or "cloud_api") == "cloud_api" then
                 local tc = self:_tool_cfg("cloud_api")
                 tc.active_provider = pr.id
               end
+              self:_sync_model_list()
               core.redraw = true
               return true
             end
@@ -13480,8 +13877,12 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
               if ag_point_in(r, mx, my) then
                 local m = r.model or (self.model_list and self.model_list[r.idx])
                 if m and not m.limited then
+                  local cur_t = config.ai_sidebar.active_tool or "cloud_api"
+                  if cur_t == "gemini" and m.name:find("/", 1, true) then
+                    config.ai_sidebar.active_tool = "cloud_api"
+                  end
                   self:_set_active_model(m.name)
-                  if (config.ai_sidebar.active_tool or "agy") == "cloud_api" then
+                  if (config.ai_sidebar.active_tool or "cloud_api") == "cloud_api" then
                     local prov = m.name:match("^([^/]+)/")
                     if prov then
                       local tc = self:_tool_cfg("cloud_api")
@@ -13608,6 +14009,31 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
       self:_add_chat()
       core.redraw = true
       return true
+    end
+  end
+
+  -- On-demand /plan checklist strip buttons
+  if self._plan_btns and self:state().plan then
+    for pid, r in pairs(self._plan_btns) do
+      if ag_point_in(r, mx, my) then
+        local tab = self:state()
+        if pid == "toggle" then
+          tab.plan.collapsed = not tab.plan.collapsed
+        elseif pid == "clear" then
+          tab.plan = nil
+          tab._is_plan_turn = false
+        elseif pid == "pause" then
+          tab.plan.phase = "paused"
+          core.log("AI Sidebar: Plan paused.")
+        elseif pid == "skip" then
+          self:_skip_plan_step(tab)
+        elseif pid == "run" then
+          tab.plan.phase = "running"
+          self:_run_next_plan_step(tab)
+        end
+        core.redraw = true
+        return true
+      end
     end
   end
 
@@ -14114,7 +14540,7 @@ end
 
 function AGView:_prompt_for_api_key(provider)
   if provider == "all" then
-    local providers = { "gemini", "groq", "nvidia", "amd", "openai", "anthropic", "ollama", "omniroute", "elevenlabs" }
+    local providers = { "nvidia", "groq", "gemini", "amd", "openai", "anthropic", "ollama", "omniroute", "cloudflare" }
     core.command_view:enter("Choose Provider (select from dropdown)", {
       submit = function(text, item)
         local sel = (type(item) == "table" and item.text) or (type(item) == "string" and item) or text
@@ -14134,7 +14560,13 @@ function AGView:_prompt_for_api_key(provider)
     return
   end
 
-  core.command_view:enter(provider == "ollama" and "Enter URL or URL|Key (e.g. https://api:11434)" or "Enter API Key for " .. provider, {
+  local prompt_label = "Enter API Key for " .. provider
+  if provider == "ollama" then
+    prompt_label = "Enter URL or URL|Key (e.g. https://api:11434)"
+  elseif provider == "cloudflare" then
+    prompt_label = "Enter AccountID|APIToken for Cloudflare Workers AI STT"
+  end
+  core.command_view:enter(prompt_label, {
     submit = function(text)
       text = text:match("^%s*(.-)%s*$")
       if text and #text > 0 then
@@ -14184,6 +14616,16 @@ function AGView:_prompt_for_api_key(provider)
             end
             if provider == "elevenlabs" then
               core.log("[Voice TTS] ElevenLabs API key saved! Ready for Voice Mode playback.")
+              if self.show_api_view then self:submit("/api") end
+              return
+            end
+            if provider == "cloudflare" then
+              if self.voice_proc then
+                pcall(function() self.voice_proc:write("QUIT\n") end)
+                pcall(function() self.voice_proc:kill() end)
+                self.voice_proc = nil
+              end
+              core.log("[Voice STT] Cloudflare Workers AI credentials saved! Using Whisper large-v3-turbo (~3.5 hrs/day free, Groq fallback).")
               if self.show_api_view then self:submit("/api") end
               return
             end
@@ -14417,9 +14859,9 @@ command.add(nil, {
   ["antigravity:stop-voice-tts"] = function()
     if instance then instance:stop_tts() end
   end,
-  ["antigravity:set-elevenlabs-key"] = function()
+  ["antigravity:set-cloudflare-key"] = function()
     if not instance then command.perform "antigravity:toggle" end
-    if instance then instance:_prompt_for_api_key("elevenlabs") end
+    if instance then instance:_prompt_for_api_key("cloudflare") end
   end,
   ["antigravity:select-elevenlabs-voice"] = function()
     if not instance then command.perform "antigravity:toggle" end
@@ -14433,7 +14875,7 @@ command.add(nil, {
       { text = "1.10x — Crisp & Brisk",    val = 1.10 },
       { text = "1.20x — Fast",             val = 1.20 },
     }
-    core.command_view:enter("ElevenLabs Voice Speed (0.7 - 1.2)", {
+    core.command_view:enter("Voice Speed (0.7 - 1.2)", {
       submit = function(text, item)
         local v = item and item.val or tonumber(text)
         if v then
@@ -16133,12 +16575,12 @@ function AGView:draw_interview_modal(x, y, w, h)
 
   -- Modal background
   renderer.draw_rect(mx, my, mw, mh, P.bg)
-  renderer.draw_rect(mx, my, mw, mh, P.border)
+  draw_rect_outline(mx, my, mw, mh, P.border)
 
   -- Header
   local hdr_h = 40 * SCALE
   renderer.draw_rect(mx, my, mw, hdr_h, P.bg_darker)
-  renderer.draw_rect(mx, my, mw, 1, P.border)
+  renderer.draw_rect(mx, my + hdr_h - 1, mw, 1, P.border)
   renderer.draw_text(style.font, "AI Interview Setup", mx + pad, my + math.floor((hdr_h - style.font:get_height()) / 2), P.fg_accent)
 
   -- Close button
@@ -16147,8 +16589,8 @@ function AGView:draw_interview_modal(x, y, w, h)
   local cb_y = my + math.floor((hdr_h - cb_s) / 2)
   self._interview_close_btn = {x = cb_x, y = cb_y, w = cb_s, h = cb_s}
   renderer.draw_rect(cb_x, cb_y, cb_s, cb_s, self.hover_interview_close and P.fg_accent or P.bg_btn)
-  renderer.draw_rect(cb_x, cb_y, cb_s, cb_s, P.border)
-  renderer.draw_text(style.font, "✕", cb_x + math.floor((cb_s - style.font:get_width("✕")) / 2), cb_y + math.floor((cb_s - style.font:get_height()) / 2), P.bg)
+  draw_rect_outline(cb_x, cb_y, cb_s, cb_s, P.border)
+  renderer.draw_text(style.font, "✕", cb_x + math.floor((cb_s - style.font:get_width("✕")) / 2), cb_y + math.floor((cb_s - style.font:get_height()) / 2), self.hover_interview_close and P.bg or P.fg)
 
   -- Content - fixed rows
   local cy = my + hdr_h + pad
@@ -16161,7 +16603,7 @@ function AGView:draw_interview_modal(x, y, w, h)
   renderer.draw_text(style.font, "JD:", mx + pad, cy + math.floor((row_h - style.font:get_height()) / 2), P.fg)
   local jd_txt = self.interview_config.jd_text and #self.interview_config.jd_text > 0 and "✓ Set" or "Click to paste"
   renderer.draw_rect(mx + pad + lbl_w, cy + 5 * SCALE, inp_w, btn_h, self.hover_interview_jd and P.bg_btn_hl or P.bg_btn)
-  renderer.draw_rect(mx + pad + lbl_w, cy + 5 * SCALE, inp_w, btn_h, P.border)
+  draw_rect_outline(mx + pad + lbl_w, cy + 5 * SCALE, inp_w, btn_h, P.border)
   renderer.draw_text(style.font, jd_txt, mx + pad + lbl_w + 8 * SCALE, cy + 5 * SCALE + math.floor((btn_h - style.font:get_height()) / 2), self.interview_config.jd_text and P.fg or P.fg_dim)
   self._interview_jd_text_btn = {x = mx + pad + lbl_w, y = cy + 4 * SCALE, w = inp_w, h = btn_h}
   cy = cy + row_h
@@ -16176,19 +16618,19 @@ function AGView:draw_interview_modal(x, y, w, h)
   -- prev button
   local pv_prev = {x = mx + pad + lbl_w, y = cy + 4 * SCALE, w = pv_btn_w, h = btn_h}
   renderer.draw_rect(pv_prev.x, pv_prev.y, pv_btn_w, btn_h, P.bg_btn)
-  renderer.draw_rect(pv_prev.x, pv_prev.y, pv_btn_w, btn_h, P.border)
+  draw_rect_outline(pv_prev.x, pv_prev.y, pv_btn_w, btn_h, P.border)
   renderer.draw_text(style.font, "◀", pv_prev.x + math.floor((pv_btn_w - style.font:get_width("◀")) / 2), pv_prev.y + math.floor((btn_h - style.font:get_height()) / 2), P.fg)
   self._interview_preset_prev = pv_prev
   -- name (click = apply)
   local pv_apply = {x = pv_name_x, y = cy + 4 * SCALE, w = pv_name_w, h = btn_h}
   renderer.draw_rect(pv_apply.x, pv_apply.y, pv_name_w, btn_h, self.hover_interview_preset and P.bg_btn_hl or P.bg_btn)
-  renderer.draw_rect(pv_apply.x, pv_apply.y, pv_name_w, btn_h, P.border)
+  draw_rect_outline(pv_apply.x, pv_apply.y, pv_name_w, btn_h, P.border)
   renderer.draw_text(style.font, (pv and pv.name or "?"):sub(1, 24), pv_apply.x + 6 * SCALE, pv_apply.y + math.floor((btn_h - style.font:get_height()) / 2), self.interview_config.jd_text == (pv and pv.jd) and P.fg_accent or P.fg)
   self._interview_preset_apply = pv_apply
   -- next button
   local pv_next = {x = pv_name_x + pv_name_w + 4 * SCALE, y = cy + 4 * SCALE, w = pv_btn_w, h = btn_h}
   renderer.draw_rect(pv_next.x, pv_next.y, pv_btn_w, btn_h, P.bg_btn)
-  renderer.draw_rect(pv_next.x, pv_next.y, pv_btn_w, btn_h, P.border)
+  draw_rect_outline(pv_next.x, pv_next.y, pv_btn_w, btn_h, P.border)
   renderer.draw_text(style.font, "▶", pv_next.x + math.floor((pv_btn_w - style.font:get_width("▶")) / 2), pv_next.y + math.floor((btn_h - style.font:get_height()) / 2), P.fg)
   self._interview_preset_next = pv_next
   cy = cy + row_h
@@ -16202,12 +16644,12 @@ function AGView:draw_interview_modal(x, y, w, h)
   local use_file = not self._interview_text_inputs.resume
 
   renderer.draw_rect(tab1_x, cy + 6 * SCALE, tab_w, tab_h, use_file and P.bg or P.bg_btn)
-  renderer.draw_rect(tab1_x, cy + 6 * SCALE, tab_w, tab_h, P.border)
+  draw_rect_outline(tab1_x, cy + 6 * SCALE, tab_w, tab_h, P.border)
   renderer.draw_text(style.font, "File", tab1_x + math.floor((tab_w - style.font:get_width("File")) / 2), cy + 6 * SCALE + math.floor((tab_h - style.font:get_height()) / 2), use_file and P.fg or P.fg_dim)
   self._interview_resume_file_tab = {x = tab1_x, y = cy + 6 * SCALE, w = tab_w, h = tab_h}
 
   renderer.draw_rect(tab2_x, cy + 6 * SCALE, tab_w, tab_h, not use_file and P.bg or P.bg_btn)
-  renderer.draw_rect(tab2_x, cy + 6 * SCALE, tab_w, tab_h, P.border)
+  draw_rect_outline(tab2_x, cy + 6 * SCALE, tab_w, tab_h, P.border)
   renderer.draw_text(style.font, "Text", tab2_x + math.floor((tab_w - style.font:get_width("Text")) / 2), cy + 6 * SCALE + math.floor((tab_h - style.font:get_height()) / 2), not use_file and P.fg or P.fg_dim)
   self._interview_resume_text_tab = {x = tab2_x, y = cy + 6 * SCALE, w = tab_w, h = tab_h}
 
@@ -16216,7 +16658,7 @@ function AGView:draw_interview_modal(x, y, w, h)
   if use_file then
     local fname = self.interview_config.resume_file and self.interview_config.resume_file:match("[^/\\]+$") or "Select file..."
     renderer.draw_rect(inp_x, cy + 6 * SCALE, inp_w2, tab_h, self.hover_interview_resume and P.bg_btn_hl or P.bg_btn)
-    renderer.draw_rect(inp_x, cy + 6 * SCALE, inp_w2, tab_h, P.border)
+    draw_rect_outline(inp_x, cy + 6 * SCALE, inp_w2, tab_h, P.border)
     if self._interview_pdf_pending then
       -- Animated extraction loader
       local dots = ("."):rep(1 + (math.floor(os.time() * 2) % 3))
@@ -16229,7 +16671,7 @@ function AGView:draw_interview_modal(x, y, w, h)
   else
     local rtxt = self.interview_config.resume_text and #self.interview_config.resume_text > 0 and "✓ Set" or "Paste text"
     renderer.draw_rect(inp_x, cy + 6 * SCALE, inp_w2, tab_h, self.hover_interview_resume and P.bg_btn_hl or P.bg_btn)
-    renderer.draw_rect(inp_x, cy + 6 * SCALE, inp_w2, tab_h, P.border)
+    draw_rect_outline(inp_x, cy + 6 * SCALE, inp_w2, tab_h, P.border)
     renderer.draw_text(style.font, rtxt, inp_x + 6 * SCALE, cy + 6 * SCALE + math.floor((tab_h - style.font:get_height()) / 2), self.interview_config.resume_text and P.fg or P.fg_dim)
     self._interview_resume_text_btn = {x = inp_x, y = cy + 6 * SCALE, w = inp_w2, h = tab_h}
   end
@@ -16244,7 +16686,7 @@ function AGView:draw_interview_modal(x, y, w, h)
     local tx = type_x + (i - 1) * (type_w + 4 * SCALE)
     local is_sel = self.interview_config.interview_type:lower() == t:lower() or (i == 1 and not self.interview_config.interview_type)
     renderer.draw_rect(tx, cy + 5 * SCALE, type_w, btn_h, is_sel and P.fg_accent or (self.hover_interview_type == i and P.bg_btn_hl or P.bg_btn))
-    renderer.draw_rect(tx, cy + 5 * SCALE, type_w, btn_h, P.border)
+    draw_rect_outline(tx, cy + 5 * SCALE, type_w, btn_h, P.border)
     renderer.draw_text(style.font, t, tx + math.floor((type_w - style.font:get_width(t)) / 2), cy + 5 * SCALE + math.floor((btn_h - style.font:get_height()) / 2), is_sel and P.bg or P.fg)
     self._interview_type_btns = self._interview_type_btns or {}
     self._interview_type_btns[i] = {x = tx, y = cy + 5 * SCALE, w = type_w, h = btn_h, type = t:lower()}
@@ -16260,7 +16702,7 @@ function AGView:draw_interview_modal(x, y, w, h)
     local dx = diff_x + (i - 1) * (diff_w + 4 * SCALE)
     local is_sel = self.interview_config.difficulty:lower() == d:lower() or (i == 1 and not self.interview_config.difficulty)
     renderer.draw_rect(dx, cy + 5 * SCALE, diff_w, btn_h, is_sel and P.fg_accent or (self.hover_interview_diff == i and P.bg_btn_hl or P.bg_btn))
-    renderer.draw_rect(dx, cy + 5 * SCALE, diff_w, btn_h, P.border)
+    draw_rect_outline(dx, cy + 5 * SCALE, diff_w, btn_h, P.border)
     renderer.draw_text(style.font, d, dx + math.floor((diff_w - style.font:get_width(d)) / 2), cy + 5 * SCALE + math.floor((btn_h - style.font:get_height()) / 2), is_sel and P.bg or P.fg)
     self._interview_diff_btns = self._interview_diff_btns or {}
     self._interview_diff_btns[i] = {x = dx, y = cy + 5 * SCALE, w = diff_w, h = btn_h, diff = d:lower()}
@@ -16277,7 +16719,7 @@ function AGView:draw_interview_modal(x, y, w, h)
     local is_sel = self.interview_config.duration_minutes == dur_val or (i == 2 and not self.interview_config.duration_minutes)
     local dx = dur_x + (i - 1) * (dur_w + 4 * SCALE)
     renderer.draw_rect(dx, cy + 5 * SCALE, dur_w, btn_h, is_sel and P.fg_accent or (self.hover_interview_dur == i and P.bg_btn_hl or P.bg_btn))
-    renderer.draw_rect(dx, cy + 5 * SCALE, dur_w, btn_h, P.border)
+    draw_rect_outline(dx, cy + 5 * SCALE, dur_w, btn_h, P.border)
     renderer.draw_text(style.font, d .. "m", dx + math.floor((dur_w - style.font:get_width(d .. "m")) / 2), cy + 5 * SCALE + math.floor((btn_h - style.font:get_height()) / 2), is_sel and P.bg or P.fg)
     self._interview_dur_btns = self._interview_dur_btns or {}
     self._interview_dur_btns[i] = {x = dx, y = cy + 5 * SCALE, w = dur_w, h = btn_h, minutes = dur_val}
@@ -16291,7 +16733,7 @@ function AGView:draw_interview_modal(x, y, w, h)
   local chk_x = mx + pad + lbl_w
   local chk_s = 20 * SCALE
   renderer.draw_rect(chk_x, cy + 8 * SCALE, chk_s, chk_s, use_teams and P.fg_accent or P.bg_btn)
-  renderer.draw_rect(chk_x, cy + 8 * SCALE, chk_s, chk_s, P.border)
+  draw_rect_outline(chk_x, cy + 8 * SCALE, chk_s, chk_s, P.border)
   self._interview_teams_btn = {x = chk_x, y = cy + 8 * SCALE, w = chk_s, h = chk_s}
   renderer.draw_text(style.font, "Multi-agent voices", chk_x + chk_s + 8 * SCALE, cy + 8 * SCALE + math.floor((chk_s - style.font:get_height()) / 2), P.fg)
 
@@ -16309,7 +16751,7 @@ function AGView:draw_interview_modal(x, y, w, h)
   local start_y = ftr_y + math.floor((40 * SCALE - start_h) / 2)
   self._interview_start_btn = {x = start_x, y = start_y, w = start_w, h = start_h}
   renderer.draw_rect(start_x, start_y, start_w, start_h, can_start and (self.hover_interview_start and P.fg or P.fg_accent) or P.bg_btn)
-  renderer.draw_rect(start_x, start_y, start_w, start_h, P.border)
+  draw_rect_outline(start_x, start_y, start_w, start_h, P.border)
   renderer.draw_text(style.font, "Start", start_x + math.floor((start_w - style.font:get_width("Start")) / 2), start_y + math.floor((start_h - style.font:get_height()) / 2), can_start and P.bg or P.fg_dim)
 
   -- Cancel button
@@ -16317,7 +16759,7 @@ function AGView:draw_interview_modal(x, y, w, h)
   local cancel_x = start_x - cancel_w - 8 * SCALE
   self._interview_cancel_btn = {x = cancel_x, y = start_y, w = cancel_w, h = start_h}
   renderer.draw_rect(cancel_x, start_y, cancel_w, start_h, self.hover_interview_cancel and P.bg_btn_hl or P.bg_btn)
-  renderer.draw_rect(cancel_x, start_y, cancel_w, start_h, P.border)
+  draw_rect_outline(cancel_x, start_y, cancel_w, start_h, P.border)
   renderer.draw_text(style.font, "Cancel", cancel_x + math.floor((cancel_w - style.font:get_width("Cancel")) / 2), start_y + math.floor((start_h - style.font:get_height()) / 2), P.fg)
 
 end
@@ -16330,6 +16772,89 @@ local INTERVIEW_ANALYST_TASKS = {
   github = "You are the GITHUB SCOUT on an interview panel. Using GitHub MCP tools, search the candidate's GitHub account for repositories mentioned in or matching their resume/JD. Pick the most relevant project, fetch its README and key source files, and summarize: architecture, tech stack, code quality signals, and 3 sharp questions an interviewer could ask about it. If no GitHub access or no repos found, say so briefly. Max 350 words.",
   exp = "You are the EXPERIENCE VERIFIER on an interview panel. Cross-check the job description against the resume. Identify: which JD requirements are covered, which are gaps, seniority mismatches, and the riskiest claims to probe. Output a short gap-analysis + suggested probe areas. Max 300 words.",
 }
+
+function AGView:_wrap_interview_turn(q)
+  -- Editor context (live watcher snapshot, only when changed or <15s old)
+  local editor_ctx = ""
+  local snap = self._interview_editor_snap
+  local snap_file = self._interview_editor_file
+  local snap_age = self._interview_editor_changed_at and (system.get_time() - self._interview_editor_changed_at) or 999
+  local snap_hash = self._interview_editor_hash
+  local include_snap = snap and snap_file and #snap > 0
+    and snap:find("%S") and #snap:gsub("%s", "") > 20
+    and (snap_hash ~= self._interview_last_sent_editor_hash or snap_age < 15)
+  if include_snap then
+    self._interview_last_sent_editor_hash = snap_hash
+    local truncated = #snap > 3000 and snap:sub(-3000) or snap
+    local changed_flag = snap_age < 10 and " [RECENTLY CHANGED - candidate may still be editing]" or ""
+    editor_ctx = "\n\nCURRENT EDITOR CONTEXT:\nFile: " .. snap_file .. changed_flag .. "\n```\n" .. truncated .. "\n```\nYou can see what the candidate is coding. Review it, ask about it, or suggest improvements."
+  end
+
+  -- Compact transcript with BOTH candidate answers AND interviewer questions
+  local transcript_ctx = ""
+  local responses = self.interview_responses or {}
+  if #responses > 0 then
+    local parts = {}
+    local start_idx = math.max(1, #responses - 4)
+    for i = start_idx, #responses do
+      local r = responses[i]
+      if r and r.q and #r.q > 0 then
+        local qs = #r.q > 260 and r.q:sub(1, 260) .. "..." or r.q
+        table.insert(parts, "Candidate (" .. i .. "): " .. qs)
+        if r.a and #r.a > 0 then
+          local ans = #r.a > 260 and r.a:sub(1, 260) .. "..." or r.a
+          local spk = r.speaker or "Interviewer"
+          table.insert(parts, spk .. " (" .. i .. "): " .. ans)
+        end
+      end
+    end
+    if #parts > 0 then
+      transcript_ctx = "\n\nINTERVIEW SO FAR (recent exchanges):\n" .. table.concat(parts, "\n")
+    end
+  end
+
+  -- Sequential team persona rotation (skip Review Synthesizer)
+  local persona_ctx = ""
+  local speaker_name = "Interviewer"
+  if self.interview_active and self.interview_team and #self.interview_team > 0 then
+    self.interview_team_idx = (self.interview_team_idx or 0) + 1
+    local speakers = {}
+    for _, p in ipairs(self.interview_team) do
+      if not (p.name or ""):find("Synthesizer", 1, true) then
+        table.insert(speakers, p)
+      end
+    end
+    if #speakers > 0 then
+      local persona = speakers[((self.interview_team_idx - 1) % #speakers) + 1]
+      speaker_name = persona.name
+      persona_ctx = "\n\nCURRENT SPEAKER: " .. persona.name .. " - " .. persona.role ..
+        "\nSpeak AS this interviewer now. You have seen all prior exchanges in the transcript."
+    end
+  end
+  self._interview_last_speaker = speaker_name
+
+  -- Duration awareness nudge
+  local time_ctx = ""
+  if self.interview_start_time and self.interview_config.duration_minutes then
+    local elapsed_min = (system.get_time() - self.interview_start_time) / 60
+    local dur = tonumber(self.interview_config.duration_minutes) or 30
+    if elapsed_min >= dur then
+      time_ctx = string.format("\n\n[TIME CHECK: %.0f of %d minutes elapsed — wrap up soon with one concise final question or invite closing questions.]", elapsed_min, dur)
+    elseif elapsed_min >= dur * 0.8 then
+      time_ctx = string.format("\n\n[TIME CHECK: ~%.0f minutes remaining out of %d.]", dur - elapsed_min, dur)
+    end
+  end
+
+  local notes_ctx = self:_interview_analyst_context()
+  local turn_rules = "\n\n[INTERVIEW TURN - condensed briefing]\nYou are the interviewer. Full JD/resume briefing is in this thread's history. Rules: talk naturally like a real interviewer, NEVER say 'Question 1/2/...', no bullets or section titles, ask follow-ups on weak answers and probe deeper on strong ones."
+  local interview_prompt = persona_ctx .. time_ctx .. turn_rules .. transcript_ctx .. notes_ctx ..
+    "\n\nCandidate's response: " .. q .. editor_ctx ..
+    "\n\nContinue the interview naturally. Remember: NO 'Question X' numbering."
+
+  self.interview_questions_asked = (self.interview_questions_asked or 0) + 1
+  table.insert(self.interview_responses, { q = q, a = "", speaker = speaker_name })
+  return interview_prompt
+end
 
 function AGView:_interview_analyst_context(force_all)
   local notes = self.interview_agent_notes
@@ -16370,7 +16895,7 @@ function AGView:_run_interview_analyst(role, task, use_tools)
   pf:write(prompt); pf:close()
 
   local model = self:_active_model() or ""
-  local provider, model_id = "gemini", model
+  local provider, model_id = "nvidia", model
   if model:find("/") then
     provider = model:match("^(.-)/")
     model_id = model:match("/(.*)$")
@@ -16393,6 +16918,7 @@ function AGView:_run_interview_analyst(role, task, use_tools)
 
   self.interview_agent_notes = self.interview_agent_notes or {}
   self.interview_agent_notes[role] = "[analyzing...]"
+  self._interview_analyst_procs = self._interview_analyst_procs or {}
 
   core.add_thread(function()
     local p = process.start(argv, {
@@ -16405,6 +16931,7 @@ function AGView:_run_interview_analyst(role, task, use_tools)
       pcall(os.remove, pfile)
       return
     end
+    self._interview_analyst_procs[role] = p
     local out = ""
     while p:running() do
       local chunk = p:read_stdout(8192)
@@ -16416,6 +16943,7 @@ function AGView:_run_interview_analyst(role, task, use_tools)
       if not chunk or #chunk == 0 then break end
       out = out .. chunk
     end
+    self._interview_analyst_procs[role] = nil
     pcall(os.remove, pfile)
     if not self.interview_active then return end
     -- strip status/progress noise, keep the analyst's notes
@@ -16443,8 +16971,19 @@ function AGView:_spawn_interview_analysts()
   local saver = config.ai_sidebar.interview_token_saver ~= false
   for role, task in pairs(INTERVIEW_ANALYST_TASKS) do
     if not saver or role == "resume" then
-      -- github needs MCP tools; resume/exp are pure text analysis
-      self:_run_interview_analyst(role, task, role == "github")
+      -- Skip GitHub analyst cleanly if GitHub MCP is known unhealthy/unconfigured
+      local gh_ok = true
+      if role == "github" and self.tool_health_map then
+        for k, v in pairs(self.tool_health_map) do
+          if k:lower():find("github", 1, true) and v and v.status == "error" then
+            gh_ok = false; break
+          end
+        end
+      end
+      if gh_ok then
+        -- github needs MCP tools; resume/exp are pure text analysis
+        self:_run_interview_analyst(role, task, role == "github")
+      end
     end
   end
 end
@@ -16468,8 +17007,10 @@ function AGView:_start_interview()
     return
   end
 
-  -- Verify Resume file exists if provided (not text or @attachment)
-  if self.interview_config.resume_file and not self.interview_config.resume_file:match("^@") and not self.interview_config.resume_text then
+  -- Verify Resume file exists if provided (note: "" is truthy in Lua!)
+  local has_resume_text = (self.interview_config.resume_text and #self.interview_config.resume_text > 0)
+  if self.interview_config.resume_file and self.interview_config.resume_file ~= ""
+     and not self.interview_config.resume_file:match("^@") and not has_resume_text then
     local res_info = system.get_file_info(self.interview_config.resume_file)
     if not res_info then
       self:_add_session("ai", "❌ Resume file not found: " .. self.interview_config.resume_file)
@@ -16507,19 +17048,6 @@ function AGView:_start_interview()
   self._interview_notes_injected = {}
   self:_spawn_interview_analysts()
 
-  -- Auto-enable voice mode (with error handling)
-  if not self.voice_active then
-    local ok_voice, err = pcall(function() self:start_voice() end)
-    if not ok_voice then
-      self:_add_session("ai", "⚠️ Voice mode unavailable. Interview will proceed in text-only mode.\nError: " .. tostring(err))
-    end
-  end
-
-  -- Enable continuous STT mode for interview (lower latency, permissive VAD)
-  if self.voice_proc and self.voice_proc:running() then
-    pcall(function() self.voice_proc:write("CONTINUOUS_ON\n") end)
-  end
-
   -- Auto-enable TTS (with error handling)
   if not config.ai_sidebar.voice_tts then
     config.ai_sidebar.voice_tts = true
@@ -16540,11 +17068,43 @@ function AGView:_start_interview()
   self:_add_session("ai", intro)
   self:state().scroll_to_bottom = true
 
+  -- Pre-warm voice daemon in paused state (CONTINUOUS_ON is sent on start_voice),
+  -- then submit the greeting first so the mic doesn't capture the AI's own TTS.
+  pcall(function() self:_ensure_voice_proc() end)
+
   -- Inject system prompt and start first question (hidden from chat)
   local first_prompt = self.interview_system_prompt .. "\n\nStart the interview naturally. Greet the candidate briefly, then ask your first question based on their resume and the job description. Remember: NO 'Question 1' or formal numbering - just talk like a real interviewer."
 
   -- Submit with hidden flag to not show system prompt in chat
   self:submit(first_prompt, false, true)
+
+  -- Auto-start mic only after the opening greeting finishes generating & speaking
+  core.add_thread(function()
+    local waited = 0
+    while self.interview_active
+      and (self.tts_speaking or self:state().status == "running")
+      and waited < 120 do
+      coroutine.yield(0.4)
+      waited = waited + 0.4
+    end
+    if self.interview_active and config.ai_sidebar and config.ai_sidebar.voice_tts then
+      local grace = 0
+      while self.interview_active and not self.tts_speaking and grace < 1.8 do
+        coroutine.yield(0.2)
+        grace = grace + 0.2
+      end
+      while self.interview_active and self.tts_speaking and waited < 180 do
+        coroutine.yield(0.4)
+        waited = waited + 0.4
+      end
+    end
+    if self.interview_active and not self.voice_active then
+      local ok_voice, err = pcall(function() self:start_voice() end)
+      if not ok_voice then
+        self:_add_session("ai", "⚠️ Voice mode unavailable. Interview will proceed in text-only mode.\nError: " .. tostring(err))
+      end
+    end
+  end)
 
   core.redraw = true
 end
@@ -16556,7 +17116,16 @@ function AGView:_end_interview()
   end
 
   self.interview_active = false
-  local elapsed = system.get_time() - self.interview_start_time
+  -- Terminate any still-running background analyst subprocesses immediately
+  if self._interview_analyst_procs then
+    for role, proc in pairs(self._interview_analyst_procs) do
+      pcall(function() if proc and proc:running() then proc:terminate() end end)
+      pcall(function() if proc and proc:running() then proc:kill() end end)
+      self._interview_analyst_procs[role] = nil
+    end
+  end
+  self._interview_last_speaker = nil
+  local elapsed = system.get_time() - (self.interview_start_time or system.get_time())
   local elapsed_min = math.floor(elapsed / 60)
 
   -- Stop voice mode (with error handling)
@@ -16697,6 +17266,10 @@ function AGView:_build_interview_system_prompt()
       "- HYBRID MODE: While you ask questions sequentially, parallel background analysts (resume, GitHub, experience) are reviewing materials. Their notes appear as 'PANEL NOTES' - treat them as your colleagues' input.\n"
   end
 
+  local ed_auto_note = (config.ai_sidebar and config.ai_sidebar.no_editor_auto)
+    and "You CAN create/inspect files using workspace tools when needed (editor UI automation is disabled)"
+    or  "You CAN create files/folders/projects using workspace & editor tools when needed for practical tasks"
+
   local prompt = string.format(
     "You are a real human interviewer conducting a %s interview at %s difficulty level.\n\n" ..
     "INTERVIEWER PERSONALITY:\n" ..
@@ -16722,7 +17295,7 @@ function AGView:_build_interview_system_prompt()
     "  * If practical task: Review their code by asking 'Walk me through what you built' or 'What would you change?'\n" ..
     "  * If conceptual: Ask questions about their approach, trade-offs, and reasoning\n" ..
     "  * Don't read the entire code aloud - reference specific parts and ask for explanation\n" ..
-    "  * You CAN create files/folders/projects using editor tools when needed for practical tasks\n" ..
+    "  * %s\n" ..
     "  * You CAN debug code by examining their files and suggesting fixes\n" ..
     "  * You CAN ask them to write code in the editor and review it live\n" ..
     "  * You CAN review REMOTE GitHub repositories (not just local files) using GitHub MCP tools:\n" ..
@@ -16744,6 +17317,7 @@ function AGView:_build_interview_system_prompt()
     type_desc[self.interview_config.interview_type] or type_desc.mixed,
     diff_desc[self.interview_config.difficulty] or diff_desc.medium,
     self.interview_config.duration_minutes,
+    ed_auto_note,
     team_instruction,
     jd_content or "[No JD provided]",
     resume_content or "[No resume provided]"

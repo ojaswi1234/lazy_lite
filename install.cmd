@@ -332,6 +332,7 @@ if exist "%CONFIG_DIR%\plugins\toggle_terminal\lite-pty\lite-pty" (
     del /f /q "%CONFIG_DIR%\plugins\toggle_terminal\lite-pty\lite-pty" >nul 2>nul
 )
 if exist "%SRC_DIR%model_cache.json" copy /y "%SRC_DIR%model_cache.json" "%CONFIG_DIR%\model_cache.json" >nul 2>nul
+if exist "%SRC_DIR%snippets_official\" xcopy /e /i /y /q "%SRC_DIR%snippets_official" "%CONFIG_DIR%\snippets_official\" >nul 2>nul
 echo [+] Copied plugins, scripts, fonts, and color schemes.
 
 :: Install WSL Wrapper if WSL is present

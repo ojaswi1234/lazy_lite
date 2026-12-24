@@ -539,7 +539,11 @@ command.add(nil, {
     else
       _manual_lsp_override = false
       lsp.stop_servers()
-      core.log("[LSP] Disabled — Language Servers stopped")
+      local ac = package.loaded["plugins.autocomplete"]
+      if ac and ac.close then ac.close() end
+      local gt = package.loaded["plugins.ghost_text"]
+      if gt and gt.clear then gt.clear() end
+      core.log("[LSP] Disabled — Language Servers, autocomplete, and ghost text stopped")
     end
   end,
   ["lsp:scan-project"] = function()

@@ -251,16 +251,16 @@ local SNIPPET_PACKS = {
     files = { "%.jsx$", "%.tsx$", "%.js$", "%.ts$", "%.mjs$", "%.cjs$" },
     snippets = {
       -- React Components
-      { trigger = "rfce", desc = "React Functional Component (Default Export)", template = "import React from 'react';\n\nfunction ${1:$TM_FILENAME_BASE}() {\n  return (\n    <div>\n      ${0:Content}\n    </div>\n  );\n}\n\nexport default ${1:$TM_FILENAME_BASE};\n" },
-      { trigger = "rafce", desc = "React Arrow Function Component (Default Export)", template = "import React from 'react';\n\nconst ${1:$TM_FILENAME_BASE} = () => {\n  return (\n    <div>\n      ${0:Content}\n    </div>\n  );\n};\n\nexport default ${1:$TM_FILENAME_BASE};\n" },
-      { trigger = "rfc", desc = "React Functional Component (Named Export)", template = "import React from 'react';\n\nexport const ${1:$TM_FILENAME_BASE} = () => {\n  return (\n    <div>\n      ${0:Content}\n    </div>\n  );\n};\n" },
-      { trigger = "rafc", desc = "React Arrow Component (Named Export)", template = "export const ${1:$TM_FILENAME_BASE} = () => {\n  return (\n    <div>\n      ${0:Content}\n    </div>\n  );\n};\n" },
-      { trigger = "rcc", desc = "React Class Component", template = "import React, { Component } from 'react';\n\nexport default class ${1:$TM_FILENAME_BASE} extends Component {\n  render() {\n    return (\n      <div>\n        ${0:Content}\n      </div>\n    );\n  }\n}\n" },
-      { trigger = "rconst", desc = "React Class Constructor with State", template = "constructor(props) {\n  super(props);\n  this.state = {\n    ${1:key}: ${2:value}\n  };\n}" },
+      { trigger = "rfce", desc = "React Functional Component (Default Export)", template = "import React from 'react';\n\nfunction ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}() {\n\treturn (\n\t\t<div>\n\t\t\t${0:Content}\n\t\t</div>\n\t);\n}\n\nexport default ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}};\n" },
+      { trigger = "rafce", desc = "React Arrow Function Component (Default Export)", template = "import React from 'react';\n\nconst ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}} = () => {\n\treturn (\n\t\t<div>\n\t\t\t${0:Content}\n\t\t</div>\n\t);\n};\n\nexport default ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}};\n" },
+      { trigger = "rfc", desc = "React Functional Component (Named Export)", template = "import React from 'react';\n\nexport const ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}} = () => {\n\treturn (\n\t\t<div>\n\t\t\t${0:Content}\n\t\t</div>\n\t);\n};\n" },
+      { trigger = "rafc", desc = "React Arrow Component (Named Export)", template = "export const ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}} = () => {\n\treturn (\n\t\t<div>\n\t\t\t${0:Content}\n\t\t</div>\n\t);\n};\n" },
+      { trigger = "rcc", desc = "React Class Component", template = "import React, { Component } from 'react';\n\nexport default class ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}} extends Component {\n\trender() {\n\t\treturn (\n\t\t\t<div>\n\t\t\t\t${0:Content}\n\t\t\t</div>\n\t\t);\n\t}\n}\n" },
+      { trigger = "rconst", desc = "React Class Constructor with State", template = "constructor(props) {\n\tsuper(props);\n\tthis.state = {\n\t\t${1:key}: ${2:value}\n\t};\n}" },
       
       -- TypeScript React Components
-      { trigger = "tsrfce", desc = "TypeScript React Functional Component", template = "import React from 'react';\n\ninterface ${1:$TM_FILENAME_BASE}Props {\n  ${2:children}?: React.ReactNode;\n}\n\nfunction ${1:$TM_FILENAME_BASE}({ ${3:} }: ${1:$TM_FILENAME_BASE}Props) {\n  return (\n    <div>\n      ${0:Content}\n    </div>\n  );\n}\n\nexport default ${1:$TM_FILENAME_BASE};\n" },
-      { trigger = "tsrafce", desc = "TypeScript React Arrow Component", template = "import React from 'react';\n\ninterface ${1:$TM_FILENAME_BASE}Props {\n  ${2:children}?: React.ReactNode;\n}\n\nconst ${1:$TM_FILENAME_BASE}: React.FC<${1:$TM_FILENAME_BASE}Props> = ({ ${3:} }) => {\n  return (\n    <div>\n      ${0:Content}\n    </div>\n  );\n};\n\nexport default ${1:$TM_FILENAME_BASE};\n" },
+      { trigger = "tsrfce", desc = "TypeScript React Functional Component", template = "import React from 'react';\n\ninterface ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}Props {\n\t${2:children}?: React.ReactNode;\n}\n\nfunction ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}({ ${3:} }: ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}Props) {\n\treturn (\n\t\t<div>\n\t\t\t${0:Content}\n\t\t</div>\n\t);\n}\n\nexport default ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}};\n" },
+      { trigger = "tsrafce", desc = "TypeScript React Arrow Component", template = "import React from 'react';\n\ninterface ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}Props {\n\t${2:children}?: React.ReactNode;\n}\n\nconst ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}: React.FC<${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}Props> = ({ ${3:} }) => {\n\treturn (\n\t\t<div>\n\t\t\t${0:Content}\n\t\t</div>\n\t);\n};\n\nexport default ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}};\n" },
 
       -- React Hooks
       { trigger = "useState", desc = "React useState hook", template = "const [${1:state}, set${1/(.*)/${1:/capitalize}/}] = useState(${2:initialState});$0" },
@@ -313,7 +313,12 @@ local SNIPPET_PACKS = {
       { trigger = "forof", desc = "for-of loop", template = "for (const ${1:item} of ${2:iterable}) {\n  ${0:}\n}" },
       { trigger = "forin", desc = "for-in loop", template = "for (const ${1:key} in ${2:object}) {\n  ${0:}\n}" },
       { trigger = "fori", desc = "for-index loop", template = "for (let ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n  ${0:}\n}" },
-      { trigger = "fetch", desc = "fetch API request", template = "const res = await fetch('${1:https://api.example.com}', {\n  method: '${2:GET}',\n  headers: { 'Content-Type': 'application/json' },\n});\nconst data = await res.json();\n$0" },
+      { trigger = "fetch", desc = "fetch API request", template = "const res = await fetch('${1:https://api.example.com}', {\n\tmethod: '${2|GET,POST,PUT,PATCH,DELETE|}',\n\theaders: { 'Content-Type': 'application/json' },\n});\nconst data = await res.json();\n$0" },
+      { trigger = "clo", desc = "console.log('label', value)", template = "console.log('${1:value}', ${1:value});$0" },
+      { trigger = "nfn", desc = "Named arrow function", template = "const ${1:name} = (${2:params}) => {\n\t$0\n};" },
+      { trigger = "anfn", desc = "Anonymous arrow function", template = "(${1:params}) => {\n\t$0\n}" },
+      { trigger = "sto", desc = "setTimeout()", template = "setTimeout(() => {\n\t$0\n}, ${1:1000});" },
+      { trigger = "sti", desc = "setInterval()", template = "setInterval(() => {\n\t$0\n}, ${1:1000});" },
       { trigger = "req", desc = "const module = require()", template = "const ${1:module} = require('${2:module}');$0" }
     }
   },
@@ -361,7 +366,7 @@ local SNIPPET_PACKS = {
   {
     files = { "%.js$", "%.ts$", "%.mjs$" },
     snippets = {
-      { trigger = "exps", desc = "Express Server Boilerplate", template = "const express = require('express');\nconst app = express();\nconst PORT = process.env.PORT || ${1:3000};\n\napp.use(express.json());\n\napp.get('/', (req, res) => {\n  res.json({ message: 'API is running' });\n});\n\napp.listen(PORT, () => {\n  console.log(`Server running on http://localhost:${PORT}`);\n});\n$0" },
+      { trigger = "exps", desc = "Express Server Boilerplate", template = "const express = require('express');\nconst app = express();\nconst PORT = process.env.PORT || ${1:3000};\n\napp.use(express.json());\n\napp.get('/', (req, res) => {\n\tres.json({ message: 'API is running' });\n});\n\napp.listen(PORT, () => {\n\tconsole.log(`Server running on http://localhost:\\${PORT}`);\n});\n$0" },
       { trigger = "router", desc = "Express Router module", template = "const express = require('express');\nconst router = express.Router();\n\nrouter.get('/', async (req, res) => {\n  try {\n    ${0:res.json({ success: true });}\n  } catch (err) {\n    res.status(500).json({ error: err.message });\n  }\n});\n\nmodule.exports = router;\n" },
       { trigger = "middleware", desc = "Express Middleware function", template = "const ${1:middlewareName} = (req, res, next) => {\n  ${0:}\n  next();\n};\n\nmodule.exports = ${1:middlewareName};\n" }
     }
@@ -380,10 +385,10 @@ local SNIPPET_PACKS = {
 
       -- Flask
       { trigger = "flask", desc = "Flask App Boilerplate", template = "from flask import Flask, jsonify, request\n\napp = Flask(__name__)\n\n@app.route(\"/\")\ndef index():\n    return jsonify({\"message\": \"Hello from Flask\"})\n\nif __name__ == \"__main__\":\n    app.run(debug=True, port=${1:5000})\n$0" },
-      { trigger = "flaskroute", desc = "Flask route handler", template = "@app.route(\"/${1:api}\", methods=[\"${2:GET}\"])\ndef ${3:handler}():\n    ${0:return jsonify({\"status\": \"ok\"})}" },
+      { trigger = "flaskroute", desc = "Flask route handler", template = "@app.route(\"/${1:api}\", methods=[\"${2|GET,POST,PUT,PATCH,DELETE|}\"])\ndef ${3:handler}():\n\t${0:return jsonify({\"status\": \"ok\"})}" },
 
       -- Django
-      { trigger = "djmodel", desc = "Django ORM Model", template = "from django.db import models\n\nclass ${1:$TM_FILENAME_BASE}(models.Model):\n    ${2:title} = models.CharField(max_length=200)\n    created_at = models.DateTimeField(auto_now_add=True)\n    updated_at = models.DateTimeField(auto_now=True)\n\n    def __str__(self):\n        return self.${2:title}\n\n    class Meta:\n        verbose_name_plural = \"${1:$TM_FILENAME_BASE}s\"\n$0" },
+      { trigger = "djmodel", desc = "Django ORM Model", template = "from django.db import models\n\nclass ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}(models.Model):\n\t${2:title} = models.CharField(max_length=200)\n\tcreated_at = models.DateTimeField(auto_now_add=True)\n\tupdated_at = models.DateTimeField(auto_now=True)\n\n\tdef __str__(self):\n\t\treturn self.${2:title}\n\n\tclass Meta:\n\t\tverbose_name_plural = \"${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}s\"\n$0" },
       { trigger = "djview", desc = "Django Functional View", template = "from django.shortcuts import render, get_object_or_404, redirect\nfrom django.http import JsonResponse\n\ndef ${1:my_view}(request):\n    ${0:return render(request, \"${2:index.html}\", {})}\n" },
 
       -- Core Python
@@ -412,15 +417,23 @@ local SNIPPET_PACKS = {
   {
     files = { "%.java$" },
     snippets = {
-      { trigger = "psvm", desc = "Java main method (public static void main)", template = "public static void main(String[] args) {\n    $0\n}" },
-      { trigger = "main", desc = "Java main method", template = "public static void main(String[] args) {\n    $0\n}" },
+      { trigger = "psvm", desc = "Java main method (public static void main)", template = "public static void main(String[] args) {\n\t$0\n}" },
+      { trigger = "main", desc = "Java main method", template = "public static void main(String[] args) {\n\t$0\n}" },
       { trigger = "sout", desc = "System.out.println()", template = "System.out.println(${1:val});$0" },
-      { trigger = "sbcontroller", desc = "Spring Boot @RestController", template = "package ${1:com.example.demo.controller};\n\nimport org.springframework.web.bind.annotation.*;\nimport org.springframework.http.ResponseEntity;\n\n@RestController\n@RequestMapping(\"/api/${2:v1}\")\npublic class ${3:$TM_FILENAME_BASE}Controller {\n\n    @GetMapping\n    public ResponseEntity<?> getAll() {\n        return ResponseEntity.ok($0);\n    }\n}\n" },
-      { trigger = "sbservice", desc = "Spring Boot @Service class", template = "package ${1:com.example.demo.service};\n\nimport org.springframework.stereotype.Service;\n\n@Service\npublic class ${2:$TM_FILENAME_BASE}Service {\n    $0\n}\n" },
-      { trigger = "sbrepo", desc = "Spring Data JPA @Repository interface", template = "package ${1:com.example.demo.repository};\n\nimport org.springframework.data.jpa.repository.JpaRepository;\nimport org.springframework.stereotype.Repository;\n\n@Repository\npublic interface ${2:$TM_FILENAME_BASE}Repository extends JpaRepository<${3:ItemEntity}, ${4:Long}> {\n}\n" },
-      { trigger = "sbentity", desc = "JPA @Entity definition", template = "package ${1:com.example.demo.model};\n\nimport jakarta.persistence.*;\n\n@Entity\n@Table(name = \"${2:items}\")\npublic class ${3:$TM_FILENAME_BASE}Entity {\n\n    @Id\n    @GeneratedValue(strategy = GenerationType.IDENTITY)\n    private Long id;\n\n    private String name;\n\n    public Long getId() { return id; }\n    public void setId(Long id) { this.id = id; }\n    public String getName() { return name; }\n    public void setName(String name) { this.name = name; }\n}\n" },
-      { trigger = "fori", desc = "Java index for loop", template = "for (int ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n    $0\n}" },
-      { trigger = "trycatch", desc = "Java try-catch block", template = "try {\n    $0\n} catch (${1:Exception} e) {\n    e.printStackTrace();\n}" }
+      { trigger = "serr", desc = "System.err.println()", template = "System.err.println(${1:err});$0" },
+      { trigger = "ctor", desc = "Java constructor", template = "${1|public,private,protected|} ${2:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}(${3:}) {\n\t$0\n}" },
+      { trigger = "class", desc = "Java class", template = "${1|public,private|} class ${2:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}} {\n\t$0\n}" },
+      { trigger = "iface", desc = "Java interface", template = "public interface ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}} {\n\t$0\n}" },
+      { trigger = "record", desc = "Java record", template = "public record ${1:Name}(${2:String id}) {}$0" },
+      { trigger = "foreach", desc = "Java enhanced for-each loop", template = "for (${1:var} ${2:item} : ${3:items}) {\n\t$0\n}" },
+      { trigger = "tryres", desc = "Java try-with-resources", template = "try (${1:var res = open()}) {\n\t$0\n} catch (${2:Exception} e) {\n\te.printStackTrace();\n}" },
+      { trigger = "jtest", desc = "JUnit 5 @Test method", template = "@Test\nvoid ${1:shouldWork}() {\n\t$0\n}" },
+      { trigger = "sbcontroller", desc = "Spring Boot @RestController", template = "package ${1:com.example.demo.controller};\n\nimport org.springframework.web.bind.annotation.*;\nimport org.springframework.http.ResponseEntity;\n\n@RestController\n@RequestMapping(\"/api/${2:v1}\")\npublic class ${3:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}Controller {\n\n\t@GetMapping\n\tpublic ResponseEntity<?> getAll() {\n\t\treturn ResponseEntity.ok($0);\n\t}\n}\n" },
+      { trigger = "sbservice", desc = "Spring Boot @Service class", template = "package ${1:com.example.demo.service};\n\nimport org.springframework.stereotype.Service;\n\n@Service\npublic class ${2:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}Service {\n\t$0\n}\n" },
+      { trigger = "sbrepo", desc = "Spring Data JPA @Repository interface", template = "package ${1:com.example.demo.repository};\n\nimport org.springframework.data.jpa.repository.JpaRepository;\nimport org.springframework.stereotype.Repository;\n\n@Repository\npublic interface ${2:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}Repository extends JpaRepository<${3:ItemEntity}, ${4:Long}> {\n}\n" },
+      { trigger = "sbentity", desc = "JPA @Entity definition", template = "package ${1:com.example.demo.model};\n\nimport jakarta.persistence.*;\n\n@Entity\n@Table(name = \"${2:items}\")\npublic class ${3:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}Entity {\n\n\t@Id\n\t@GeneratedValue(strategy = GenerationType.IDENTITY)\n\tprivate Long id;\n\n\tprivate String name;\n\n\tpublic Long getId() { return id; }\n\tpublic void setId(Long id) { this.id = id; }\n\tpublic String getName() { return name; }\n\tpublic void setName(String name) { this.name = name; }\n}\n" },
+      { trigger = "fori", desc = "Java index for loop", template = "for (int ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n\t$0\n}" },
+      { trigger = "trycatch", desc = "Java try-catch block", template = "try {\n\t$0\n} catch (${1:Exception} e) {\n\te.printStackTrace();\n}" }
     }
   },
 
@@ -469,35 +482,60 @@ local SNIPPET_PACKS = {
   },
 
   -- ==========================================================================
-  -- 9. C / C++
+  -- 9A. C (Pure C — strictly separated from C++)
   -- ==========================================================================
   {
-    files = { "%.c$", "%.cpp$", "%.h$", "%.hpp$", "%.cc$", "%.cxx$", "%.hh$", "%.hxx$" },
+    files = { "%.c$", "%.h$" },
     snippets = {
-      { trigger = "main", desc = "C/C++ main entrypoint", template = "int main(int argc, char *argv[]) {\n    $0\n    return 0;\n}" },
-      { trigger = "inc", desc = "#include <header>", template = "#include <${1:stdio.h}>\n$0" },
+      { trigger = "main", desc = "C main entrypoint", template = "int main(int argc, char *argv[]) {\n\t$0\n\treturn 0;\n}" },
+      { trigger = "inc", desc = "#include <system.h>", template = "#include <${1|stdio.h,stdlib.h,string.h,stdint.h,stdbool.h,math.h,ctype.h,time.h,limits.h,assert.h|}>\n$0" },
       { trigger = "incq", desc = "#include \"local.h\"", template = "#include \"${1:header.h}\"\n$0" },
       { trigger = "pragma", desc = "#pragma once header guard", template = "#pragma once\n$0" },
+      { trigger = "guard", desc = "C header include guard", template = "#ifndef ${1:${TM_FILENAME_BASE/(.*)/${1:/upcase}/}_H}\n#define ${1:${TM_FILENAME_BASE/(.*)/${1:/upcase}/}_H}\n\n$0\n\n#endif /* ${1:${TM_FILENAME_BASE/(.*)/${1:/upcase}/}_H} */" },
       { trigger = "printf", desc = "printf statement", template = "printf(\"${1:%s}\\n\", ${2:val});$0" },
-      { trigger = "scanf", desc = "scanf input", template = "scanf(\"${1:%d}\", &${2:var});$0" },
-      { trigger = "fprintf", desc = "fprintf to stream", template = "fprintf(${1:stderr}, \"${2:%s}\\n\", ${3:val});$0" },
-      { trigger = "fopen", desc = "Safe fopen/fclose block", template = "FILE *${1:fp} = fopen(\"${2:file.txt}\", \"${3:r}\");\nif (!${1:fp}) {\n    perror(\"fopen\");\n    return 1;\n}\n$0\nfclose(${1:fp});" },
-      { trigger = "fgets", desc = "Read line with fgets", template = "char ${1:buf}[${2:256}];\nwhile (fgets(${1:buf}, sizeof(${1:buf}), ${3:stdin})) {\n    $0\n}" },
-      { trigger = "malloc", desc = "Dynamic allocation with NULL check", template = "${1:int} *${2:arr} = (${1:int} *)malloc(${3:n} * sizeof(${1:int}));\nif (!${2:arr}) {\n    return 1;\n}\n$0\nfree(${2:arr});" },
+      { trigger = "scanf", desc = "scanf input", template = "scanf(\"${1|%d,%ld,%f,%lf,%c,%s|}\", &${2:var});$0" },
+      { trigger = "fprintf", desc = "fprintf to stream", template = "fprintf(${1|stderr,stdout,fp|}, \"${2:%s}\\n\", ${3:val});$0" },
+      { trigger = "fopen", desc = "Safe fopen/fclose block", template = "FILE *${1:fp} = fopen(\"${2:file.txt}\", \"${3|r,w,a,rb,wb|}\");\nif (!${1:fp}) {\n\tperror(\"fopen\");\n\treturn 1;\n}\n$0\nfclose(${1:fp});" },
+      { trigger = "fgets", desc = "Read line with fgets", template = "char ${1:buf}[${2:256}];\nwhile (fgets(${1:buf}, sizeof(${1:buf}), ${3|stdin,fp|})) {\n\t$0\n}" },
+      { trigger = "malloc", desc = "Dynamic allocation with NULL check", template = "${1:int} *${2:arr} = malloc(${3:n} * sizeof(*${2:arr}));\nif (!${2:arr}) {\n\treturn 1;\n}\n$0\nfree(${2:arr});" },
+      { trigger = "for", desc = "C for loop", template = "for (int ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n\t$0\n}" },
+      { trigger = "fori", desc = "C index for-loop", template = "for (size_t ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n\t$0\n}" },
+      { trigger = "while", desc = "C while loop", template = "while (${1:condition}) {\n\t$0\n}" },
+      { trigger = "if", desc = "C if statement", template = "if (${1:condition}) {\n\t$0\n}" },
+      { trigger = "ifelse", desc = "C if-else statement", template = "if (${1:condition}) {\n\t$2\n} else {\n\t$0\n}" },
+      { trigger = "switch", desc = "C switch statement", template = "switch (${1:expr}) {\n\tcase ${2:val}:\n\t\t$0\n\t\tbreak;\n\tdefault:\n\t\tbreak;\n}" },
+      { trigger = "struct", desc = "C typedef struct definition", template = "typedef struct {\n\t${2:int} ${3:field};\n} ${1:Name};$0" },
+      { trigger = "fn", desc = "C function definition", template = "${1:void} ${2:func_name}(${3:int arg}) {\n\t$0\n}" }
+    }
+  },
+
+  -- ==========================================================================
+  -- 9B. C++ (Modern C++ — strictly separated from pure C)
+  -- ==========================================================================
+  {
+    files = { "%.cpp$", "%.cc$", "%.cxx$", "%.hpp$", "%.hxx$", "%.hh$", "%.c%+%+$", "%.h%+%+$", "%.inl$" },
+    snippets = {
+      { trigger = "main", desc = "C++ main entrypoint", template = "int main(int argc, char *argv[]) {\n\t$0\n\treturn 0;\n}" },
+      { trigger = "inc", desc = "#include <stl_header>", template = "#include <${1|iostream,vector,string,unordered_map,map,unordered_set,set,algorithm,memory,numeric,queue,stack,utility,chrono,fstream,sstream|}>\n$0" },
+      { trigger = "incq", desc = "#include \"local.hpp\"", template = "#include \"${1:header.hpp}\"\n$0" },
+      { trigger = "pragma", desc = "#pragma once header guard", template = "#pragma once\n$0" },
+      { trigger = "guard", desc = "C++ header include guard", template = "#ifndef ${1:${TM_FILENAME_BASE/(.*)/${1:/upcase}/}_HPP}\n#define ${1:${TM_FILENAME_BASE/(.*)/${1:/upcase}/}_HPP}\n\n$0\n\n#endif // ${1:${TM_FILENAME_BASE/(.*)/${1:/upcase}/}_HPP}" },
       { trigger = "cout", desc = "std::cout stream", template = "std::cout << ${1:\"message\"} << '\\n';$0" },
       { trigger = "cerr", desc = "std::cerr stream", template = "std::cerr << ${1:\"error\"} << '\\n';$0" },
       { trigger = "cin", desc = "std::cin stream", template = "std::cin >> ${1:var};$0" },
-      { trigger = "fori", desc = "Index for-loop", template = "for (int ${1:i} = 0; ${1:i} < ${2:n}; ++${1:i}) {\n    $0\n}" },
-      { trigger = "foreach", desc = "Range-based for loop (C++)", template = "for (const auto &${1:item} : ${2:container}) {\n    $0\n}" },
-      { trigger = "ifelse", desc = "If-Else statement", template = "if (${1:condition}) {\n    $2\n} else {\n    $0\n}" },
-      { trigger = "switch", desc = "Switch statement", template = "switch (${1:expr}) {\n    case ${2:val}:\n        $0\n        break;\n    default:\n        break;\n}" },
-      { trigger = "try", desc = "C++ try-catch block", template = "try {\n    $1\n} catch (const std::exception &${2:e}) {\n    std::cerr << ${2:e}.what() << '\\n';\n    $0\n}" },
-      { trigger = "class", desc = "C++ class definition", template = "class ${1:ClassName} {\npublic:\n    ${1:ClassName}();\n    ~${1:ClassName}();\n\nprivate:\n    $0\n};" },
-      { trigger = "struct", desc = "C struct definition", template = "typedef struct {\n    ${2:int} ${3:field};\n} ${1:Name};$0" },
+      { trigger = "for", desc = "C++ for loop", template = "for (int ${1:i} = 0; ${1:i} < ${2:n}; ++${1:i}) {\n\t$0\n}" },
+      { trigger = "fori", desc = "C++ index for-loop", template = "for (std::size_t ${1:i} = 0; ${1:i} < ${2:n}; ++${1:i}) {\n\t$0\n}" },
+      { trigger = "foreach", desc = "Range-based for loop (C++)", template = "for (const auto &${1:item} : ${2:container}) {\n\t$0\n}" },
+      { trigger = "while", desc = "C++ while loop", template = "while (${1:condition}) {\n\t$0\n}" },
+      { trigger = "if", desc = "C++ if statement", template = "if (${1:condition}) {\n\t$0\n}" },
+      { trigger = "ifelse", desc = "C++ if-else statement", template = "if (${1:condition}) {\n\t$2\n} else {\n\t$0\n}" },
+      { trigger = "switch", desc = "C++ switch statement", template = "switch (${1:expr}) {\n\tcase ${2:val}:\n\t\t$0\n\t\tbreak;\n\tdefault:\n\t\tbreak;\n}" },
+      { trigger = "try", desc = "C++ try-catch block", template = "try {\n\t$1\n} catch (const std::exception &${2:e}) {\n\tstd::cerr << ${2:e}.what() << '\\n';\n\t$0\n}" },
+      { trigger = "class", desc = "C++ class definition", template = "class ${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}} {\npublic:\n\t${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}();\n\t~${1:${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}}();\n\nprivate:\n\t$0\n};" },
+      { trigger = "struct", desc = "C++ struct definition", template = "struct ${1:Name} {\n\t${2:int} ${3:field}{};\n};$0" },
       { trigger = "ns", desc = "C++ namespace", template = "namespace ${1:name} {\n\n$0\n\n} // namespace ${1:name}" },
       { trigger = "tmpl", desc = "C++ template declaration", template = "template <typename ${1:T}>\n$0" },
-      { trigger = "lambda", desc = "C++ lambda expression", template = "auto ${1:fn} = [${2:&}](${3:int x}) {\n    $0\n};" },
-      { trigger = "guard", desc = "Header include guard", template = "#ifndef ${1:HEADER_H}\n#define ${1:HEADER_H}\n\n$0\n\n#endif // ${1:HEADER_H}" },
+      { trigger = "lambda", desc = "C++ lambda expression", template = "auto ${1:fn} = [${2|&,=,,| }](${3:int x}) {\n\t$0\n};" },
       { trigger = "vector", desc = "std::vector initialization", template = "std::vector<${1:int}> ${2:vec};$0" },
       { trigger = "umap", desc = "std::unordered_map", template = "std::unordered_map<${1:std::string}, ${2:int}> ${3:mp};$0" },
       { trigger = "map", desc = "std::map", template = "std::map<${1:int}, ${2:int}> ${3:mp};$0" },
@@ -507,8 +545,8 @@ local SNIPPET_PACKS = {
       { trigger = "sptr", desc = "std::shared_ptr", template = "auto ${1:ptr} = std::make_shared<${2:Type}>(${3});$0" },
       { trigger = "sort", desc = "std::sort container", template = "std::sort(${1:vec}.begin(), ${1:vec}.end());$0" },
       { trigger = "fastio", desc = "Fast C++ competitive I/O", template = "std::ios::sync_with_stdio(false);\nstd::cin.tie(nullptr);\n$0" },
-      { trigger = "cp", desc = "C++ competitive programming template", template = "#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n    $0\n    return 0;\n}" },
-      { trigger = "fn", desc = "Function definition", template = "${1:void} ${2:func_name}(${3:int arg}) {\n    $0\n}" }
+      { trigger = "cp", desc = "C++ competitive programming template", template = "#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n\tios::sync_with_stdio(false);\n\tcin.tie(nullptr);\n\t$0\n\treturn 0;\n}" },
+      { trigger = "fn", desc = "C++ function definition", template = "${1:void} ${2:func_name}(${3:int arg}) {\n\t$0\n}" }
     }
   },
 
@@ -598,14 +636,7 @@ table.insert(SNIPPET_PACKS, {
   }
 })
 
-table.insert(SNIPPET_PACKS, {
-  files = { "%.c$", "%.cpp$", "%.h$", "%.hpp$", "%.cc$", "%.cxx$", "%.hh$", "%.hxx$" },
-  snippets = {
-    { trigger = "for", desc = "For Loop", template = "for (int ${1:i} = 0; ${1:i} < ${2:count}; ${1:i}++) {\n    $0\n}" },
-    { trigger = "while", desc = "While Loop", template = "while (${1:condition}) {\n    $0\n}" },
-    { trigger = "if", desc = "If Statement", template = "if (${1:condition}) {\n    $0\n}" }
-  }
-})
+-- Remove redundant merged C/C++ control-flow pack (now cleanly split in 9A/9B)
 
 table.insert(SNIPPET_PACKS, {
   files = { "%.rs$" },
@@ -790,19 +821,40 @@ table.insert(SNIPPET_PACKS, {
   }
 })
 
+-- Register All Snippets with STRICT per-(extension, trigger) deduplication
+-- so duplicate triggers can never clutter the same language dropdown!
 if snippets and snippets.add then
+  local seen_ext_trigger = {}
   for _, pack in ipairs(SNIPPET_PACKS) do
-
+    local files_list = pack.files or {}
     for _, snip in ipairs(pack.snippets) do
-      snippets.add {
-        trigger = snip.trigger,
-        format = "lsp",
-        files = pack.files,
-        info = "Snippet",
-        desc = snip.desc .. "\n\nTemplate Preview:\n" .. snip.template,
-        template = snip.template
-      }
+      local kept_files = {}
+      for _, pat in ipairs(files_list) do
+        local key = tostring(pat) .. "::" .. tostring(snip.trigger)
+        if not seen_ext_trigger[key] then
+          seen_ext_trigger[key] = true
+          kept_files[#kept_files + 1] = pat
+        end
+      end
+      if #kept_files > 0 then
+        snippets.add {
+          trigger = snip.trigger,
+          format = "lsp",
+          files = kept_files,
+          info = "Snippet",
+          desc = snip.desc .. "\n\nTemplate Preview:\n" .. snip.template,
+          template = snip.template
+        }
+      end
     end
+  end
+end
+
+-- Lazy-load official MIT-licensed VS Code snippet packs (friendly-snippets + golang/vscode-go)
+if config.plugins.lsp_snippets ~= false then
+  local ok_ls, ls_mod = pcall(require, "plugins.lsp_snippets")
+  if ok_ls and ls_mod and ls_mod.add_paths then
+    ls_mod.add_paths({ "snippets_official" })
   end
 end
 

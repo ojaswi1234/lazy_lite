@@ -45,10 +45,19 @@ local variables = {
 	TM_CURRENT_WORD          = function(ctx) return ctx.partial end,
 	TM_LINE_INDEX            = function(ctx) return ctx.line - 1 end,
 	TM_LINE_NUMBER           = function(ctx) return ctx.line end,
-	TM_FILENAME              = function(ctx) return ctx.doc.filename:match('[^/%\\]*$') or '' end,
-	TM_FILENAME_BASE         = function(ctx) return ctx.doc.filename:match('([^/%\\]*)%.%w*$') or ctx.doc.filename end,
-	TM_DIRECTORY             = function(ctx) return ctx.doc.filename:match('([^/%\\]*)[/%\\].*$') or '' end,
-	TM_FILEPATH              = function(ctx) return common.dirname(ctx.doc.abs_filename) or '' end,
+	TM_FILENAME              = function(ctx) return (ctx.doc.filename and ctx.doc.filename:match('[^/%\\]*$')) or 'Untitled' end,
+	TM_FILENAME_BASE         = function(ctx)
+		local fn = ctx.doc.filename
+		if not fn or fn == '' then return 'Untitled' end
+		local base = fn:match('[^/%\\]*$') or fn
+		return base:match('^(.*)%.[^%.]*$') or base
+	end,
+	TM_DIRECTORY             = function(ctx)
+		local fn = ctx.doc.filename
+		if not fn or fn == '' then return '' end
+		return fn:match('([^/%\\]*)[/%\\][^/%\\]*$') or ''
+	end,
+	TM_FILEPATH              = function(ctx) return (ctx.doc.abs_filename and common.dirname(ctx.doc.abs_filename)) or '' end,
 	-- VSCode
 	RELATIVE_FILEPATH        = function(ctx) return core.normalize_to_project_dir(ctx.doc.filename) end,
 	CLIPBOARD                = function()    return system.get_clipboard() end,
@@ -520,12 +529,19 @@ local function parse_file(file)
 		-- https://code.visualstudio.com/docs/editor/userdefinedsnippets#_language-snippet-scope
 		local scope
 		if not exts and s.scope then
+			local scope_list = s.scope
+			if type(scope_list) == 'string' then
+				scope_list = { }
+				for tok in s.scope:gmatch('[^,%s]+') do
+					table.insert(scope_list, tok)
+				end
+			end
 			local tmp = { }
-			for _, l in ipairs(s.scope) do
+			for _, l in ipairs(scope_list) do
 				local lang_exts = extensions[l:lower()]
 				if type(lang_exts) == 'table' then
 					for _, e in ipairs(lang_exts) do
-						tmp[e] = true
+						tmp['%.' .. e:gsub('(%W)', '%%%1') .. '$'] = true
 					end
 				end
 			end
@@ -538,6 +554,11 @@ local function parse_file(file)
 				goto continue
 			end
 		end
+
+		-- description can occasionally be an array of strings
+		local desc = type(s.description) == 'table'
+			and table.concat(s.description, '\n')
+			or s.description
 
 		-- prefix may be an array
 		local triggers = type(s.prefix) ~= 'table' and { s.prefix } or s.prefix
@@ -552,7 +573,7 @@ local function parse_file(file)
 				format = 'lsp',
 				files = exts or scope,
 				info = i,
-				desc = s.description,
+				desc = desc,
 				template = template
 			}
 		end
@@ -598,7 +619,7 @@ local function add_file(filename, exts)
 	exts = type(exts) == 'string' and { exts } or exts
 	for _, e in ipairs(exts) do
 		files2exts[filename] = files2exts[filename] or { }
-		table.insert(files2exts[filename], '%.' .. e .. '$')
+		table.insert(files2exts[filename], '%.' .. e:gsub('(%W)', '%%%1') .. '$')
 		exts2files[e] = exts2files[e] or { }
 		table.insert(exts2files[e], filename)
 	end
@@ -606,8 +627,9 @@ end
 
 local function for_filename(name)
 	if not name then return end
-	local ext = name:match('%.(.*)$')
+	local ext = name:match('%.([^%.\\/]+)$')
 	if not ext then return end
+	ext = ext:lower()
 	local _files = exts2files[ext]
 	if not _files then return end
 	for _, f in ipairs(_files) do
@@ -713,7 +735,7 @@ extensions = {
 	['batchfile'] = { 'bat', 'cmd', },
 	['c'] = { 'c', 'h', },
 	['c#'] = { 'cs', 'cake', 'cshtml', 'csx', },
-	['c++'] = { 'cpp', 'c++', 'cc', 'cp', 'cxx', 'h', 'h++', 'hh', 'hpp', 'hxx', },
+	['c++'] = { 'cpp', 'c++', 'cc', 'cxx', 'h++', 'hh', 'hpp', 'hxx', 'inl', },
 	['cmake'] = { 'cmake', 'cmake.in', },
 	['cobol'] = { 'cob', 'cbl', 'ccp', 'cobol', 'cpy', },
 	['css'] = { 'css', },
@@ -744,13 +766,16 @@ extensions = {
 	['idris'] = { 'idr', 'lidr', },
 	['jsx'] = { 'jsx', },
 	['java'] = { 'java', },
-	['javascript'] = { 'js', },
+	['javascript'] = { 'js', 'mjs', 'cjs', },
+	['javascriptreact'] = { 'jsx', },
+	['json'] = { 'json', },
+	['jsonc'] = { 'jsonc', },
 	['julia'] = { 'jl', },
 	['jupyter notebook'] = { 'ipynb', },
 	['kotlin'] = { 'kt', 'ktm', 'kts', },
 	['lean'] = { 'lean', 'hlean', },
 	['less'] = { 'less', },
-	['lua'] = { 'lua', 'fcgi', 'nse', 'pd_lua', 'rbxs', 'wlua', },
+	['lua'] = { 'lua', 'nse', 'pd_lua', 'rbxs', 'wlua', },
 	['markdown'] = { 'md', 'markdown', 'mkd', 'mkdn', 'mkdown', 'ron', },
 	['modula-2'] = { 'mod', },
 	['moonscript'] = { 'moon', },
@@ -758,7 +783,7 @@ extensions = {
 	['objective-c'] = { 'm', 'h', },
 	['objective-c++'] = { 'mm', },
 	['oz'] = { 'oz', },
-	['php'] = { 'php', 'aw', 'ctp', 'fcgi', 'inc', 'php3', 'php4', 'php5', 'phps', 'phpt', },
+	['php'] = { 'php', 'ctp', 'php3', 'php4', 'php5', 'phps', 'phpt', },
 	['plsql'] = { 'pls', 'pck', 'pkb', 'pks', 'plb', 'plsql', 'sql', },
 	['plpgsql'] = { 'sql', },
 	['pascal'] = { 'pas', 'dfm', 'dpr', 'inc', 'lpr', 'pp', },
@@ -770,24 +795,29 @@ extensions = {
 	['postscript'] = { 'ps', 'eps', },
 	['powershell'] = { 'ps1', 'psd1', 'psm1', },
 	['prolog'] = { 'pl', 'pro', 'prolog', 'yap', },
-	['python'] = { 'py', 'bzl', 'cgi', 'fcgi', 'gyp', 'lmi', 'pyde', 'pyp', 'pyt', 'pyw', 'rpy', 'tac', 'wsgi', 'xpy', },
+	['python'] = { 'py', 'bzl', 'gyp', 'lmi', 'pyde', 'pyp', 'pyt', 'pyw', 'pyi', 'rpy', 'tac', 'wsgi', 'xpy', },
 	['racket'] = { 'rkt', 'rktd', 'rktl', 'scrbl', },
 	['rebol'] = { 'reb', 'r', 'r2', 'r3', 'rebol', },
 	['ruby'] = { 'rb', 'builder', 'fcgi', 'gemspec', 'god', 'irbrc', 'jbuilder', 'mspec', 'pluginspec', 'podspec', 'rabl', 'rake', 'rbuild', 'rbw', 'rbx', 'ru', 'ruby', 'thor', 'watchr', },
 	['rust'] = { 'rs', 'rs.in', },
 	['scss'] = { 'scss', },
-	['sql'] = { 'sql', 'cql', 'ddl', 'inc', 'prc', 'tab', 'udf', 'viw', },
+	['sql'] = { 'sql', 'cql', 'ddl', 'prc', 'tab', 'udf', 'viw', },
 	['sqlpl'] = { 'sql', 'db2', },
 	['scala'] = { 'scala', 'sbt', 'sc', },
 	['scheme'] = { 'scm', 'sld', 'sls', 'sps', 'ss', },
 	['self'] = { 'self', },
-	['shell'] = { 'sh', 'bash', 'bats', 'cgi', 'command', 'fcgi', 'ksh', 'sh.in', 'tmux', 'tool', 'zsh', },
-	['smalltalk'] = { 'st', 'cs', },
+	['shell'] = { 'sh', 'bash', 'bats', 'command', 'ksh', 'sh.in', 'tmux', 'tool', 'zsh', },
+	['smalltalk'] = { 'st', },
 	['standard ml'] = { 'ML', 'fun', 'sig', 'sml', },
 	['swift'] = { 'swift', },
 	['tcl'] = { 'tcl', 'adp', 'tm', },
 	['tex'] = { 'tex', 'aux', 'bbx', 'bib', 'cbx', 'cls', 'dtx', 'ins', 'lbx', 'ltx', 'mkii', 'mkiv', 'mkvi', 'sty', 'toc', },
-	['typescript'] = { 'ts', 'tsx', },
+	['typescript'] = { 'ts', 'mts', 'cts', },
+	['typescriptreact'] = { 'tsx', },
+	['vue'] = { 'vue', },
+	['svelte'] = { 'svelte', },
+	['xml'] = { 'xml', },
+	['yaml'] = { 'yaml', 'yml', },
 	['vala'] = { 'vala', 'vapi', },
 	['verilog'] = { 'v', 'veo', },
 	['visual basic'] = { 'vb', 'bas', 'cls', 'frm', 'frx', 'vba', 'vbhtml', 'vbs', },
@@ -797,6 +827,12 @@ extensions.cpp    = extensions['c++']
 extensions.csharp = extensions['c#']
 extensions.latex  = extensions.tex
 extensions.objc   = extensions['objective-c']
+extensions.shellscript = extensions.shell
+extensions.bash   = extensions.shell
+extensions.sh     = extensions.shell
+extensions.zsh    = extensions.shell
+extensions.docker = extensions.dockerfile
+extensions.yml    = extensions.yaml
 
 M.extensions = extensions
 

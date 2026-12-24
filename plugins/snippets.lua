@@ -294,7 +294,16 @@ function resolve_user(n, ctx, into)
 	end
 
 	n.transform = not n.transform and into.transforms[id] or n.transform
-	if raw then
+	-- Apply transform to initial default value (e.g. `set${1/(.*)/${1:/capitalize}/}`: `state` -> `State`)
+	local transformed = false
+	if n.transform and v ~= '' then
+		local ok_tr, tr_v = pcall(n.transform, v, raw)
+		if ok_tr and type(tr_v) == 'string' then
+			v = tr_v
+			transformed = true
+		end
+	end
+	if raw and not transformed then
 		raw.value = v
 		n.value = raw
 	else

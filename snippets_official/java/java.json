@@ -1,0 +1,475 @@
+{
+  "main": {
+    "prefix": "main",
+    "body": [
+      "public static void main(String[] args) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Public static main method"
+  },
+  "class": {
+    "prefix": "class",
+    "body": [
+      "public class ${1:${TM_FILENAME_BASE}} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Public class"
+  },
+  "sysout": {
+    "prefix": "sysout",
+    "body": [
+      "System.out.println($0);"
+    ],
+    "description": "Print to standard out"
+  },
+  "syserr": {
+    "prefix": "syserr",
+    "body": [
+      "System.err.println($0);"
+    ],
+    "description": "Print to standard err"
+  },
+  "fori": {
+    "prefix": "fori",
+    "body": [
+      "for (${1:int} ${2:i} = ${3:0}; $2 < ${4:max}; $2++) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Indexed for loop"
+  },
+  "foreach": {
+    "prefix": "foreach",
+    "body": [
+      "for (${1:type} ${2:var} : ${3:iterable}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Enhanced for loop"
+  },
+  "Public constructor": {
+    "prefix": "ctor",
+    "body": [
+      "public ${1:${TM_FILENAME_BASE}}($2) {",
+      "\t${0:super();}",
+      "}"
+    ],
+    "description": "Public constructor"
+  },
+  "if": {
+    "prefix": "if",
+    "body": [
+      "if (${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if statement"
+  },
+  "ifelse": {
+    "prefix": "ifelse",
+    "body": [
+      "if (${1:condition}) {",
+      "\t$2",
+      "} else {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if/else statement"
+  },
+  "ifnull": {
+    "prefix": "ifnull",
+    "body": [
+      "if (${1:condition} == null) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if statement checking for null"
+  },
+  "ifnotnull": {
+    "prefix": "ifnotnull",
+    "body": [
+      "if (${1:condition} != null) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if statement checking for not null"
+  },
+  "trycatch": {
+    "prefix": "try_catch",
+    "body": [
+      "try {",
+      "\t$1",
+      "} catch (${2:Exception} ${3:e}) {",
+      "\t$4//${0:TODO}: handle exception",
+      "}"
+    ],
+    "description": "try/catch block"
+  },
+  "tryresources": {
+    "prefix": "try_resources",
+    "body": [
+      "try ($1) {",
+      "\t$2",
+      "} catch (${3:Exception} ${4:e}) {",
+      "\t$5//${0:TODO}: handle exception",
+      "}"
+    ]
+  },
+  "private_method": {
+    "prefix": "private_method",
+    "body": [
+      "private ${1:void} ${2:name}($3) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "private method"
+  },
+  "Public method": {
+    "prefix": "public_method",
+    "body": [
+      "public ${1:void} ${2:name}(${3}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "public method"
+  },
+  "Private static method": {
+    "prefix": "private_static_method",
+    "body": [
+      "private static ${1:Type} ${2:name}(${3}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "private static method"
+  },
+  "Public static method": {
+    "prefix": "public_static_method",
+    "body": [
+      "public static ${1:void} ${2:name}(${3}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "public static method"
+  },
+  "Protected Method": {
+    "prefix": "protected_method",
+    "body": [
+      "protected ${1:void} ${2:name}(${3}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Protected method"
+  },
+  "Switch Statement": {
+    "prefix": "switch",
+    "body": [
+      "switch (${1:key}) {",
+      "\tcase ${2:value}:",
+      "\t\t$0",
+      "\t\tbreak;",
+      "",
+      "\tdefault:",
+      "\t\tbreak;",
+      "}"
+    ],
+    "description": "Switch Statement"
+  },
+  "While Statement": {
+    "prefix": "while",
+    "body": [
+      "while (${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "While Statement"
+  },
+  "Do-While Statement": {
+    "prefix": "dowhile",
+    "body": [
+      "do {",
+      "\t$0",
+      "} while (${1:condition});"
+    ],
+    "description": "Do-While Statement"
+  },
+  "newObject": {
+    "prefix": "new",
+    "body": [
+      "${1:Object} ${2:foo} = new ${1:Object}();"
+    ],
+    "description": "Create new Object"
+  },
+  "Public field": {
+    "prefix": "public_field",
+    "body": [
+      "public ${1:String} ${2:name};"
+    ],
+    "description": "Public field"
+  },
+  "Private field": {
+    "prefix": "private_field",
+    "body": [
+      "private ${1:String} ${2:name};"
+    ],
+    "description": "Private field"
+  },
+  "Protected field": {
+    "prefix": "protected_field",
+    "body": [
+      "protected ${1:String} ${2:name};"
+    ],
+    "description": "Protected field"
+  },
+  "package": {
+    "prefix": "package",
+    "body": [
+      "package ${1:PackageName}"
+    ],
+    "description": "Package statement"
+  },
+  "import": {
+    "prefix": "import",
+    "body": [
+      "import ${1:PackageName}"
+    ],
+    "description": "Import statement"
+  },
+  "comment": {
+    "prefix": "/**",
+    "body": [
+      "/**",
+      " * ${1:A one-line summary.}",
+      " *",
+      " * ${2:Description.}$0",
+      " *",
+      " * @param ${4:name}  ${5:Type and description of the parameter.}",
+      " * @return ${6:Type and description of the returned object.}",
+      " *",
+      " * @example",
+      " * ```",
+      " * ${7:Write me later}",
+      " * ```",
+      " */"
+    ],
+    "description": "A Java comment block including short summary, description, param, return, and examples."
+  },
+  "comment_simple": {
+    "prefix": "/*",
+    "body": [
+      "/**",
+      " * ${1:A one-line summary.}",
+      " *",
+      " * ${2:Description.}$0",
+      " */"
+    ],
+    "description": "A simple Java comment block with short summary and description. Useful when the user prefers to manually add the other documentation tags."
+  },
+  "JUnit 4 - Imports for Tests": {
+    "prefix": "imports_junit4",
+    "body": [
+      "import static org.hamcrest.Matchers.*;",
+      "import static org.junit.Assert.assertEquals;",
+      "import static org.junit.Assert.assertThat;",
+      "import static org.mockito.Mockito.*;",
+      "import org.hamcrest.CoreMatchers;",
+      "import org.junit.After;",
+      "import org.junit.Before;",
+      "import org.junit.Test;",
+      "import org.mockito.ArgumentCaptor;",
+      "import org.mockito.Mock;"
+    ],
+    "description": "Imports to write tests with JUnit 4, Mockito and Hamcrest"
+  },
+  "JUnit 5 - Imports for Tests": {
+    "prefix": "imports_junit5",
+    "body": [
+      "import static org.hamcrest.Matchers.*;",
+      "import static org.hamcrest.MatcherAssert.assertThat;",
+      "import static org.junit.jupiter.api.Assertions.assertEquals;",
+      "import static org.mockito.Mockito.*;",
+      "import org.hamcrest.CoreMatchers;",
+      "import org.junit.jupiter.api.AfterEach;",
+      "import org.junit.jupiter.api.BeforeEach;",
+      "import org.junit.jupiter.api.DisplayName;",
+      "import org.junit.jupiter.api.Test;",
+      "import org.junit.jupiter.api.extension.ExtendWith;",
+      "import org.junit.jupiter.params.ParameterizedTest;",
+      "import org.junit.jupiter.params.provider.CsvSource;",
+      "import org.mockito.ArgumentCaptor;",
+      "import org.mockito.junit.jupiter.MockitoExtension;",
+      "import org.mockito.Mock;"
+    ],
+    "description": "Imports to write tests with JUnit 4, Mockito and Hamcrest"
+  },
+  "Assert - equals": {
+    "prefix": "test_equals",
+    "body": [
+      "assertEquals(${1:anObject}, ${2:anotherObject});"
+    ],
+    "description": "assert equals"
+  },
+  "Assert - is": {
+    "prefix": "test_is",
+    "body": [
+      "assertThat(${1:mockedService.executeMagic()}, is(${2:\"42\"}));"
+    ],
+    "description": "assert that is"
+  },
+  "Assert - is null": {
+    "prefix": "test_null",
+    "body": [
+      "assertThat(${1:mockedService.executeMagic()}, nullValue());"
+    ],
+    "description": "assert that is null"
+  },
+  "Assert - is not null": {
+    "prefix": "test_not_null",
+    "body": [
+      "assertThat(${1:mockedService.executeMagic()}, notNullValue());"
+    ],
+    "description": "assert that is not null"
+  },
+  "Assert - string is null or empty": {
+    "prefix": "test_nullorempty",
+    "body": [
+      "assertThat(${1:mockedService.executeMagic()}, emptyOrNullString());"
+    ],
+    "description": "assert that a string is null or empty"
+  },
+  "Assert - string is not null and not empty": {
+    "prefix": "test_not_nullorempty",
+    "body": [
+      "assertThat(${1:mockedService.executeMagic()}, not(emptyOrNullString()));"
+    ],
+    "description": "assert that string is not null or empty"
+  },
+  "Assert - isOneOf": {
+    "prefix": "test_isOneOf",
+    "body": [
+      "assertThat(${1:\"Test\"}, isOneOf(${2:\"Test\", \"TDD\"}));"
+    ],
+    "description": "assert that isOneOf"
+  },
+  "Assert - hasSize": {
+    "prefix": "test_hasSize",
+    "body": [
+      "assertThat(List.of(\"Test\", \"TDD\"), hasSize(2));"
+    ],
+    "description": "assert that hasSize"
+  },
+  "Assert - hasItem": {
+    "prefix": "test_hasItem",
+    "body": [
+      "assertThat(${1:List.of(\"Test\", \"TDD\")}, hasItem(${2:\"Test\"}));"
+    ],
+    "description": "assert that hasItem"
+  },
+  "Assert - hasItems": {
+    "prefix": "test_hasItems",
+    "body": [
+      "assertThat(${1:List.of(\"Test\", \"TDD\")}, hasItem(${2:List.of(\"Test\", \"TDD\")}));"
+    ],
+    "description": "assert that hasItem"
+  },
+  "Assert - isIn": {
+    "prefix": "test_isIn",
+    "body": [
+      "assertThat(${1:\"test\"}, isIn(${2:List.of(\"test\", \"TDD\")}));"
+    ],
+    "description": "assert that isIn"
+  },
+  "Mockito - Create mock": {
+    "prefix": "mock_class",
+    "body": [
+      "${1:MyService} ${2:mockedService} = mock(${1:MyService}.class);"
+    ],
+    "description": "Create a mock object of a class"
+  },
+  "Mock - Method return": {
+    "prefix": "mock_method_return",
+    "body": [
+      "when(${1:mockedService.executeMagicWith(any())}).thenReturn(${2:\"42\"});"
+    ],
+    "description": "Mock a method's return"
+  },
+  "Mock - Method throws": {
+    "prefix": "mock_method_throw",
+    "body": [
+      "when(${1:mockedService.executeMagic()}).thenThrow(new ${2:IllegalArgumentException()};"
+    ],
+    "description": "Mock a method to throw exception"
+  },
+  "Mockito - Verify call only": {
+    "prefix": "mock_verify_only",
+    "body": [
+      "verify(${1:mockedService}, only()).${2:executeMagic()};"
+    ],
+    "description": "Verify if a mocked method was the only one called"
+  },
+  "Mockito - Verify call once": {
+    "prefix": "mock_verify_once",
+    "body": [
+      "verify(${1:mockedService}).${2:executeMagic()};"
+    ],
+    "description": "Verify if a mocked method was called only once"
+  },
+  "Mockito - Verify call N times": {
+    "prefix": "mock_verify_times",
+    "body": [
+      "verify(${1:mockedService}, times(${2:2})).${3:executeMagic()};"
+    ],
+    "description": "Verify if a mocked method was called `n` times"
+  },
+  "Mockito - Verify never called": {
+    "prefix": "mock_verify_never",
+    "body": [
+      "verify(${1:mockedService}, never()).${2:executeMagic()};"
+    ],
+    "description": "Verify if a mocked method was never called"
+  },
+  "Mock - Argument captor": {
+    "prefix": "mock_arg_capture",
+    "body": [
+      "ArgumentCaptor<${1:Object}> ${2:argCaptor} = ArgumentCaptor.forClass(${1:Object}.class);",
+      "verify(${3:mockedService}).${4:executeMagicWith}(${2:argCaptor}.capture());",
+      "${1:Object} ${5:actualArg} = ${2:argCaptor}.getValue();"
+    ],
+    "description": "Capture an argument given to a mocked method"
+  },
+  "JUnit 4 - Before each": {
+    "prefix": "test_before_junit4",
+    "body": "@Before\npublic void setup() {\n\t${1}\n}",
+    "description": "Create setup method with `@Before`"
+  },
+  "JUnit 4 - After each": {
+    "prefix": "test_after_junit4",
+    "body": "@After\npublic void tearDown() {\n\t${1}\n}",
+    "description": "Create tear down method with `@After`"
+  },
+  "JUnit 5 - Before each": {
+    "prefix": "test_before",
+    "body": "@BeforeEach\npublic void setup() {\n\t${1}\n}",
+    "description": "Create setup method with `@BeforeEach`"
+  },
+  "JUnit 5 - After each": {
+    "prefix": "test_after",
+    "body": "@AfterEach\npublic void tearDown() {\n\t${1}\n}",
+    "description": "Create tear down method with `@AfterEach`"
+  },
+  "JUnit 5 - Assert Throws": {
+    "prefix": "test_exception",
+    "body": "Assertions.assertThrows(${1:Exception}.class, () -> {\n\t${0}\n});",
+    "description": "Assertion to verify if an exception was thrown"
+  },
+  "JUnit 5 - Parameterized Test": {
+    "prefix": "test_parameterized",
+    "body": [
+      "@ParameterizedTest(name = \"${1:{0\\} plus {1\\} should be {2\\}}\"",
+      "@CsvSource({\n\t${2:\"0, 0, 0\",\n\t\"1, 0, 1\",\n\t\"1, 1, 2\"}\n})",
+      "public void shouldAddTwoNumbers(int x, int y, int expectedSum) {\n\t${0}\n}"
+    ],
+    "description": "Create parameterized test"
+  }
+}

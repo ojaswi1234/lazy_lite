@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-scripts/voice_tts_bridge.py — Low-Latency ElevenLabs TTS Engine for Lite XL AI Sidebar Voice Mode.
+scripts/voice_tts_bridge.py - Low-Latency Free Edge Neural TTS Engine for Lite XL AI Sidebar.
+Uses natural Microsoft Edge Neural voices (zero API key, zero local model RAM) with live
+audio-synced subtitle timing via Windows WinMM MCI duration reporting.
 
 Reads newline-delimited JSON commands from stdin:
-  {"cmd": "speak", "text": "...", "kind": "progress"|"final", "voice_id": "...", "model_id": "..."}
-  {"cmd": "stop"}
+  {"cmd": "speak", "text": "...", "kind": "progress"|"final", "voice_id": "...", "speed": 1.0}
+  {"cmd": "stop"} | {"cmd": "pause"} | {"cmd": "resume"}
   {"cmd": "set_voice", "voice_id": "..."}
   {"cmd": "quit"}
 
 Emits newline-delimited JSON status events on stdout:
-  {"event": "ready", "has_key": true/false, "voice_id": "..."}
+  {"event": "ready", "has_key": true, "backend": "edge", "voice_id": "..."}
   {"event": "speaking", "speaking": true/false, "kind": "progress"|"final"}
-  {"event": "missing_key", "provider": "elevenlabs"}
+  {"event": "subtitle", "text": "...", "idx": 0, "total": 1, "dur_ms": 3800}
+  {"event": "subtitle_done"}
   {"event": "error", "message": "..."}
 """
 
@@ -92,13 +95,55 @@ def _parse_elevenlabs_error(status_code: int, body_text: str) -> Tuple[str, str,
     return detail_status, detail_msg, err_code
 
 CURATED_VOICES = [
-    ("EXAVITQu4vr4xnSDxMaL", "Sarah (Soft Natural Female)"),
-    ("21m00Tcm4TlvDq8ikWAM", "Rachel (Calm & Clear Female)"),
-    ("9BWtsMINqrJLrRacOk9x", "Aria (Expressive Female)"),
-    ("XB0fDUnXU5powFXDhCwa", "Charlotte (Articulate Female)"),
-    ("JBFqnCBsd6RMkjVDRZzb", "George (Warm Narrator)"),
-    ("pNInz6obpgDQGcFmaJgB", "Adam (Deep Crisp)"),
+    ("en-US-AvaMultilingualNeural", "Ava — Warm Natural Female (Default)"),
+    ("en-US-EmmaMultilingualNeural", "Emma — Calm & Clear Female"),
+    ("en-US-AriaNeural", "Aria — Expressive Female"),
+    ("en-IN-NeerjaExpressiveNeural", "Neerja — Expressive Indian English Female"),
+    ("en-US-AndrewMultilingualNeural", "Andrew — Warm Narrator Male"),
+    ("en-US-BrianMultilingualNeural", "Brian — Deep Crisp Male"),
 ]
+
+# Natural Microsoft Edge Neural TTS voices (primary engine; accepts direct Edge short names
+# as well as legacy voice IDs for backward compatibility with saved configs/teams).
+DEFAULT_EDGE_VOICE = "en-US-AvaMultilingualNeural"
+EDGE_VOICE_MAP = {
+    "EXAVITQu4vr4xnSDxMaL": "en-US-AvaMultilingualNeural",
+    "21m00Tcm4TlvDq8ikWAM": "en-US-EmmaMultilingualNeural",
+    "9BWtsMINqrJLrRacOk9x": "en-US-AriaNeural",
+    "XB0fDUnXU5powFXDhCwa": "en-IN-NeerjaExpressiveNeural",
+    "JBFqnCBsd6RMkjVDRZzb": "en-US-AndrewMultilingualNeural",
+    "pNInz6obpgDQGcFmaJgB": "en-US-BrianMultilingualNeural",
+}
+
+
+def _resolve_edge_voice(voice_id: str) -> str:
+    raw = str(voice_id or "").strip()
+    if not raw:
+        return DEFAULT_EDGE_VOICE
+    if raw in EDGE_VOICE_MAP:
+        return EDGE_VOICE_MAP[raw]
+    # Direct Edge Neural voice short name (e.g., "en-US-AvaMultilingualNeural")
+    if "Neural" in raw and "-" in raw:
+        return raw
+    return DEFAULT_EDGE_VOICE
+
+
+def _edge_rate_str(speed: float) -> str:
+    try:
+        sp = max(0.7, min(1.2, float(speed or 1.0)))
+    except (TypeError, ValueError):
+        sp = 1.0
+    pct = int(round((sp - 1.0) * 100))
+    return f"+{pct}%" if pct >= 0 else f"{pct}%"
+
+
+def _prepare_edge_text(text: str) -> str:
+    """Convert ElevenLabs SSML <break/> tags into natural punctuation for Edge TTS."""
+    s = re.sub(r'\s*<break\s+time="[^"]+"\s*/>\s*', ", ", str(text or ""))
+    s = re.sub(r"(?:,\s*){2,}", ", ", s)
+    s = re.sub(r"([.!?])\s*,\s*", r"\1 ", s)
+    s = re.sub(r"^\s*,\s*|\s*,\s*$", "", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def emit(event: str, **kwargs):
@@ -314,7 +359,7 @@ class AudioPlayer:
             pass
         return path
 
-    def play_mp3(self, mp3_path: str, interrupt_evt: threading.Event, pause_check=None):
+    def play_mp3(self, mp3_path: str, interrupt_evt: threading.Event, pause_check=None, on_start=None):
         if interrupt_evt.is_set() or not mp3_path or not os.path.exists(mp3_path):
             return
         try:
@@ -334,9 +379,22 @@ class AudioPlayer:
             if rc_open != 0:
                 raise RuntimeError(f"Windows audio open failed: {self._mci_error_msg(rc_open)}")
             try:
+                dur_ms = 0
+                try:
+                    self.winmm.mciSendStringW(f"set {alias} time format milliseconds", buf, 255, 0)
+                    len_buf = ctypes.create_unicode_buffer(64)
+                    if self.winmm.mciSendStringW(f"status {alias} length", len_buf, 63, 0) == 0:
+                        dur_ms = max(0, int(float(len_buf.value.strip() or 0)))
+                except Exception:
+                    dur_ms = 0
                 rc_play = self.winmm.mciSendStringW(f"play {alias}", buf, 255, 0)
                 if rc_play != 0:
                     raise RuntimeError(f"Windows audio play failed: {self._mci_error_msg(rc_play)}")
+                if on_start is not None:
+                    try:
+                        on_start(dur_ms)
+                    except Exception:
+                        pass
                 mci_paused = False
                 while not interrupt_evt.is_set():
                     st_buf = ctypes.create_unicode_buffer(64)
@@ -377,6 +435,11 @@ class AudioPlayer:
             if not player_cmd:
                 raise RuntimeError("No audio player found (afplay/ffplay/mpg123/mpv)")
             proc = subprocess.Popen(player_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if on_start is not None:
+                try:
+                    on_start(0)
+                except Exception:
+                    pass
             try:
                 while proc.poll() is None:
                     if interrupt_evt.is_set():
@@ -403,6 +466,8 @@ class ElevenLabsTTSWorker:
         self.running = True
         self._paused = False
         self._missing_key_notified = False
+        self._eleven_cooldown_until = 0.0
+        self._edge_fallback_notified = False
         self._client = None
         self._httpx_unavailable = False
         self._prefetch_pool = ThreadPoolExecutor(max_workers=2)
@@ -452,6 +517,63 @@ class ElevenLabsTTSWorker:
             txt = raw.decode("utf-8", errors="replace") if raw else str(he)
             return he.code, b"", txt, dict(he.headers or {})
 
+    def _synthesize_edge_tts(self, text: str, voice_id: str, speed: float = 1.0, reason: str = "") -> Optional[str]:
+        """Primary free natural Microsoft Edge Neural TTS engine (no API key or local model needed)."""
+        if self.interrupt_evt.is_set():
+            return None
+        plain = _prepare_edge_text(text)
+        if not plain:
+            return None
+        edge_voice = _resolve_edge_voice(voice_id)
+        try:
+            import asyncio
+            import edge_tts
+
+            rate_str = _edge_rate_str(speed)
+            voices_to_try = [edge_voice]
+            if edge_voice != DEFAULT_EDGE_VOICE:
+                voices_to_try.append(DEFAULT_EDGE_VOICE)
+
+            last_exc = None
+            for v_idx, v_name in enumerate(voices_to_try):
+                for attempt in range(2):
+                    if self.interrupt_evt.is_set():
+                        return None
+                    fd, path = tempfile.mkstemp(suffix=".mp3", dir=self._tmp_dir)
+                    os.close(fd)
+                    try:
+                        async def _save(target_voice=v_name, target_path=path):
+                            comm = edge_tts.Communicate(plain, target_voice, rate=rate_str)
+                            await comm.save(target_path)
+
+                        asyncio.run(_save())
+                        if self.interrupt_evt.is_set():
+                            try:
+                                os.remove(path)
+                            except Exception:
+                                pass
+                            return None
+                        if os.path.exists(path) and os.path.getsize(path) > 0:
+                            return path
+                        raise RuntimeError("Edge Neural TTS returned empty audio.")
+                    except Exception as exc:
+                        last_exc = exc
+                        try:
+                            os.remove(path)
+                        except Exception:
+                            pass
+                        # Brief backoff for transient WebSocket close 1006 drops
+                        if attempt == 0 and not self.interrupt_evt.wait(0.35):
+                            continue
+                        break
+                if v_idx == 0 and len(voices_to_try) > 1 and not self.interrupt_evt.is_set():
+                    emit("status", state="tts_voice_retry", backend="edge", voice=voices_to_try[1])
+            emit("error", code="edge_tts", message=f"Edge Neural TTS error: {last_exc}")
+            return None
+        except Exception as exc:
+            emit("error", code="edge_tts", message=f"Edge Neural TTS error: {exc}")
+            return None
+
     def _synthesize_chunk(
         self,
         text: str,
@@ -464,14 +586,8 @@ class ElevenLabsTTSWorker:
     ) -> Optional[str]:
         if self.interrupt_evt.is_set() or not text:
             return None
-        key = load_elevenlabs_key()
-        if not key:
-            if not self._missing_key_notified:
-                self._missing_key_notified = True
-                emit("missing_key", provider="elevenlabs", message="ElevenLabs API key not configured. Add it in /api -> ElevenLabs (TTS).")
-            return None
-        self.api_key = key
-        self._missing_key_notified = False
+        # Free Microsoft Edge Neural TTS is the primary & sole active TTS engine.
+        return self._synthesize_edge_tts(text, voice_id, speed=speed, reason="primary")
 
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
         headers = {
@@ -532,8 +648,8 @@ class ElevenLabsTTSWorker:
                     last_code = err_code
 
                     if err_code == "auth":
-                        emit("error", code="auth", message=f"ElevenLabs authentication failed ({status_code}). Check your key in /api -> ElevenLabs (TTS).")
-                        return None
+                        self._eleven_cooldown_until = time.time() + 600
+                        return self._synthesize_edge_tts(text, voice_id, speed=speed, reason="auth")
 
                     if err_code == "quota":
                         # Only do one quick wait on concurrent-request/rate bursts, never when quota is exhausted
@@ -544,8 +660,9 @@ class ElevenLabsTTSWorker:
                                 ra = 0.6
                             if 0 < ra <= 1.2 and not self.interrupt_evt.wait(ra):
                                 continue
-                        emit("error", code="quota", message=f"ElevenLabs quota or rate limit exceeded ({status_code}): {detail_msg or 'check usage limits'}")
-                        return None
+                        # Cool down ElevenLabs for 10 min and seamlessly continue on free Edge Neural TTS
+                        self._eleven_cooldown_until = time.time() + 600
+                        return self._synthesize_edge_tts(text, voice_id, speed=speed, reason="quota")
 
                     if status_code in (400, 422) and idx + 1 < len(models_to_try):
                         last_err = f"HTTP {status_code}: {detail_msg}"
@@ -569,6 +686,10 @@ class ElevenLabsTTSWorker:
                 break
 
         if last_err:
+            # Seamless fallback to free natural Edge Neural TTS on transient ElevenLabs/network errors
+            edge_path = self._synthesize_edge_tts(text, voice_id, speed=speed, reason=last_code)
+            if edge_path:
+                return edge_path
             emit("error", code=last_code, message=f"ElevenLabs TTS error: {last_err}")
         return None
 
@@ -676,7 +797,20 @@ class ElevenLabsTTSWorker:
                 if not cur_path:
                     break
                 try:
-                    self.player.play_mp3(cur_path, self.interrupt_evt, pause_check=lambda: self._paused)
+                    sub_txt = _prepare_edge_text(chunks[i])
+                    idx_snap = i
+                    total_snap = len(chunks)
+
+                    def _emit_sub(dur_ms, _t=sub_txt, _i=idx_snap, _n=total_snap, _k=kind):
+                        if _k == "final" and _t:
+                            emit("subtitle", text=_t, idx=_i, total=_n, dur_ms=int(dur_ms or 0))
+
+                    self.player.play_mp3(
+                        cur_path,
+                        self.interrupt_evt,
+                        pause_check=lambda: self._paused,
+                        on_start=_emit_sub,
+                    )
                 finally:
                     try:
                         os.remove(cur_path)
@@ -695,10 +829,12 @@ class ElevenLabsTTSWorker:
                         next_fut.cancel()
                 except Exception:
                     pass
+            if kind == "final":
+                emit("subtitle_done")
             emit("speaking", speaking=False, kind=kind)
 
     def run(self):
-        emit("ready", has_key=bool(self.api_key), voice_id=self.voice_id)
+        emit("ready", has_key=True, backend="edge", voice_id=_resolve_edge_voice(self.voice_id))
 
         def stdin_reader():
             while self.running:

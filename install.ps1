@@ -376,7 +376,7 @@ if ($setupSql -and $realPython) {
 
 if ($realPython) {
     Write-Host "Installing Core AI, Memory Tree, PDF, PPTX, OCR, YouTube & Voice Dependencies..." -ForegroundColor Cyan
-    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "httpx", "anyio", "pydantic", "pypdfium2", "pypdf", "pymupdf", "python-pptx", "Pillow", "pyfiglet", "numpy", "sounddevice", "onnxruntime", "yt-dlp", "opencv-python", "rapidocr-onnxruntime", "google-auth-oauthlib", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
+    try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "requests", "httpx", "anyio", "pydantic", "pypdfium2", "pypdf", "pymupdf", "python-pptx", "Pillow", "pyfiglet", "numpy", "sounddevice", "onnxruntime", "edge-tts", "yt-dlp", "opencv-python", "rapidocr-onnxruntime", "google-auth-oauthlib", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
     try { & $pyExe @($pyPreArgs + @("-m", "pip", "install", "langchain-core", "langchain-google-genai", "langchain-groq", "langchain-openai", "langchain-anthropic", "langgraph", "langgraph-checkpoint-sqlite", "groq", "openai", "anthropic", "mcp", "langchain-mcp-adapters", "graphifyy", "duckduckgo-search", "psutil", "google-genai", "--quiet", "--disable-pip-version-check")) 2>$null } catch {}
 } else {
     Write-Host "[!] Notice: System Python 3 not found. Bundled runtime will be used where possible; install Python 3 for full AI/PDF/LeetCode features." -ForegroundColor Yellow
@@ -461,7 +461,7 @@ if (Test-Path -LiteralPath "$srcDir\scripts") {
             # skip
         } elseif ($_.Name -eq "mongodb_bridge.py" -and -not $setupMongo) {
             # skip
-        } elseif ($_.Name -eq "sql_studio_bridge.py" -and -not $setupSql) {
+        } elseif (($_.Name -eq "sql_studio_bridge.py" -or $_.Name -eq "setup_sql_sandbox.py") -and -not $setupSql) {
             # skip
         } elseif ($preserveIfExists -contains $_.Name) {
             $destCfg = Join-Path "$configDir\scripts" $_.Name
@@ -471,6 +471,9 @@ if (Test-Path -LiteralPath "$srcDir\scripts") {
         } else {
             Copy-Item -LiteralPath $_.FullName -Destination "$configDir\scripts\" -Force
         }
+    }
+    if ($setupSql -and $realPython -and (Test-Path -LiteralPath "$configDir\scripts\setup_sql_sandbox.py")) {
+        try { & $pyExe @($pyPreArgs + @("$configDir\scripts\setup_sql_sandbox.py", "--engine", "sqlite", "--json")) 2>$null | Out-Null } catch {}
     }
     # Copy scripts/python_plot_hook subdirectory (excluding __pycache__ / *.pyc)
     $plotHookSrc = "$srcDir\scripts\python_plot_hook"
@@ -507,6 +510,17 @@ if (Test-Path -LiteralPath "$srcDir\libraries") {
 # Copy model cache
 if (Test-Path -LiteralPath "$srcDir\model_cache.json") {
     Copy-Item -LiteralPath "$srcDir\model_cache.json" -Destination "$configDir\model_cache.json" -Force
+}
+
+# Copy official lazy-loaded VS Code snippet packs (friendly-snippets + vscode-go)
+if (Test-Path -LiteralPath "$srcDir\snippets_official") {
+    $destSnip = "$configDir\snippets_official"
+    if (-not (Test-Path -LiteralPath $destSnip)) {
+        New-Item -ItemType Directory -Force -Path $destSnip | Out-Null
+    }
+    Get-ChildItem -LiteralPath "$srcDir\snippets_official" | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination "$destSnip\" -Recurse -Force
+    }
 }
 
 # Copy sub-directories (third-party and custom plugins)
