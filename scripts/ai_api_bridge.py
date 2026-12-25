@@ -2200,7 +2200,8 @@ KNOWN_MCP_ROUTING = {
     "google-workspace": {
         "domains": ["Email & Messaging", "Calendar & Scheduling", "Google Docs & Office Suite", "Cloud Drive & Storage"],
         "keywords": [
-            "gmail", "email", "emails", "inbox", "unread mail", "send email", "draft email",
+            "gmail", "email", "emails", "mail", "mails", "inbox", "unread mail", "unread mails",
+            "send email", "draft email", "send mail", "draft mail",
             "google workspace", "google drive", "gdrive", "google docs", "gdoc", "gdocs",
             "google sheets", "gsheet", "gsheets", "spreadsheet", "google slides", "gslides",
             "google calendar", "gcal", "google meet", "gmeet", "calendar event"
@@ -2412,22 +2413,61 @@ def inspect_mcp_server_readiness(srv_name, srv_conf, cat_cache=None):
         "key_tools": list(prof.get("key_tools", []) or []),
     }
 
+def _extract_user_intent_text(prompt: str) -> str:
+    """Strip expanded attachments, active-file banners, and pasted blobs before MCP routing."""
+    if not prompt:
+        return ""
+    s = str(prompt)
+    # Strip trailing attachment/context blocks injected by antigravity_sidebar.lua / pdf expansion
+    for marker in (
+        "\n--- Attached File:",
+        "\n--- Attached Folder:",
+        "\n[ATTACHED_FILE:",
+        "\n[ATTACHED_CONTEXT]",
+        "\n[PASTED_TEXT]",
+        "\n[PDF_CONTENT:",
+        "\n```",
+    ):
+        idx = s.find(marker)
+        if idx > 0:
+            s = s[:idx]
+    # Strip leading "Regarding the active file '...':" preamble
+    s = re.sub(r"^\s*Regarding the active file\s+['\"][^'\"]+['\"]\s*:\s*", "", s, flags=re.IGNORECASE)
+    # Cap scanned user intent to the first 600 chars so pasted resumes/logs never wake random MCP servers
+    return s.strip()[:600]
+
+
 def match_relevant_mcp_servers(prompt, desired_servers, cat_cache=None):
-    """Zero-spawn prompt-to-server router. Returns only MCP servers genuinely needed by the prompt."""
+    """Zero-spawn prompt-to-server router. Returns only READY MCP servers genuinely needed by the prompt."""
     if not prompt or not desired_servers or not isinstance(desired_servers, dict):
         return []
-    p_lower = prompt.strip().lower()
+    intent_text = _extract_user_intent_text(prompt)
+    p_lower = intent_text.strip().lower()
     if not p_lower:
         return []
 
     p_tokens = set(re.findall(r'[a-z0-9]+', p_lower))
-    p_stemmed = set(tokenize(prompt))
+    p_stemmed = set(tokenize(intent_text))
     # Pure conversational greetings / trivial acknowledgements never need MCP spawns
     if len(p_tokens) <= 3 and p_tokens.issubset({
         "hi", "hello", "hey", "yo", "sup", "ok", "okay", "thanks", "thank",
         "you", "yes", "no", "sure", "cool", "nice", "good", "morning", "evening", "bye"
     }):
         return []
+
+    # Guard against coding-only prompts mentioning words like "email regex" or "parse spreadsheet in python"
+    is_code_task = bool(re.search(
+        r"\b(regex|regexp|validation|validator|validate|parse|parser|parsing|schema|type|interface|class|function|method|signup|login|form|css|html|unit test|diff|local git|my codebase|in this repo|in python|in javascript|in typescript|in go|in rust|in java|in cpp|in c\+\+)\b",
+        p_lower,
+    ))
+    has_explicit_google_intent = bool(re.search(
+        r"\b(gmail|gdrive|gdoc|gdocs|gsheet|gsheets|gslides|gcal|gmeet|google\s+(workspace|drive|docs|sheets|slides|calendar|meet)|inbox|unread\s+mails?|my\s+(e?mails?|inbox|drive|calendar)|send\s+(an?\s+)?e?mail|draft\s+(an?\s+)?e?mail|calendar\s+event|check\s+(my\s+)?e?mails?)\b",
+        p_lower,
+    ))
+    has_explicit_github_intent = bool(re.search(
+        r"\b(github\.com|on\s+github|from\s+github|github\s+(repo|repos|issue|issues|pr|prs|workflow|actions|api)|pull\s+request|pull\s+requests|octokit|gist|create\s+pr|merge\s+pr|list\s+prs|open\s+pr|gh\s+repo)\b",
+        p_lower,
+    ))
 
     # Words too generic to trigger an MCP server by partial hyphen-split alone
     _GENERIC_SRV_PARTS = {
@@ -2438,9 +2478,19 @@ def match_relevant_mcp_servers(prompt, desired_servers, cat_cache=None):
 
     matched = []
     for srv_name, srv_conf in desired_servers.items():
+        # Never waste 20-55s auto-spawning servers missing required auth credentials
+        if inspect_mcp_server_readiness(srv_name, srv_conf, cat_cache).get("status") == "needs_auth":
+            continue
+
         base = srv_name.split("/")[-1].replace("server-", "").lower()
         clean_slug = re.sub(r'(-mcp|-server)$', '', base)
         score = 0.0
+
+        # Suppress noisy coding false positives before keyword scoring
+        if base == "google-workspace" and is_code_task and not has_explicit_google_intent:
+            continue
+        if base == "github" and is_code_task and not has_explicit_github_intent:
+            continue
 
         # 1. Explicit mention of full server name / unambiguous slug (never generic partial words)
         if srv_name.lower() in p_lower or (len(clean_slug) >= 3 and _word_hit(p_lower, p_tokens, clean_slug)):
@@ -2458,12 +2508,8 @@ def match_relevant_mcp_servers(prompt, desired_servers, cat_cache=None):
                 score += 40.0 + min(30.0, (kw_hits - 1) * 15.0)
 
         # Special contextual co-occurrence guards so local file/git tasks do not wake GitHub/Search MCP needlessly
-        if base == "github" and score < 40.0:
-            if any(_word_hit(p_lower, p_tokens, k) for k in ("repo", "repository", "branch", "fork", "workflow", "pr", "prs")) and any(
-                _word_hit(p_lower, p_tokens, k) for k in ("github", "issue", "issues", "pull", "merge", "list", "open", "create", "review")
-            ):
-                if "github" in p_tokens or "pr" in p_tokens or "prs" in p_tokens or "pull" in p_tokens:
-                    score += 40.0
+        if base == "github" and score < 40.0 and has_explicit_github_intent:
+            score += 40.0
 
         # 3. Dynamic catalog fallback for third-party / custom MCP servers not in KNOWN_MCP_ROUTING
         if score < 35.0 and not known:
@@ -3357,241 +3403,254 @@ def prune_memory_tree(db_path: str, max_threads: int = 40, max_milestones_per_th
         if active_thread_id:
             pinned_set.add(active_thread_id)
 
-        with closing(_open_sqlite(db_path, timeout=15.0)) as conn:
+        # Keep SQLite connection open for the entire prune operation and always close cleanly in finally.
+        conn = _open_sqlite(db_path, timeout=15.0)
+        try:
             c = conn.cursor()
             c.execute("CREATE TABLE IF NOT EXISTS thread_lineage (thread_id TEXT PRIMARY KEY, parent_thread_id TEXT, parent_checkpoint_id TEXT, created_at TEXT)")
 
-        from langgraph.checkpoint.sqlite import SqliteSaver
-        memory = SqliteSaver(conn)
+            from langgraph.checkpoint.sqlite import SqliteSaver
+            memory = SqliteSaver(conn)
 
-        TRIVIAL_GREETINGS = {
-            "hi", "hii", "hiii", "hu", "hey", "heyy", "hello", "hola", "yo", "sup",
-            "ok", "okay", "k", "kk", "yes", "yeah", "yep", "no", "nope", "nah",
-            "thanks", "thank you", "ty", "thx", "bye", "cya", "gm", "gn",
-            "test", "testing", "ping", "pong", "cool", "nice", "good", "great", "done",
-            "system_ok", "system ok", "hello world", "hi there",
-        }
+            TRIVIAL_GREETINGS = {
+                "hi", "hii", "hiii", "hu", "hey", "heyy", "hello", "hola", "yo", "sup",
+                "ok", "okay", "k", "kk", "yes", "yeah", "yep", "no", "nope", "nah",
+                "thanks", "thank you", "ty", "thx", "bye", "cya", "gm", "gn",
+                "test", "testing", "ping", "pong", "cool", "nice", "good", "great", "done",
+                "system_ok", "system ok", "hello world", "hi there",
+            }
 
-        def _norm_prompt(text: str) -> str:
-            return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", (text or "").lower())).strip()
+            def _norm_prompt(text: str) -> str:
+                return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", (text or "").lower())).strip()
 
-        def _extract_cp_msgs(cp_obj):
-            msgs = cp_obj.get("channel_values", {}).get("messages", [])
-            h_list, a_list = [], []
-            for m in msgs:
-                mt = getattr(m, "type", "")
-                mc = getattr(m, "content", "")
-                if isinstance(mc, list):
-                    mc = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in mc)
-                cs = str(mc or "")
-                if mt == "human":
-                    ch = clean_prompt_text(cs)
-                    if ch:
-                        h_list.append(ch)
-                elif mt == "ai" and cs.strip():
-                    a_list.append(cs.strip())
-            return h_list, a_list
+            def _extract_cp_msgs(cp_obj):
+                msgs = cp_obj.get("channel_values", {}).get("messages", [])
+                h_list, a_list = [], []
+                for m in msgs:
+                    mt = getattr(m, "type", "")
+                    mc = getattr(m, "content", "")
+                    if isinstance(mc, list):
+                        mc = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in mc)
+                    cs = str(mc or "")
+                    if mt == "human":
+                        ch = clean_prompt_text(cs)
+                        if ch:
+                            h_list.append(ch)
+                    elif mt == "ai" and cs.strip():
+                        a_list.append(cs.strip())
+                return h_list, a_list
 
-        c.execute("SELECT thread_id, parent_thread_id, parent_checkpoint_id FROM thread_lineage")
-        lineage_map = {row[0]: (row[1], row[2]) for row in c.fetchall()}
+            c.execute("SELECT thread_id, parent_thread_id, parent_checkpoint_id FROM thread_lineage")
+            lineage_map = {row[0]: (row[1], row[2]) for row in c.fetchall()}
 
-        # 2. Macro-Pruning: Rank threads by latest activity checkpoint + Quality/Trivial filter
-        c.execute("""
-            SELECT thread_id, max(checkpoint_id) as last_cp
-            FROM checkpoints
-            WHERE checkpoint_ns = ''
-            GROUP BY thread_id
-            ORDER BY max(checkpoint_id) DESC
-        """)
-        ranked_threads = c.fetchall()
-        total_threads_before = len(ranked_threads)
+            # 2. Macro-Pruning: Rank threads by latest activity checkpoint + Quality/Trivial filter
+            c.execute("""
+                SELECT thread_id, max(checkpoint_id) as last_cp
+                FROM checkpoints
+                WHERE checkpoint_ns = ''
+                GROUP BY thread_id
+                ORDER BY max(checkpoint_id) DESC
+            """)
+            ranked_threads = c.fetchall()
+            total_threads_before = len(ranked_threads)
 
-        trivial_threads = set()
-        for tid, last_cp in ranked_threads:
-            if tid in pinned_set:
-                continue
-            c.execute("SELECT type, checkpoint FROM checkpoints WHERE thread_id = ? AND checkpoint_id = ?", (tid, last_cp))
-            cp_row = c.fetchone()
-            if not cp_row:
-                trivial_threads.add(tid)
-                continue
-            try:
-                cp_obj = memory.serde.loads_typed((cp_row[0], cp_row[1]))
-            except Exception:
-                continue
-            humans, ais = _extract_cp_msgs(cp_obj)
+            trivial_threads = set()
+            for tid, last_cp in ranked_threads:
+                if tid in pinned_set:
+                    continue
+                c.execute("SELECT type, checkpoint FROM checkpoints WHERE thread_id = ? AND checkpoint_id = ?", (tid, last_cp))
+                cp_row = c.fetchone()
+                if not cp_row:
+                    trivial_threads.add(tid)
+                    continue
+                try:
+                    cp_obj = memory.serde.loads_typed((cp_row[0], cp_row[1]))
+                except Exception:
+                    continue
+                humans, ais = _extract_cp_msgs(cp_obj)
 
-            # For forked threads, evaluate only the new turns added after the fork base checkpoint
-            parent_tid, parent_cpid = lineage_map.get(tid, (None, None))
-            base_h, base_a = 0, 0
-            if parent_tid:
-                if parent_cpid:
-                    c.execute("SELECT type, checkpoint FROM checkpoints WHERE thread_id = ? AND checkpoint_id = ?", (parent_tid, parent_cpid))
+                # For forked threads, evaluate only the new turns added after the fork base checkpoint
+                parent_tid, parent_cpid = lineage_map.get(tid, (None, None))
+                base_h, base_a = 0, 0
+                if parent_tid:
+                    if parent_cpid:
+                        c.execute("SELECT type, checkpoint FROM checkpoints WHERE thread_id = ? AND checkpoint_id = ?", (parent_tid, parent_cpid))
+                    else:
+                        c.execute("SELECT type, checkpoint FROM checkpoints WHERE thread_id = ? ORDER BY checkpoint_id DESC LIMIT 1", (parent_tid,))
+                    p_row = c.fetchone()
+                    if p_row:
+                        try:
+                            p_cp = memory.serde.loads_typed((p_row[0], p_row[1]))
+                            bh, ba = _extract_cp_msgs(p_cp)
+                            base_h, base_a = len(bh), len(ba)
+                        except Exception:
+                            pass
+
+                delta_h = humans[base_h:] if parent_tid else humans
+                delta_a = ais[base_a:] if parent_tid else ais
+
+                if not delta_h or not ais:
+                    trivial_threads.add(tid)
+                    continue
+
+                norms = [_norm_prompt(h) for h in delta_h]
+                if all((not n or n in TRIVIAL_GREETINGS) for n in norms):
+                    trivial_threads.add(tid)
+                    continue
+
+                if len(delta_h) == 1:
+                    n0 = norms[0]
+                    ai_len = sum(len(x) for x in delta_a)
+                    ai_low = " ".join(delta_a).lower()
+                    is_err = ("model not available" in ai_low or "404 not found" in ai_low) and ai_len < 300
+                    if (len(n0) < 16 and ai_len < 220) or (len(n0) < 10 and "how can i help" in ai_low):
+                        trivial_threads.add(tid)
+                    elif tid.lower().startswith("test") and (is_err or any(p in n0 for p in ("say hi", "say hello", "reply with only"))):
+                        trivial_threads.add(tid)
+
+            active_thread_set = set()
+            threads_to_purge = set(trivial_threads)
+            kept_rank = 0
+
+            for tid, last_cp in ranked_threads:
+                if tid in threads_to_purge:
+                    continue
+                if tid in pinned_set or kept_rank < max_threads:
+                    active_thread_set.add(tid)
+                    kept_rank += 1
                 else:
-                    c.execute("SELECT type, checkpoint FROM checkpoints WHERE thread_id = ? ORDER BY checkpoint_id DESC LIMIT 1", (parent_tid,))
-                p_row = c.fetchone()
-                if p_row:
+                    threads_to_purge.add(tid)
+
+            # Purge evicted & trivial threads and keep thread_lineage consistent
+            for tid in threads_to_purge:
+                c.execute("SELECT parent_thread_id FROM thread_lineage WHERE thread_id = ?", (tid,))
+                prow = c.fetchone()
+                grandparent = prow[0] if prow else None
+                c.execute("UPDATE thread_lineage SET parent_thread_id = ?, parent_checkpoint_id = NULL WHERE parent_thread_id = ?", (grandparent, tid))
+                c.execute("DELETE FROM thread_lineage WHERE thread_id = ?", (tid,))
+                c.execute("DELETE FROM checkpoints WHERE thread_id = ?", (tid,))
+                c.execute("DELETE FROM writes WHERE thread_id = ?", (tid,))
+                try:
+                    _ensure_working_memory_schema(c)
+                    c.execute("DELETE FROM thread_working_memory WHERE thread_id = ?", (tid,))
+                except Exception:
+                    pass
+
+            # 3. Micro-Pruning & Compaction
+            c.execute("""
+                SELECT thread_id, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata
+                FROM checkpoints
+                WHERE checkpoint_ns = ''
+                ORDER BY checkpoint_id ASC
+            """)
+            rows = c.fetchall()
+
+            # Identify branching fork parent checkpoints (having > 1 children)
+            c.execute("""
+                SELECT thread_id, parent_checkpoint_id, count(*)
+                FROM checkpoints
+                WHERE parent_checkpoint_id IS NOT NULL AND parent_checkpoint_id != '' AND checkpoint_ns = ''
+                GROUP BY thread_id, parent_checkpoint_id
+                HAVING count(*) > 1
+            """)
+            branching_parents = {(r[0], r[1]) for r in c.fetchall()}
+            c.execute("""
+                SELECT parent_thread_id, parent_checkpoint_id
+                FROM thread_lineage
+                WHERE parent_thread_id IS NOT NULL AND parent_checkpoint_id IS NOT NULL AND parent_checkpoint_id != ''
+            """)
+            branching_parents |= {(r[0], r[1]) for r in c.fetchall()}
+
+            # Group rows by thread
+            thread_rows = {}
+            for r in rows:
+                tid = r[0]
+                if tid not in thread_rows:
+                    thread_rows[tid] = []
+                thread_rows[tid].append(r)
+
+            parent_map = {}
+            for tid, cid, pid, _, _, _ in rows:
+                parent_map[(tid, cid)] = pid
+
+            keep_set = set()
+            prune_set = set()
+
+            for tid, t_rows in thread_rows.items():
+                root_cp = t_rows[0][1]
+                tip_cp = t_rows[-1][1]
+                keep_set.add((tid, root_cp))
+                keep_set.add((tid, tip_cp))
+
+                milestones = []
+                for row in t_rows:
+                    cid, pid, type_, cp_blob, meta_blob = row[1], row[2], row[3], row[4], row[5]
+                    if (tid, cid) in branching_parents:
+                        keep_set.add((tid, cid))
+                        continue
+                    if cid == root_cp or cid == tip_cp:
+                        continue
+
                     try:
-                        p_cp = memory.serde.loads_typed((p_row[0], p_row[1]))
-                        bh, ba = _extract_cp_msgs(p_cp)
-                        base_h, base_a = len(bh), len(ba)
+                        meta = None
+                        if isinstance(meta_blob, (bytes, str)):
+                            try:
+                                meta = json.loads(meta_blob.decode("utf-8") if isinstance(meta_blob, bytes) else meta_blob)
+                            except Exception:
+                                meta = None
+                        if meta is None:
+                            meta = memory.serde.loads_typed((type_, meta_blob))
+                        if isinstance(meta, dict) and meta.get("source") == "input":
+                            milestones.append(cid)
+                            continue
+                        cp = memory.serde.loads_typed((type_, cp_blob))
+                        msgs = cp.get("channel_values", {}).get("messages", [])
+                        if msgs:
+                            last_msg = msgs[-1]
+                            mtype = getattr(last_msg, "type", "")
+                            if mtype == "human":
+                                milestones.append(cid)
+                                continue
+                            elif mtype == "ai" and not getattr(last_msg, "tool_calls", None) and getattr(last_msg, "content", ""):
+                                milestones.append(cid)
+                                continue
+                        prune_set.add((tid, cid))
                     except Exception:
-                        pass
+                        keep_set.add((tid, cid))
 
-            delta_h = humans[base_h:] if parent_tid else humans
-            delta_a = ais[base_a:] if parent_tid else ais
+                # Cap milestone turns per thread to prevent ballooning
+                kept_milestones = set(milestones[-max_milestones_per_thread:])
+                for m in milestones:
+                    if m in kept_milestones:
+                        keep_set.add((tid, m))
+                    else:
+                        prune_set.add((tid, m))
 
-            if not delta_h or not ais:
-                trivial_threads.add(tid)
-                continue
+            # 4. Topological Parent Rewiring
+            rewires = 0
+            for tid, cid in keep_set:
+                curr_p = parent_map.get((tid, cid))
+                orig_p = curr_p
+                while curr_p and (tid, curr_p) in prune_set:
+                    curr_p = parent_map.get((tid, curr_p))
+                if curr_p != orig_p:
+                    c.execute("UPDATE checkpoints SET parent_checkpoint_id = ? WHERE thread_id = ? AND checkpoint_id = ?", (curr_p or None, tid, cid))
+                    rewires += 1
 
-            norms = [_norm_prompt(h) for h in delta_h]
-            if all((not n or n in TRIVIAL_GREETINGS) for n in norms):
-                trivial_threads.add(tid)
-                continue
+            # 5. Delete pruned checkpoints & orphan writes
+            for tid, cid in prune_set:
+                c.execute("DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id = ?", (tid, cid))
+                c.execute("DELETE FROM writes WHERE thread_id = ? AND checkpoint_id = ?", (tid, cid))
 
-            if len(delta_h) == 1:
-                n0 = norms[0]
-                ai_len = sum(len(x) for x in delta_a)
-                ai_low = " ".join(delta_a).lower()
-                is_err = ("model not available" in ai_low or "404 not found" in ai_low) and ai_len < 300
-                if (len(n0) < 16 and ai_len < 220) or (len(n0) < 10 and "how can i help" in ai_low):
-                    trivial_threads.add(tid)
-                elif tid.lower().startswith("test") and (is_err or any(p in n0 for p in ("say hi", "say hello", "reply with only"))):
-                    trivial_threads.add(tid)
-
-        active_thread_set = set()
-        threads_to_purge = set(trivial_threads)
-        kept_rank = 0
-
-        for tid, last_cp in ranked_threads:
-            if tid in threads_to_purge:
-                continue
-            if tid in pinned_set or kept_rank < max_threads:
-                active_thread_set.add(tid)
-                kept_rank += 1
-            else:
-                threads_to_purge.add(tid)
-
-        # Purge evicted & trivial threads and keep thread_lineage consistent
-        for tid in threads_to_purge:
-            c.execute("SELECT parent_thread_id FROM thread_lineage WHERE thread_id = ?", (tid,))
-            prow = c.fetchone()
-            grandparent = prow[0] if prow else None
-            c.execute("UPDATE thread_lineage SET parent_thread_id = ? WHERE parent_thread_id = ?", (grandparent, tid))
-            c.execute("DELETE FROM thread_lineage WHERE thread_id = ?", (tid,))
-            c.execute("DELETE FROM checkpoints WHERE thread_id = ?", (tid,))
-            c.execute("DELETE FROM writes WHERE thread_id = ?", (tid,))
+            conn.commit()
+            if not auto_prune:
+                # Reclaim disk space on explicit manual --prune runs
+                c.execute("VACUUM")
+        finally:
             try:
-                _ensure_working_memory_schema(c)
-                c.execute("DELETE FROM thread_working_memory WHERE thread_id = ?", (tid,))
+                conn.close()
             except Exception:
                 pass
-
-        # 3. Micro-Pruning & Compaction
-        c.execute("""
-            SELECT thread_id, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata
-            FROM checkpoints
-            WHERE checkpoint_ns = ''
-            ORDER BY checkpoint_id ASC
-        """)
-        rows = c.fetchall()
-
-        # Identify branching fork parent checkpoints (having > 1 children)
-        c.execute("""
-            SELECT thread_id, parent_checkpoint_id, count(*)
-            FROM checkpoints
-            WHERE parent_checkpoint_id IS NOT NULL AND parent_checkpoint_id != '' AND checkpoint_ns = ''
-            GROUP BY thread_id, parent_checkpoint_id
-            HAVING count(*) > 1
-        """)
-        branching_parents = {(r[0], r[1]) for r in c.fetchall()}
-
-        # Group rows by thread
-        thread_rows = {}
-        for r in rows:
-            tid = r[0]
-            if tid not in thread_rows:
-                thread_rows[tid] = []
-            thread_rows[tid].append(r)
-
-        parent_map = {}
-        for tid, cid, pid, _, _, _ in rows:
-            parent_map[(tid, cid)] = pid
-
-        keep_set = set()
-        prune_set = set()
-
-        for tid, t_rows in thread_rows.items():
-            root_cp = t_rows[0][1]
-            tip_cp = t_rows[-1][1]
-            keep_set.add((tid, root_cp))
-            keep_set.add((tid, tip_cp))
-
-            milestones = []
-            for row in t_rows:
-                cid, pid, type_, cp_blob, meta_blob = row[1], row[2], row[3], row[4], row[5]
-                if (tid, cid) in branching_parents:
-                    keep_set.add((tid, cid))
-                    continue
-                if cid == root_cp or cid == tip_cp:
-                    continue
-
-                try:
-                    meta = None
-                    if isinstance(meta_blob, (bytes, str)):
-                        try:
-                            meta = json.loads(meta_blob.decode("utf-8") if isinstance(meta_blob, bytes) else meta_blob)
-                        except Exception:
-                            meta = None
-                    if meta is None:
-                        meta = memory.serde.loads_typed((type_, meta_blob))
-                    if isinstance(meta, dict) and meta.get("source") == "input":
-                        milestones.append(cid)
-                        continue
-                    cp = memory.serde.loads_typed((type_, cp_blob))
-                    msgs = cp.get("channel_values", {}).get("messages", [])
-                    if msgs:
-                        last_msg = msgs[-1]
-                        mtype = getattr(last_msg, "type", "")
-                        if mtype == "human":
-                            milestones.append(cid)
-                            continue
-                        elif mtype == "ai" and not getattr(last_msg, "tool_calls", None) and getattr(last_msg, "content", ""):
-                            milestones.append(cid)
-                            continue
-                    prune_set.add((tid, cid))
-                except Exception:
-                    keep_set.add((tid, cid))
-
-            # Cap milestone turns per thread to prevent ballooning
-            kept_milestones = set(milestones[-max_milestones_per_thread:])
-            for m in milestones:
-                if m in kept_milestones:
-                    keep_set.add((tid, m))
-                else:
-                    prune_set.add((tid, m))
-
-        # 4. Topological Parent Rewiring
-        rewires = 0
-        for tid, cid in keep_set:
-            curr_p = parent_map.get((tid, cid))
-            orig_p = curr_p
-            while curr_p and (tid, curr_p) in prune_set:
-                curr_p = parent_map.get((tid, curr_p))
-            if curr_p != orig_p:
-                c.execute("UPDATE checkpoints SET parent_checkpoint_id = ? WHERE thread_id = ? AND checkpoint_id = ?", (curr_p or None, tid, cid))
-                rewires += 1
-
-        # 5. Delete pruned checkpoints & orphan writes
-        for tid, cid in prune_set:
-            c.execute("DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id = ?", (tid, cid))
-            c.execute("DELETE FROM writes WHERE thread_id = ? AND checkpoint_id = ?", (tid, cid))
-
-        conn.commit()
-        if not auto_prune:
-            # Reclaim disk space on explicit manual --prune runs
-            c.execute("VACUUM")
 
         final_bytes = os.path.getsize(db_path)
         final_mb = round(final_bytes / (1024 * 1024), 2)
@@ -3612,7 +3671,8 @@ def prune_memory_tree(db_path: str, max_threads: int = 40, max_milestones_per_th
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
-def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, workspace, thread_id, enable_tools=True, active_skill=None, skill_state=None, team_config_file=None, checkpoint_id=None, parent_thread=None, no_editor_automation=False, disable_tools=False):
+async def run_agent_coro(provider, model_name, api_key, prompt, autopilot, read_only, workspace, thread_id, enable_tools=True, active_skill=None, skill_state=None, team_config_file=None, checkpoint_id=None, parent_thread=None, no_editor_automation=False, disable_tools=False, warm_hub=None):
+    """Async agent entry point reusable inside ai_bridge_daemon.py for warm imports + warm MCP sessions."""
     prompt, initial_image_blocks = _prepare_multimodal_prompt(prompt, provider, model_name)
     prompt = _expand_pdf_attachments(prompt, provider, get_db_path(), thread_id)
     enable_core_tools = not disable_tools
@@ -4452,7 +4512,7 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
 
             worker_tools = [list_dir, read_file, web_search]
             print(f"\n[STATUS:Dispatching {len(clean_tasks)} parallel sub-tasks]", flush=True)
-            base_llm = create_llm(provider, model_name, api_key)
+            base_llm = _create_llm_standalone(provider, model_name, api_key)
             if not base_llm:
                 return "Error: active LLM unavailable for parallel tasks."
             worker_llm = base_llm.bind_tools(worker_tools)
@@ -4650,11 +4710,11 @@ def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, works
                 except Exception as e:
                     sys.stderr.write(f"[WARN] Error seeding fork thread: {e}\n")
             mem = build_recent_memory_context(db_path, thread_id, limit=5)
-            if os.path.exists(db_path) and os.path.getsize(db_path) > 100 * 1024 * 1024:
+            if os.path.exists(db_path) and os.path.getsize(db_path) > 25 * 1024 * 1024:
                 try:
                     prune_memory_tree(db_path, max_threads=40, max_milestones_per_thread=15, active_thread_id=thread_id, auto_prune=True)
-                except Exception:
-                    pass
+                except Exception as pe:
+                    sys.stderr.write(f"[WARN] auto-prune failed: {pe}\n")
             return mem
 
         recent_memory_ctx = await asyncio.to_thread(_prep_db_and_memory_sync)
@@ -5385,10 +5445,34 @@ HOW TO ACT:
         from langchain_mcp_adapters.tools import load_mcp_tools
 
         db_path = get_db_path()
-        server_stacks = {}
+        # Reuse persistent WarmMCPHub pool when running inside ai_bridge_daemon.py.
+        # Each MCP server runs inside its own owner asyncio.Task so AsyncExitStack.__aenter__
+        # and __aexit__ always execute in the EXACT same task (prevents anyio cancel-scope errors).
+        server_stacks = warm_hub.server_stacks if warm_hub is not None else {}
+        server_tasks = warm_hub.server_tasks if warm_hub is not None else {}
+        server_stops = warm_hub.server_stops if warm_hub is not None else {}
+        failed_server_at = warm_hub.failed_server_at if warm_hub is not None else {}
+        _MCP_RETRY_COOLDOWN_SEC = 30.0
 
         async def _close_mcp_server_stack(srv_name):
+            stop_evt = server_stops.pop(srv_name, None)
+            owner_task = server_tasks.pop(srv_name, None)
             st = server_stacks.pop(srv_name, None)
+            if warm_hub is not None:
+                warm_hub.last_used_at.pop(srv_name, None)
+            if stop_evt is not None:
+                stop_evt.set()
+            if owner_task is not None:
+                try:
+                    await asyncio.wait_for(owner_task, timeout=5.0)
+                except asyncio.TimeoutError:
+                    owner_task.cancel()
+                    try:
+                        await owner_task
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
             if st is not None:
                 try:
                     await st.aclose()
@@ -5399,15 +5483,17 @@ HOW TO ACT:
             async def __aenter__(self):
                 return self
             async def __aexit__(self, exc_type, exc, tb):
-                for sname in list(server_stacks.keys()):
-                    await _close_mcp_server_stack(sname)
+                # Keep MCP subprocesses warm across turns inside the daemon; only tear down on CLI runs.
+                if warm_hub is None:
+                    for sname in list(set(server_tasks.keys()) | set(server_stacks.keys())):
+                        await _close_mcp_server_stack(sname)
 
         async with _PerServerMcpManager():
-            mcp_tools = []
+            mcp_tools = warm_hub.mcp_tools if warm_hub is not None else []
             mcp_config_path = os.path.join(config_dir, "mcp_config.json")
-            loaded_server_sigs = {}
-            failed_server_errs = {}
-            last_mcp_mtime = [0.0]
+            loaded_server_sigs = warm_hub.loaded_server_sigs if warm_hub is not None else {}
+            failed_server_errs = warm_hub.failed_server_errs if warm_hub is not None else {}
+            last_mcp_mtime = warm_hub.last_mcp_mtime if warm_hub is not None else [0.0]
 
             def _read_desired_mcp_servers():
                 if not os.path.exists(mcp_config_path):
@@ -5439,21 +5525,38 @@ HOW TO ACT:
                     args=srv_conf.get("args", []),
                     env=merged_env
                 )
-                srv_stack = AsyncExitStack()
-                server_stacks[srv_name] = srv_stack
-                try:
-                    async def init_single_server():
+                ready_fut = asyncio.get_running_loop().create_future()
+                stop_evt = asyncio.Event()
+
+                async def _mcp_owner_task():
+                    srv_stack = AsyncExitStack()
+                    try:
                         read, write = await srv_stack.enter_async_context(robust_stdio_client(params))
                         session = await srv_stack.enter_async_context(ClientSession(read, write))
-                        await asyncio.wait_for(session.initialize(), timeout=35.0)
-                        return await asyncio.wait_for(load_mcp_tools(session), timeout=15.0)
+                        await asyncio.wait_for(session.initialize(), timeout=15.0)
+                        srv_tools = await asyncio.wait_for(load_mcp_tools(session), timeout=10.0)
+                        if not ready_fut.done():
+                            ready_fut.set_result(srv_tools)
+                        await stop_evt.wait()
+                    except BaseException as exc:
+                        if not ready_fut.done():
+                            ready_fut.set_exception(exc)
+                    finally:
+                        try:
+                            await srv_stack.aclose()
+                        except Exception:
+                            pass
 
-                    return await asyncio.wait_for(init_single_server(), timeout=55.0)
+                owner_task = asyncio.create_task(_mcp_owner_task(), name=f"mcp:{srv_name}")
+                server_tasks[srv_name] = owner_task
+                server_stops[srv_name] = stop_evt
+                try:
+                    return await asyncio.wait_for(asyncio.shield(ready_fut), timeout=22.0)
                 except Exception:
                     await _close_mcp_server_stack(srv_name)
                     raise
 
-            async def sync_mcp_servers(force=False, target_servers=None):
+            async def _sync_mcp_servers_unlocked(force=False, target_servers=None):
                 """Lazy on-demand MCP loader: only connects explicitly targeted servers (never wakes idle servers)."""
                 if not enable_mcp:
                     return []
@@ -5467,13 +5570,17 @@ HOW TO ACT:
                     return []
                 last_mcp_mtime[0] = mtime
 
-                # Prune removed or reconfigured servers from active mcp_tools and close their stacks
+                # Prune removed, reconfigured, or dead servers from active mcp_tools and close their owner tasks
                 for existing_srv in list(loaded_server_sigs.keys()):
                     new_sig = json.dumps(desired.get(existing_srv), sort_keys=True) if existing_srv in desired else None
-                    if existing_srv not in desired or new_sig != loaded_server_sigs[existing_srv]:
+                    alive = warm_hub.is_alive(existing_srv) if (warm_hub is not None and hasattr(warm_hub, "is_alive")) else (
+                        existing_srv in server_tasks and not server_tasks[existing_srv].done()
+                    )
+                    if existing_srv not in desired or new_sig != loaded_server_sigs[existing_srv] or not alive:
                         mcp_tools[:] = [t for t in mcp_tools if getattr(t, "_mcp_server", "") != existing_srv]
                         del loaded_server_sigs[existing_srv]
                         failed_server_errs.pop(existing_srv, None)
+                        failed_server_at.pop(existing_srv, None)
                         await _close_mcp_server_stack(existing_srv)
                         if existing_srv not in desired:
                             sync_catalog_cache_on_change(existing_srv, remove=True)
@@ -5482,31 +5589,61 @@ HOW TO ACT:
                     return []
 
                 target_set = set(target_servers)
-                newly_connected = []
+                to_connect = []
+                now_m = time.monotonic()
                 for srv_name, srv_conf in desired.items():
                     if srv_name not in target_set:
                         continue
                     sig = json.dumps(srv_conf, sort_keys=True)
                     if loaded_server_sigs.get(srv_name) == sig:
+                        if warm_hub is not None:
+                            warm_hub.touch(srv_name)
                         continue
                     if failed_server_errs.get(srv_name) and not force:
-                        continue
+                        last_fail = failed_server_at.get(srv_name, 0.0)
+                        if (now_m - last_fail) < _MCP_RETRY_COOLDOWN_SEC:
+                            continue
+                    to_connect.append((srv_name, srv_conf, sig))
+
+                if not to_connect:
+                    return []
+
+                # Connect matched MCP servers concurrently instead of serial blocking
+                async def _connect_one(sn, sc, sig):
                     try:
-                        srv_tools = await _load_single_mcp_server(srv_name, srv_conf)
-                        if srv_tools:
-                            for t in srv_tools:
-                                t._mcp_server = srv_name
-                            mcp_tools.extend(srv_tools)
-                            loaded_server_sigs[srv_name] = sig
-                            failed_server_errs.pop(srv_name, None)
-                            update_server_catalog_profile(srv_name, srv_tools)
-                            newly_connected.append((srv_name, len(srv_tools)))
-                    except Exception as srv_err:
+                        srv_tools = await _load_single_mcp_server(sn, sc)
+                        return sn, sig, srv_tools, None
+                    except Exception as err:
+                        return sn, sig, None, err
+
+                results = await asyncio.gather(*(_connect_one(sn, sc, sig) for sn, sc, sig in to_connect))
+                newly_connected = []
+                for srv_name, sig, srv_tools, srv_err in results:
+                    if srv_err is not None:
                         failed_server_errs[srv_name] = str(srv_err)
+                        failed_server_at[srv_name] = time.monotonic()
                         sys.stderr.write(f"[WARN MCP load {srv_name}]: {srv_err}\n")
+                    elif srv_tools:
+                        for t in srv_tools:
+                            t._mcp_server = srv_name
+                        mcp_tools.extend(srv_tools)
+                        loaded_server_sigs[srv_name] = sig
+                        if warm_hub is not None:
+                            warm_hub.touch(srv_name)
+                        failed_server_errs.pop(srv_name, None)
+                        failed_server_at.pop(srv_name, None)
+                        update_server_catalog_profile(srv_name, srv_tools)
+                        newly_connected.append((srv_name, len(srv_tools)))
                 return newly_connected
 
+            async def sync_mcp_servers(force=False, target_servers=None):
+                if warm_hub is not None:
+                    async with warm_hub.lock:
+                        return await _sync_mcp_servers_unlocked(force=force, target_servers=target_servers)
+                return await _sync_mcp_servers_unlocked(force=force, target_servers=target_servers)
+
             desired_startup_servers, _ = _read_desired_mcp_servers() if enable_mcp else ({}, 0.0)
+            matched_startup_servers = []
             if enable_mcp and desired_startup_servers:
                 cat_cache_startup = load_mcp_catalog_cache()
                 matched_startup_servers = match_relevant_mcp_servers(prompt, desired_startup_servers, cat_cache_startup)
@@ -5638,53 +5775,52 @@ HOW TO ACT:
             # Smart tool relevance ranking and tight schema budgeting (saves prompt tokens)
             max_tools_budget = 14 if provider == "groq" else (24 if provider in ["ollama", "nvidia", "amd"] else 28)
 
-            if mcp_tools:
-                # Refresh catalog cache for the connected server(s) only
-                srv_map_all = {}
-                for t in mcp_tools:
-                    srv = getattr(t, "_mcp_server", "default")
-                    srv_map_all.setdefault(srv, []).append(t)
-                for srv, tools_list in srv_map_all.items():
-                    update_server_catalog_profile(srv, tools_list)
+            if mcp_tools and matched_startup_servers:
+                # Filter warm hub tools strictly to servers matched for THIS turn (plus positive keyword matches)
+                # so idle warm MCP servers stay alive at 0ms reconnect cost without bloating unrelated prompts.
+                turn_set = set(matched_startup_servers)
+                turn_mcp_tools = [t for t in mcp_tools if getattr(t, "_mcp_server", "") in turn_set]
+                if not turn_mcp_tools:
+                    turn_mcp_tools = []
+                selected_mcp = []
+                matched_count = 0
+                if turn_mcp_tools:
+                    ranker = UniversalToolRanker(turn_mcp_tools)
+                    avail_mcp_slots = max(1, max_tools_budget - len(core_tools_with_meta))
+                    scored_tools = ranker.rank(prompt, budget=len(turn_mcp_tools))
+                    positive_tools = [(t, s) for t, s in scored_tools if s > 0]
+                    matched_count = sum(1 for _, s in positive_tools if s > 15)
 
-                ranker = UniversalToolRanker(mcp_tools)
-                avail_mcp_slots = max(1, max_tools_budget - len(core_tools_with_meta))
-                scored_tools = ranker.rank(prompt, budget=len(mcp_tools))
-                matched_count = sum(1 for t, s in scored_tools if s > 15)
-
-                if len(mcp_tools) > avail_mcp_slots:
-                    srv_map = {}
-                    for t, s in scored_tools:
-                        srv = getattr(t, "_mcp_server", "default")
-                        srv_map.setdefault(srv, []).append((t, s))
-
-                    selected_mcp = []
-                    active_servers = [srv for srv, tools_list in srv_map.items() if any(s > 15 for _, s in tools_list)]
-                    if len(active_servers) > 1:
-                        per_srv_quota = max(1, avail_mcp_slots // len(active_servers))
-                        for srv in active_servers:
-                            for t, s in srv_map[srv][:per_srv_quota]:
-                                if len(selected_mcp) < avail_mcp_slots:
+                    if positive_tools:
+                        srv_map = {}
+                        for t, s in positive_tools:
+                            srv = getattr(t, "_mcp_server", "default")
+                            srv_map.setdefault(srv, []).append((t, s))
+                        active_servers = [srv for srv, tools_list in srv_map.items() if any(s > 15 for _, s in tools_list)]
+                        if len(active_servers) > 1:
+                            per_srv_quota = max(1, avail_mcp_slots // len(active_servers))
+                            for srv in active_servers:
+                                for t, _ in srv_map[srv][:per_srv_quota]:
+                                    if len(selected_mcp) < avail_mcp_slots:
+                                        selected_mcp.append(t)
+                        if len(selected_mcp) < avail_mcp_slots:
+                            selected_keys = {(getattr(t, "_mcp_server", ""), getattr(t, "name", str(id(t)))) for t in selected_mcp}
+                            for t, _ in positive_tools:
+                                t_key = (getattr(t, "_mcp_server", ""), getattr(t, "name", str(id(t))))
+                                if t_key not in selected_keys:
                                     selected_mcp.append(t)
+                                    selected_keys.add(t_key)
+                                    if len(selected_mcp) >= avail_mcp_slots:
+                                        break
+                    else:
+                        selected_mcp = [t for t, _ in scored_tools[:min(4, avail_mcp_slots)]]
 
-                    if len(selected_mcp) < avail_mcp_slots:
-                        selected_names = {getattr(t, "name", str(id(t))) for t in selected_mcp}
-                        for t, s in scored_tools:
-                            t_name = getattr(t, "name", str(id(t)))
-                            if t_name not in selected_names:
-                                selected_mcp.append(t)
-                                selected_names.add(t_name)
-                                if len(selected_mcp) >= avail_mcp_slots:
-                                    break
-                    
-                    tools = list(core_tools_with_meta) + selected_mcp
+                tools = list(core_tools_with_meta) + selected_mcp
+                if selected_mcp:
                     if matched_count > 0:
                         print(f"\n[STATUS:Ready with {len(selected_mcp)} MCP tools ({matched_count} matched)]", flush=True)
                     else:
                         print(f"\n[STATUS:Ready with {len(selected_mcp)} MCP tools]", flush=True)
-                else:
-                    tools = list(core_tools_with_meta) + mcp_tools
-                    print(f"\n[STATUS:Ready with {len(mcp_tools)} MCP tools]", flush=True)
             else:
                 tools = list(core_tools_with_meta) if enable_core_tools else []
                 
@@ -5727,7 +5863,19 @@ HOW TO ACT:
 
             return execution_had_error
 
-    had_err = asyncio.run(_run_agent_async())
+    return await _run_agent_async()
+
+
+def run_agent(provider, model_name, api_key, prompt, autopilot, read_only, workspace, thread_id, enable_tools=True, active_skill=None, skill_state=None, team_config_file=None, checkpoint_id=None, parent_thread=None, no_editor_automation=False, disable_tools=False):
+    had_err = asyncio.run(
+        run_agent_coro(
+            provider, model_name, api_key, prompt, autopilot, read_only, workspace, thread_id,
+            enable_tools=enable_tools, active_skill=active_skill, skill_state=skill_state,
+            team_config_file=team_config_file, checkpoint_id=checkpoint_id,
+            parent_thread=parent_thread, no_editor_automation=no_editor_automation,
+            disable_tools=disable_tools, warm_hub=None,
+        )
+    )
     if had_err:
         sys.exit(2)
 def main():
@@ -7838,6 +7986,61 @@ def _extract_plan_json(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _create_llm_standalone(p_name: str, m_name: Optional[str], p_key: Optional[str]):
+    """Module-scope LLM builder used by run_plan_agent (avoids NameError from nested create_llm)."""
+    if p_name == "nvidia":
+        m_name = clean_nvidia_model(m_name)
+    elif p_name == "amd":
+        m_name = clean_amd_model(m_name)
+    elif m_name and p_name and m_name.startswith(f"{p_name}/"):
+        m_name = m_name[len(p_name) + 1:]
+
+    def _openai_kw(default_timeout: float = 90.0):
+        from langchain_openai import ChatOpenAI
+        fields = getattr(ChatOpenAI, "model_fields", {})
+        kw = {"temperature": 0.2, "streaming": True}
+        if "timeout" in fields:
+            kw["timeout"] = default_timeout
+        elif "request_timeout" in fields:
+            kw["request_timeout"] = default_timeout
+        if "stream_chunk_timeout" in fields:
+            kw["stream_chunk_timeout"] = default_timeout
+        if "max_retries" in fields:
+            kw["max_retries"] = 1
+        return kw
+
+    if p_name == "gemini":
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        return ChatGoogleGenerativeAI(model=_normalize_gemini_chat_model(m_name), api_key=p_key, temperature=0.2, streaming=True, timeout=90.0, max_retries=1)
+    if p_name == "groq":
+        from langchain_groq import ChatGroq
+        return ChatGroq(model_name=m_name, api_key=p_key, temperature=0.2, streaming=True, max_tokens=4096, timeout=90.0, max_retries=1)
+    if p_name == "openai":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(model_name=m_name, api_key=p_key, **_openai_kw(90.0))
+    if p_name == "omniroute":
+        from langchain_openai import ChatOpenAI
+        base = "http://127.0.0.1:20128/v1"
+        key = p_key if p_key else "dummy_key"
+        if p_key and "|" in p_key:
+            base, key = p_key.split("|", 1)
+        return ChatOpenAI(model_name=m_name, api_key=key, base_url=base, **_openai_kw(90.0))
+    if p_name == "ollama":
+        from langchain_openai import ChatOpenAI
+        base, key = get_ollama_config(p_key)
+        return ChatOpenAI(model_name=m_name, api_key=key, base_url=base, **_openai_kw(90.0))
+    if p_name == "anthropic":
+        from langchain_anthropic import ChatAnthropic
+        return ChatAnthropic(model_name=m_name, api_key=p_key, temperature=0.2, streaming=True, timeout=90.0, max_retries=1)
+    if p_name == "nvidia":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(model_name=m_name, api_key=p_key, base_url="https://integrate.api.nvidia.com/v1", **_openai_kw(90.0))
+    if p_name == "amd":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(model_name=m_name, api_key=p_key, base_url=AMD_BASE_URL, **_openai_kw(90.0))
+    return None
+
+
 def run_plan_agent(provider: str, model_name: Optional[str], api_key: Optional[str], prompt: str, workspace: Optional[str] = None) -> None:
     """Strictly read-only on-demand planner (/plan): inspects repo, emits Markdown blueprint + [PLAN_JSON:{...}]."""
     import asyncio
@@ -7889,7 +8092,7 @@ def run_plan_agent(provider: str, model_name: Optional[str], api_key: Optional[s
 
     async def _run() -> Optional[Dict[str, Any]]:
         print("[STATUS:Inspecting workspace for plan]", flush=True)
-        base_llm = create_llm(provider, model_name, api_key)
+        base_llm = _create_llm_standalone(provider, model_name, api_key)
         if not base_llm:
             print("Error: Unable to initialize selected AI model for /plan.", flush=True)
             return None

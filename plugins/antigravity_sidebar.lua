@@ -106,24 +106,14 @@ end)
 -- STT/TTS for the new instance ("listening" shows but nothing is captured).
 local function kill_orphan_voice_procs()
   if PLATFORM ~= "Windows" then return end
-  for _, script in ipairs({ "voice_typing_bridge.py", "voice_tts_bridge.py" }) do
-    pcall(function()
-      process.start({
-        "powershell", "-NoProfile", "-NonInteractive", "-Command",
-        "$cutoff = Get-Date; " ..
-        "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | " ..
-        "Where-Object { $_.CommandLine -like '*" .. script .. "*' -and $_.CreationDate -le $cutoff } | " ..
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-      }, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
-    end)
-  end
-  -- Windows STT backend: powershell running voice_win_speech.ps1
+  -- Single PowerShell CIM call (replaces 3 concurrent WMI storms) and only kills
+  -- processes older than 5 seconds so a freshly launched mic/TTS bridge is never killed.
   pcall(function()
     process.start({
       "powershell", "-NoProfile", "-NonInteractive", "-Command",
-      "$cutoff = Get-Date; " ..
-      "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | " ..
-      "Where-Object { $_.CommandLine -like '*voice_win_speech.ps1*' -and $_.CreationDate -le $cutoff } | " ..
+      "$cutoff = (Get-Date).AddSeconds(-5); " ..
+      "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='powershell.exe'\" | " ..
+      "Where-Object { $_.CreationDate -lt $cutoff -and ($_.CommandLine -like '*voice_typing_bridge.py*' -or $_.CommandLine -like '*voice_tts_bridge.py*' -or $_.CommandLine -like '*voice_win_speech.ps1*') } | " ..
       "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     }, { stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
   end)
@@ -3055,6 +3045,9 @@ function AGView:_stop_tab(tab, stop_note)
   tab.stopped_by_user = true
   tab._voice_turn = false
   tab._tts_final_spoken = true
+  tab._subtitle_hold = nil
+  tab._subtitle_done_at = nil
+  tab._subtitle_state = nil
   tab.autopilot_turns = 0
   tab.needs_supervised_approval = nil
   tab.pending_completion_check = nil
@@ -3075,7 +3068,7 @@ function AGView:_stop_tab(tab, stop_note)
   self:_record_tab_turn(tab, tab._last_user_prompt, tab._ai_buf)
 end
 
-function AGView:_enqueue_message(tab, prompt_text, attached_items)
+function AGView:_enqueue_message(tab, prompt_text, attached_items, hidden, voice_turn)
   if not tab then return end
   local has_att = attached_items and #attached_items > 0
   if (not prompt_text or prompt_text == "") and not has_att then return end
@@ -3090,6 +3083,8 @@ function AGView:_enqueue_message(tab, prompt_text, attached_items)
     id = q_id,
     text = (prompt_text and prompt_text ~= "") and prompt_text or "Analyze the attached files/folders.",
     attached_items = copied_att,
+    hidden = hidden and true or false,
+    voice_turn = voice_turn and true or false,
     queued_at = os.time(),
   })
   core.log("[Aether] Message queued (#%d) — will run when current task finishes.", #tab.message_queue)
@@ -3104,7 +3099,7 @@ function AGView:_remove_queued_message(tab, idx)
   core.redraw = true
 end
 
-function AGView:_submit_on_tab(tab, prompt_text, is_auto_continuation, attached_items)
+function AGView:_submit_on_tab(tab, prompt_text, is_auto_continuation, attached_items, hidden, voice_turn)
   if not tab then return end
   local has_att = attached_items and #attached_items > 0
   if (not prompt_text or prompt_text == "") and not has_att then return end
@@ -3121,10 +3116,14 @@ function AGView:_submit_on_tab(tab, prompt_text, is_auto_continuation, attached_
   if has_att then
     tab.attached_items = attached_items
   end
+  if voice_turn then
+    self._voice_turn_pending = true
+  end
   local ok, err = pcall(function()
-    self:submit(prompt_text, is_auto_continuation)
+    self:submit(prompt_text, is_auto_continuation, hidden)
   end)
   self.active_idx = prev_idx
+  self._voice_turn_pending = nil
   if not ok then
     core.error("[Aether] Failed to launch queued message: %s", tostring(err))
   end
@@ -3549,7 +3548,11 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
         self:_add_session("ai", "📄 Extracting text from PDF resume...")
 
         core.add_thread(function()
-          coroutine.yield(0.1)
+          local waited = 0
+          while proc:running() and waited < 20 do
+            coroutine.yield(0.1)
+            waited = waited + 0.1
+          end
           local ok, result = pcall(dofile, temp_out)
           os.remove(temp_out)
 
@@ -3604,7 +3607,11 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
 
             -- Wait for extraction to complete
             core.add_thread(function()
-              coroutine.yield(0.1)
+              local waited = 0
+              while proc:running() and waited < 20 do
+                coroutine.yield(0.1)
+                waited = waited + 0.1
+              end
               local ok, result = pcall(dofile, temp_out)
               os.remove(temp_out)
 
@@ -3679,7 +3686,9 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
       return
     end
     cur_tab.attached_items = {}
-    self:_enqueue_message(cur_tab, prompt_text, pending_attachments)
+    local pending_vt = (self._voice_turn_pending == true)
+    self._voice_turn_pending = nil
+    self:_enqueue_message(cur_tab, prompt_text, pending_attachments, hidden, pending_vt)
     return
   end
 
@@ -3785,9 +3794,10 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
   self:state()._subtitle_hold      = (self.interview_active == true and config.ai_sidebar and config.ai_sidebar.voice_tts == true) or nil
   self:state()._subtitle_done_at   = nil
   if self:state()._subtitle_hold then
-    self._subtitle_state = { active = false, tab = self:state(), prefix = "", chunk_words = {}, shown_words = 0, started_at = 0, dur_sec = 0 }
+    self:state()._subtitle_state = { active = false, tab = self:state(), prefix = "", chunk_words = {}, shown_words = 0, started_at = 0, dur_sec = 0, last_blk_inv = 0 }
+    self._subtitle_tab = self:state()
   else
-    self._subtitle_state = nil
+    self:state()._subtitle_state = nil
   end
   self:state()._ai_displayed_chars = 0
   self:state().started_at          = os.time()
@@ -4138,40 +4148,64 @@ function AGView:_set_voice_error(msg, is_fatal)
   core.redraw = true
 end
 
+local function _proc_write_ok(proc, data)
+  if not proc or not data then return false end
+  local ok, res = pcall(function() return proc:write(data) end)
+  if not ok then return false end
+  if res == false or res == 0 then return false end
+  return true
+end
+
 function AGView:_ensure_tts_proc()
-  if self.tts_proc and self.tts_proc:running() then
+  if self.tts_proc and self.tts_proc:running() and self._tts_reader_proc == self.tts_proc then
     return self.tts_proc
   end
-  local script = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "voice_tts_bridge.py"
-  if not system.get_file_info(script) then
-    self:_set_voice_error("Edge Neural TTS script missing: scripts/voice_tts_bridge.py", true)
-    return nil
+  if self.tts_proc and not self.tts_proc:running() then
+    self.tts_proc = nil
   end
-  local proc, err = process.start({ resolve_python_bin(), "-u", script }, {
-    stdout = process.REDIRECT_PIPE,
-    stdin  = process.REDIRECT_PIPE,
-    stderr = process.REDIRECT_PIPE,
-  })
+  local proc = self.tts_proc
   if not proc then
-    self:_set_voice_error("Failed to start Voice TTS engine: " .. tostring(err or "unknown error"), true)
-    return nil
+    local script = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "voice_tts_bridge.py"
+    if not system.get_file_info(script) then
+      self:_set_voice_error("Edge Neural TTS script missing: scripts/voice_tts_bridge.py", true)
+      return nil
+    end
+    local err
+    proc, err = process.start({ resolve_python_bin(), "-u", script }, {
+      stdout = process.REDIRECT_PIPE,
+      stdin  = process.REDIRECT_PIPE,
+      stderr = process.REDIRECT_PIPE,
+    })
+    if not proc then
+      self:_set_voice_error("Failed to start Voice TTS engine: " .. tostring(err or "unknown error"), true)
+      return nil
+    end
+    self.tts_proc = proc
   end
-  self.tts_proc = proc
   self.tts_speaking = false
+  self._tts_synthesizing = false
 
-  if not self._tts_reader_active then
-    self._tts_reader_active = true
+  -- Per-process reader ownership: replacing tts_proc ALWAYS gets a fresh reader coroutine
+  -- (fixes permanent silent-TTS / pipe-buffer deadlock after respawn).
+  if self._tts_reader_proc ~= proc then
+    self._tts_reader_proc = proc
+    local active_proc = proc
     core.add_thread(function()
       local ok_json, json = pcall(require, "plugins.lsp.json")
       local line_acc = ""
       local stderr_acc = ""
       local saw_evt_err = false
 
+      local function _active_sub_tab()
+        return self._subtitle_tab or self.interview_tab or self:state()
+      end
+
       local function _release_subtitle_hold(sub_tab, show_full)
-        local st = sub_tab or (self._subtitle_state and self._subtitle_state.tab) or self:state()
+        local st = sub_tab or _active_sub_tab()
         if st then
           st._subtitle_hold = nil
           st._subtitle_done_at = nil
+          st._subtitle_state = nil
           local last_s = st.sessions and st.sessions[#st.sessions]
           if show_full and last_s and last_s.role == "ai" then
             last_s.text = st._ai_buf or last_s.text or ""
@@ -4181,16 +4215,21 @@ function AGView:_ensure_tts_proc()
             st.scroll_to_bottom = true
           end
         end
-        self._subtitle_state = nil
+        if self._subtitle_tab == st then
+          self._subtitle_tab = nil
+        end
         core.redraw = true
       end
 
       local function _tick_subtitle_reveal()
-        local ss = self._subtitle_state
+        if self.tts_paused then return end
+        local st = _active_sub_tab()
+        local ss = st and st._subtitle_state
         if not ss or not ss.active or not ss.tab then return end
         local words = ss.chunk_words
         if not words or #words == 0 then return end
-        local elapsed = math.max(0, system.get_time() - (ss.started_at or 0))
+        local now_t = system.get_time()
+        local elapsed = math.max(0, now_t - (ss.started_at or 0))
         local frac = (ss.dur_sec and ss.dur_sec > 0) and math.min(1.0, elapsed / ss.dur_sec) or 1.0
         local target_n = math.max(1, math.min(#words, math.floor(frac * #words + 0.5)))
         if target_n ~= ss.shown_words then
@@ -4200,8 +4239,12 @@ function AGView:_ensure_tts_proc()
           local last_s = ss.tab.sessions and ss.tab.sessions[#ss.tab.sessions]
           if last_s and last_s.role == "ai" then
             last_s.text = combined
-            last_s.blocks = nil
             last_s._stream_done = false
+            -- Rate-limit full markdown block invalidation (66ms) during live subtitle reveal
+            if target_n == #words or not ss.last_blk_inv or (now_t - ss.last_blk_inv) >= 0.066 then
+              ss.last_blk_inv = now_t
+              last_s.blocks = nil
+            end
             ss.tab.scroll_to_bottom = true
             core.redraw = true
           end
@@ -4218,9 +4261,9 @@ function AGView:_ensure_tts_proc()
             local p_ok, evt = pcall(json.decode, line)
             if p_ok and type(evt) == "table" and evt.event then
               if evt.event == "subtitle" and evt.text and #evt.text > 0 then
-                local ss = self._subtitle_state
-                if self.interview_active and ss and ss.tab and ss.tab._subtitle_hold then
-                  -- Commit previous chunk cleanly before starting the next spoken chunk
+                local st = _active_sub_tab()
+                local ss = st and st._subtitle_state
+                if self.interview_active and st and ss and st._subtitle_hold then
                   if ss.active and ss.chunk_words and #ss.chunk_words > 0 then
                     local prev_full = table.concat(ss.chunk_words, " ")
                     ss.prefix = (#ss.prefix > 0) and (ss.prefix .. " " .. prev_full) or prev_full
@@ -4238,29 +4281,41 @@ function AGView:_ensure_tts_proc()
                   _tick_subtitle_reveal()
                 end
               elseif evt.event == "subtitle_done" then
-                if self._subtitle_state and self._subtitle_state.tab and self._subtitle_state.tab._subtitle_hold then
-                  _release_subtitle_hold(self._subtitle_state.tab, true)
+                local st = _active_sub_tab()
+                if st and st._subtitle_hold then
+                  _release_subtitle_hold(st, true)
                 end
               elseif evt.event == "speaking" then
                 self.tts_speaking = (evt.speaking == true)
                 if evt.speaking == true then
+                  self._tts_synthesizing = false
                   self.voice_error = nil
                   self.voice_error_at = nil
                   -- Prevent speaker-to-mic feedback loop if mic was left open
                   if self.voice_active then
                     self:stop_voice(true)
                   end
-                elseif self._subtitle_state and self._subtitle_state.tab and self._subtitle_state.tab._subtitle_hold then
-                  _release_subtitle_hold(self._subtitle_state.tab, true)
+                else
+                  self._tts_synthesizing = false
+                  local st = _active_sub_tab()
+                  if st and st._subtitle_hold then
+                    _release_subtitle_hold(st, true)
+                  end
                 end
                 core.redraw = true
-              elseif evt.event == "status" and evt.state == "tts_voice_retry" then
-                core.log("[Voice TTS] Retrying with %s", tostring(evt.voice or "default"))
+              elseif evt.event == "status" then
+                if evt.state == "synthesizing" then
+                  self._tts_synthesizing = true
+                elseif evt.state == "tts_voice_retry" then
+                  core.log("[Voice TTS] Retrying with %s", tostring(evt.voice or "default"))
+                end
               elseif evt.event == "error" and evt.message then
                 self.tts_speaking = false
+                self._tts_synthesizing = false
                 saw_evt_err = true
-                if self._subtitle_state and self._subtitle_state.tab and self._subtitle_state.tab._subtitle_hold then
-                  _release_subtitle_hold(self._subtitle_state.tab, true)
+                local st = _active_sub_tab()
+                if st and st._subtitle_hold then
+                  _release_subtitle_hold(st, true)
                 end
                 local is_fatal = (evt.code == "auth" or evt.code == "dependency")
                 self:_set_voice_error("[Voice TTS] " .. tostring(evt.message), is_fatal)
@@ -4270,11 +4325,10 @@ function AGView:_ensure_tts_proc()
         end
       end
 
-      local active_proc = self.tts_proc
-      while self.tts_proc and active_proc == self.tts_proc and self.tts_proc:running() do
-        consume_tts_stdout(self.tts_proc:read_stdout(4096))
+      while self.tts_proc == active_proc and active_proc:running() do
+        consume_tts_stdout(active_proc:read_stdout(4096))
         _tick_subtitle_reveal()
-        local ech = self.tts_proc:read_stderr(4096)
+        local ech = active_proc:read_stderr(4096)
         if ech and #ech > 0 then
           stderr_acc = (stderr_acc .. ech):sub(-2048)
         end
@@ -4305,9 +4359,16 @@ function AGView:_ensure_tts_proc()
 
       if self.tts_proc == active_proc then
         self.tts_proc = nil
+        self.tts_speaking = false
+        self._tts_synthesizing = false
+        local st = _active_sub_tab()
+        if st and st._subtitle_hold then
+          _release_subtitle_hold(st, true)
+        end
       end
-      self.tts_speaking = false
-      self._tts_reader_active = false
+      if self._tts_reader_proc == active_proc then
+        self._tts_reader_proc = nil
+      end
       core.redraw = true
     end)
   end
@@ -4384,14 +4445,14 @@ function AGView:speak_tts(text, kind)
     self:_set_voice_error("Failed to encode Voice TTS payload.", false)
     return
   end
-  local ok_w = pcall(function() proc:write(payload .. "\n") end)
+  local ok_w = _proc_write_ok(proc, payload .. "\n")
   if not ok_w then
     -- Respawn daemon once in case previous pipe closed between turns
     pcall(function() proc:kill() end)
     if self.tts_proc == proc then self.tts_proc = nil end
     proc = self:_ensure_tts_proc()
     if proc then
-      ok_w = pcall(function() proc:write(payload .. "\n") end)
+      ok_w = _proc_write_ok(proc, payload .. "\n")
     end
     if not ok_w then
       self:_set_voice_error("Could not write to Voice TTS process.", true)
@@ -4401,27 +4462,56 @@ end
 
 function AGView:stop_tts()
   if self.tts_proc and self.tts_proc:running() then
-    pcall(function() self.tts_proc:write('{"cmd":"stop"}\n') end)
+    _proc_write_ok(self.tts_proc, '{"cmd":"stop"}\n')
+  end
+  self._tts_synthesizing = false
+  self.tts_paused = false
+  -- Release any active subtitle hold so stopping TTS never leaves an empty chat bubble
+  local st = self._subtitle_tab or self:state()
+  if st and st._subtitle_hold then
+    st._subtitle_hold = nil
+    st._subtitle_done_at = nil
+    st._subtitle_state = nil
+    local last_s = st.sessions and st.sessions[#st.sessions]
+    if last_s and last_s.role == "ai" then
+      last_s.text = st._ai_buf or last_s.text or ""
+      st._ai_displayed_chars = #(st._ai_buf or "")
+      last_s._stream_done = (st.process == nil)
+      last_s.blocks = nil
+    end
+    self._subtitle_tab = nil
   end
   if self.tts_speaking then
     self.tts_speaking = false
-    core.redraw = true
   end
+  core.redraw = true
 end
 
 function AGView:pause_tts()
   if self.tts_proc and self.tts_proc:running() then
-    pcall(function() self.tts_proc:write('{"cmd":"pause"}\n') end)
-    self.tts_paused = true
-    core.redraw = true
+    if _proc_write_ok(self.tts_proc, '{"cmd":"pause"}\n') then
+      self.tts_paused = true
+      local st = self._subtitle_tab or self.interview_tab or self:state()
+      if st and st._subtitle_state and st._subtitle_state.active and not st._subtitle_state.paused_at then
+        st._subtitle_state.paused_at = system.get_time()
+      end
+      core.redraw = true
+    end
   end
 end
 
 function AGView:resume_tts()
   if self.tts_proc and self.tts_proc:running() and self.tts_paused then
-    pcall(function() self.tts_proc:write('{"cmd":"resume"}\n') end)
-    self.tts_paused = false
-    core.redraw = true
+    if _proc_write_ok(self.tts_proc, '{"cmd":"resume"}\n') then
+      self.tts_paused = false
+      local st = self._subtitle_tab or self.interview_tab or self:state()
+      if st and st._subtitle_state and st._subtitle_state.paused_at then
+        local paused_dur = math.max(0, system.get_time() - st._subtitle_state.paused_at)
+        st._subtitle_state.started_at = (st._subtitle_state.started_at or system.get_time()) + paused_dur
+        st._subtitle_state.paused_at = nil
+      end
+      core.redraw = true
+    end
   end
 end
 
@@ -4495,54 +4585,65 @@ function AGView:select_elevenlabs_voice()
 end
 
 function AGView:_ensure_voice_proc()
-  if self.voice_proc and self.voice_proc:running() then
+  if self.voice_proc and self.voice_proc:running() and self._voice_reader_proc == self.voice_proc then
     return self.voice_proc
   end
-  -- Respect configured STT backend ("auto" = Groq Whisper -> Gemini -> local faster-whisper)
+  if self.voice_proc and not self.voice_proc:running() then
+    self.voice_proc = nil
+  end
+  local proc = self.voice_proc
   local stt_backend = (config.ai_sidebar and config.ai_sidebar.voice_stt_backend) or "auto"
   local argv
-  if stt_backend == "win" then
-    local ps1 = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "voice_win_speech.ps1"
-    argv = { "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1 }
-  else
-    local script = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "voice_typing_bridge.py"
-    if not system.get_file_info(script) then
-      self:_set_voice_error("Voice typing bridge script not found: " .. tostring(script), true)
+  if not proc then
+    -- Respect configured STT backend ("auto" = Cloudflare Workers AI -> Groq)
+    if stt_backend == "win" then
+      local ps1 = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "voice_win_speech.ps1"
+      argv = { "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1 }
+    else
+      local script = USERDIR .. PATHSEP .. "scripts" .. PATHSEP .. "voice_typing_bridge.py"
+      if not system.get_file_info(script) then
+        self:_set_voice_error("Voice typing bridge script not found: " .. tostring(script), true)
+        return nil
+      end
+      argv = { resolve_python_bin(), "-u", script, "--daemon", "--backend", tostring(stt_backend), "--silence", "1.35" }
+      if config.ai_sidebar and config.ai_sidebar.voice_auto_submit == false then
+        table.insert(argv, "--no-auto-submit")
+      end
+    end
+
+    local err
+    proc, err = process.start(argv, {
+      stdout = process.REDIRECT_PIPE,
+      stdin  = process.REDIRECT_PIPE,
+      stderr = process.REDIRECT_PIPE
+    })
+    if not proc then
+      self:_set_voice_error("Failed to start voice typing process: " .. tostring(err or "unknown error"), true)
       return nil
     end
-    argv = { resolve_python_bin(), "-u", script, "--daemon", "--backend", tostring(stt_backend), "--silence", "1.35" }
-    if config.ai_sidebar and config.ai_sidebar.voice_auto_submit == false then
-      table.insert(argv, "--no-auto-submit")
-    end
+
+    self.voice_proc = proc
+    core.log("[VoiceDiag] STT backend=%s argv=%s", tostring(stt_backend), table.concat(argv or {}, " "))
   end
 
-  local proc, err = process.start(argv, {
-    stdout = process.REDIRECT_PIPE,
-    stdin  = process.REDIRECT_PIPE,
-    stderr = process.REDIRECT_PIPE
-  })
-  if not proc then
-    self:_set_voice_error("Failed to start voice typing process: " .. tostring(err or "unknown error"), true)
-    return nil
-  end
-
-  self.voice_proc = proc
-  core.log("[VoiceDiag] STT backend=%s argv=%s", tostring(stt_backend), table.concat(argv or {}, " "))
-  if not self._voice_reader_active then
-    self._voice_reader_active = true
+  -- Per-process reader ownership: replacing voice_proc ALWAYS gets a fresh reader coroutine
+  -- (fixes permanent deaf-STT / pipe-buffer deadlock after respawn).
+  if self._voice_reader_proc ~= proc then
+    self._voice_reader_proc = proc
+    local active_proc = proc
     core.add_thread(function()
       local ok_json, json = pcall(require, "plugins.lsp.json")
       local line_acc = ""
       local stderr_acc = ""
       local fatal_reported = false
 
-      -- Strip filler words (um/uh/like...) from STT output.
-      -- Removes standalone filler tokens; keeps text if stripping empties it.
+      -- Strip standalone filler words (um/uh/er...) while preserving trailing sentence punctuation.
       local FILLER_WORDS = { um=true, uh=true, er=true, erm=true, ah=true, eh=true, mm=true, hmm=true, hm=true,
         ["you know"]=true, ["i mean"]=true }
       local function clean_fillers(t)
         if not t or #t == 0 then return t end
         local orig = t
+        local trailing = t:match("([%.!?,;:]+)%s*$") or ""
         t = t:gsub("[%s%.!?,;:]+$", "")
         local words = {}
         for w in t:gmatch("%S+") do table.insert(words, w) end
@@ -4561,7 +4662,14 @@ function AGView:_ensure_voice_proc()
         end
         local cleaned = table.concat(out, " ")
         if #cleaned:gsub("%s", "") == 0 then return orig end
-        return cleaned
+        return cleaned .. trailing
+      end
+
+      local function _voice_target_tab()
+        if self.interview_active and self.interview_tab then
+          return self.interview_tab
+        end
+        return self:state()
       end
 
       local function consume_voice_stdout(chunk)
@@ -4587,19 +4695,28 @@ function AGView:_ensure_voice_proc()
               elseif evt.event == "status" then
                 if evt.state == "speaking" and self.voice_active then
                   self.voice_speaking = true
+                  self._voice_processing = false
                   core.redraw = true
-                elseif evt.state == "listening" or evt.state == "processing" or evt.state == "paused" then
+                elseif evt.state == "processing" then
                   self.voice_speaking = false
+                  self._voice_processing = true
                   core.redraw = true
+                elseif evt.state == "listening" or evt.state == "paused" then
+                  self.voice_speaking = false
+                  self._voice_processing = false
+                  core.redraw = true
+                elseif evt.state == "stt_fallback" then
+                  core.log("[Voice STT] Switched to fallback backend: %s", tostring(evt.backend or "groq"))
                 end
               elseif evt.event == "error" then
                 core.error("[VoiceDiag] code=%s fatal=%s: %s", tostring(evt.code), tostring(evt.fatal), tostring(evt.message))
                 local code = evt.code or "stt"
                 local msg = evt.message or "Voice typing failed."
                 local is_fatal = (evt.fatal == true)
-                  or code == "missing_key" or code == "auth"
-                  or code == "dependency" or code == "audio"
+                  or code == "missing_key" or code == "dependency" or code == "audio"
+                  or (code == "auth" and evt.fatal ~= false)
                 self.voice_speaking = false
+                self._voice_processing = false
                 self:_set_voice_error(msg, is_fatal)
                 if is_fatal then
                   fatal_reported = true
@@ -4607,89 +4724,106 @@ function AGView:_ensure_voice_proc()
                 end
               elseif evt.event == "interim" and evt.text and #evt.text > 0 then
                 if self.voice_active then
-                  self:state().input = evt.text
-                  self:state().cursor = #(self:state().input)
+                  local ttab = _voice_target_tab()
+                  ttab.input = evt.text
+                  ttab.cursor = #(ttab.input)
                   core.redraw = true
                 end
               elseif evt.event == "final" and evt.text and #evt.text > 0 then
-                if self.voice_active then
+                -- Accept transcripts that were already in-flight ("processing") even if user
+                -- clicked PAUSE while Cloudflare/Groq was finishing the HTTP request.
+                local accept_final = self.voice_active or self._voice_processing
+                self._voice_processing = false
+                if accept_final then
                   evt.text = clean_fillers(evt.text)
                   if #evt.text > 0 then
-                  self:state().input = evt.text
-                  self:state().cursor = #(self:state().input)
-                  self.voice_speaking = false
-                  core.redraw = true
-                  local word_cnt = 0
-                  for _ in evt.text:gmatch("%S+") do word_cnt = word_cnt + 1 end
-                  local can_submit = (evt.auto_submit and (not config.ai_sidebar or config.ai_sidebar.voice_auto_submit ~= false))
-                    or (self.interview_active and not evt.uncertain and word_cnt >= 2)
-                  if can_submit then
-                    local q = (self:state().input or ""):match("^%s*(.-)%s*$")
-                    if q and #q > 0 then
-                      self:_ensure_tts_proc()
-                      self._voice_turn_pending = true
-
-                      -- Interview mode: use shared _wrap_interview_turn (same path as typed replies)
-                      if self.interview_active and self.interview_system_prompt then
-                        if self.tts_speaking then
-                          self:pause_tts()
-                        end
-                        self:stop_voice(true)
-
-                        local interview_prompt = self:_wrap_interview_turn(q)
-                        self:submit(interview_prompt, false, true)
-                        self:state().input = ""
-                        self:state().cursor = 0
-                        self:state().history = { { input = "", cursor = 0 } }
-                        self:state().history_idx = 1
-                        core.redraw = true
-
-                        -- Restart voice for next turn - ONLY after TTS finishes (prevents echo loop)
-                        core.add_thread(function()
-                          local waited = 0
-                          while self.interview_active
-                            and (self.tts_speaking or self:state().status == "running")
-                            and waited < 240 do
-                            coroutine.yield(0.5)
-                            waited = waited + 0.5
+                    local ttab = _voice_target_tab()
+                    ttab.input = evt.text
+                    ttab.cursor = #(ttab.input)
+                    self.voice_speaking = false
+                    core.redraw = true
+                    local word_cnt = 0
+                    for _ in evt.text:gmatch("%S+") do word_cnt = word_cnt + 1 end
+                    local auto_enabled = (not config.ai_sidebar or config.ai_sidebar.voice_auto_submit ~= false)
+                    local can_submit = auto_enabled and (
+                      evt.auto_submit or (self.interview_active and not evt.uncertain and word_cnt >= 2)
+                    )
+                    if can_submit then
+                      local q = (ttab.input or ""):match("^%s*(.-)%s*$")
+                      if q and #q > 0 then
+                        self:_ensure_tts_proc()
+                        -- Interview mode: use shared _wrap_interview_turn (same path as typed replies)
+                        if self.interview_active and self.interview_system_prompt then
+                          if self.tts_speaking then
+                            self:pause_tts()
                           end
-                          -- Grace window so ElevenLabs can finish synthesizing and flip tts_speaking=true
-                          if self.interview_active and config.ai_sidebar and config.ai_sidebar.voice_tts then
-                            local grace = 0
-                            while self.interview_active and not self.tts_speaking and grace < 1.8 do
-                              coroutine.yield(0.2)
-                              grace = grace + 0.2
-                            end
-                            while self.interview_active and self.tts_speaking and waited < 240 do
+                          self:stop_voice(true)
+
+                          local interview_prompt = self:_wrap_interview_turn(q)
+                          self:_submit_on_tab(ttab, interview_prompt, false, nil, true, true)
+                          ttab.input = ""
+                          ttab.cursor = 0
+                          ttab.history = { { input = "", cursor = 0 } }
+                          ttab.history_idx = 1
+                          core.redraw = true
+
+                          -- Restart voice for next turn - ONLY after TTS finishes (epoch-guarded)
+                          self._voice_watcher_gen = (self._voice_watcher_gen or 0) + 1
+                          local wgen = self._voice_watcher_gen
+                          local wtab = ttab
+                          core.add_thread(function()
+                            local waited = 0
+                            while self.interview_active and self._voice_watcher_gen == wgen
+                              and (self.tts_speaking or self._tts_synthesizing or wtab.status == "running")
+                              and waited < 240 do
                               coroutine.yield(0.4)
                               waited = waited + 0.4
                             end
-                          end
-                          if self.interview_active and not self.voice_active then
-                            self:start_voice()
-                          end
-                        end)
-                      else
-                        -- Normal mode
-                        self:stop_voice(true)
-                        self:submit(q)
-                        self:state().input = ""
-                        self:state().cursor = 0
-                        self:state().history = { { input = "", cursor = 0 } }
-                        self:state().history_idx = 1
-                        core.redraw = true
+                            -- Longer grace window (6s) so Edge Neural TTS synthesis has time to begin
+                            if self.interview_active and self._voice_watcher_gen == wgen and config.ai_sidebar and config.ai_sidebar.voice_tts then
+                              local grace = 0
+                              while self.interview_active and self._voice_watcher_gen == wgen
+                                and not self.tts_speaking and not self._tts_synthesizing and grace < 6.0 do
+                                coroutine.yield(0.25)
+                                grace = grace + 0.25
+                              end
+                              while self.interview_active and self._voice_watcher_gen == wgen
+                                and (self.tts_speaking or self._tts_synthesizing) and waited < 240 do
+                                coroutine.yield(0.4)
+                                waited = waited + 0.4
+                              end
+                            end
+                            if self.interview_active and self._voice_watcher_gen == wgen and not self.voice_active then
+                              self:start_voice()
+                            end
+                          end)
+                        else
+                          -- Normal mode
+                          self:stop_voice(true)
+                          self:_submit_on_tab(ttab, q, false, nil, false, true)
+                          ttab.input = ""
+                          ttab.cursor = 0
+                          ttab.history = { { input = "", cursor = 0 } }
+                          ttab.history_idx = 1
+                          core.redraw = true
+                        end
                       end
-                    end
-                  else
-                    -- Keep transcript in input box instead of sending low-confidence speech
-                    self:stop_voice(true)
-                    if evt.uncertain then
-                      core.log("[Voice] Low confidence transcript — review text and press Enter to send.")
+                    elseif self.interview_active and evt.uncertain and auto_enabled then
+                      -- Never permanently kill hands-free Interview Mode on background noise hallucinations
+                      ttab.input = ""
+                      ttab.cursor = 0
+                      core.log("[Voice] Ignored low-confidence noise (%s) — still listening.", tostring(evt.text):sub(1, 32))
+                      core.redraw = true
                     else
-                      core.log("[Voice] Transcript ready — review and press Enter to send.")
+                      -- Keep transcript in input box instead of sending low-confidence speech
+                      self:stop_voice(true)
+                      if evt.uncertain then
+                        core.log("[Voice] Low confidence transcript — review text and press Enter to send.")
+                      else
+                        core.log("[Voice] Transcript ready — review and press Enter to send.")
+                      end
+                      core.redraw = true
                     end
-                    core.redraw = true
-                  end
                   end
                 end
               end
@@ -4699,9 +4833,9 @@ function AGView:_ensure_voice_proc()
         return false
       end
 
-      while self.voice_proc == proc and proc:running() do
-        consume_voice_stdout(proc:read_stdout(4096))
-        local ech = proc:read_stderr(4096)
+      while self.voice_proc == active_proc and active_proc:running() do
+        consume_voice_stdout(active_proc:read_stdout(4096))
+        local ech = active_proc:read_stderr(4096)
         if ech and #ech > 0 then
           stderr_acc = (stderr_acc .. ech):sub(-2048)
         end
@@ -4710,39 +4844,41 @@ function AGView:_ensure_voice_proc()
 
       pcall(function()
         for _ = 1, 8 do
-          local ch = proc:read_stdout(4096)
+          local ch = active_proc:read_stdout(4096)
           if not ch or #ch == 0 then break end
           consume_voice_stdout(ch)
         end
         for _ = 1, 8 do
-          local ech = proc:read_stderr(4096)
+          local ech = active_proc:read_stderr(4096)
           if not ech or #ech == 0 then break end
           stderr_acc = (stderr_acc .. ech):sub(-2048)
         end
       end)
 
-      if self.voice_active and not fatal_reported then
-        local rc = nil
-        pcall(function() rc = proc:returncode() end)
-        local detail = stderr_acc:gsub("[\r\n]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
-        if #detail > 160 then detail = detail:sub(-160) end
-        local suffix = (#detail > 0) and (": " .. detail) or ""
-        if rc and rc ~= 0 then
-          self:_set_voice_error("Voice STT exited (code " .. tostring(rc) .. ")" .. suffix, true)
-        else
-          self:_set_voice_error("Voice STT stopped while listening" .. suffix, true)
+      if self.voice_proc == active_proc then
+        if self.voice_active and not fatal_reported then
+          local rc = nil
+          pcall(function() rc = active_proc:returncode() end)
+          local detail = stderr_acc:gsub("[\r\n]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+          if #detail > 160 then detail = detail:sub(-160) end
+          local suffix = (#detail > 0) and (": " .. detail) or ""
+          if rc and rc ~= 0 then
+            self:_set_voice_error("Voice STT exited (code " .. tostring(rc) .. ")" .. suffix, true)
+          else
+            self:_set_voice_error("Voice STT stopped while listening" .. suffix, true)
+          end
         end
-      end
-
-      if self.voice_proc == proc then
         self.voice_proc = nil
+        if self.voice_active then
+          self.voice_active = false
+          self.voice_speaking = false
+          self.voice_level = 0
+        end
+        self._voice_processing = false
       end
-      if self.voice_active then
-        self.voice_active = false
-        self.voice_speaking = false
-        self.voice_level = 0
+      if self._voice_reader_proc == active_proc then
+        self._voice_reader_proc = nil
       end
-      self._voice_reader_active = false
       core.redraw = true
     end)
   end
@@ -4755,6 +4891,7 @@ function AGView:start_voice()
   self:stop_tts()
   self.voice_error = nil
   self.voice_error_at = nil
+  self._voice_processing = false
 
   local proc = self:_ensure_voice_proc()
   if not proc then return end
@@ -4763,15 +4900,13 @@ function AGView:start_voice()
     and "AUTO_SUBMIT_OFF\n" or "AUTO_SUBMIT_ON\n"
   local cont_cmd = self.interview_active and "CONTINUOUS_ON\n" or "CONTINUOUS_OFF\n"
   local start_cmds = auto_cmd .. cont_cmd .. "LISTEN\n"
-  local ok_w = pcall(function()
-    proc:write(start_cmds)
-  end)
+  local ok_w = _proc_write_ok(proc, start_cmds)
   if not ok_w then
     pcall(function() proc:kill() end)
     if self.voice_proc == proc then self.voice_proc = nil end
     proc = self:_ensure_voice_proc()
     if not proc then return end
-    ok_w = pcall(function() proc:write(start_cmds) end)
+    ok_w = _proc_write_ok(proc, start_cmds)
     if not ok_w then
       self:_set_voice_error("Could not signal voice typing daemon.", true)
       return
@@ -4786,12 +4921,16 @@ function AGView:start_voice()
 end
 
 function AGView:stop_voice(silent)
-  if not self.voice_active then return end
+  if not self.voice_active then
+    self._voice_processing = false
+    return
+  end
   self.voice_active = false
   self.voice_speaking = false
+  self._voice_processing = false
   self.voice_level = 0
   if self.voice_proc and self.voice_proc:running() then
-    local ok_w = pcall(function() self.voice_proc:write("PAUSE\n") end)
+    local ok_w = _proc_write_ok(self.voice_proc, "PAUSE\n")
     if not ok_w then
       pcall(function() self.voice_proc:kill() end)
       self.voice_proc = nil
@@ -5252,6 +5391,8 @@ function AGView:update()
   end
 
   if not self.visible and self._closing_after_slide and self.size.x <= 1 then
+    if self.voice_active then pcall(function() self:stop_voice(true) end) end
+    if self.tts_speaking or self._tts_synthesizing then pcall(function() self:stop_tts() end) end
     local cnode = core.root_view.root_node:get_node_for_view(self)
     self._closing_after_slide = nil
     if cnode then
@@ -5817,7 +5958,7 @@ function AGView:_poll_background_tasks()
               -- Record interviewer answer into transcript for model-switch context
               if self.interview_active and self.interview_responses and #self.interview_responses > 0 then
                 local last = self.interview_responses[#self.interview_responses]
-                if last and not last.a then
+                if last and (not last.a or last.a == "") then
                   last.a = #spoken_txt > 400 and spoken_txt:sub(1, 400) .. "..." or spoken_txt
                 end
               end
@@ -5831,12 +5972,14 @@ function AGView:_poll_background_tasks()
               end
             elseif tab._subtitle_hold then
               tab._subtitle_hold = nil
-              self._subtitle_state = nil
+              tab._subtitle_state = nil
+              if self._subtitle_tab == tab then self._subtitle_tab = nil end
             end
           elseif tab._subtitle_hold then
             -- Task failed or user stopped: release hold immediately so text/error is visible
             tab._subtitle_hold = nil
-            self._subtitle_state = nil
+            tab._subtitle_state = nil
+            if self._subtitle_tab == tab then self._subtitle_tab = nil end
           end
 
           -- Finalize AI Edit Checkpoint / Isolated Worktree Diff & trigger Notification
@@ -6020,11 +6163,12 @@ function AGView:_poll_background_tasks()
       -- Interview subtitle hold: keep AI bubble hidden until audio playback starts
       -- (with a 15s safety timeout if TTS is offline/unreachable so text never disappears).
       if tab._subtitle_hold and tab._subtitle_done_at and not self.tts_speaking
-        and (not self._subtitle_state or not self._subtitle_state.active)
+        and (not tab._subtitle_state or not tab._subtitle_state.active)
         and (system.get_time() - tab._subtitle_done_at > 15) then
         tab._subtitle_hold = nil
         tab._subtitle_done_at = nil
-        self._subtitle_state = nil
+        tab._subtitle_state = nil
+        if self._subtitle_tab == tab then self._subtitle_tab = nil end
         dirty = true
       end
 
@@ -6045,7 +6189,7 @@ function AGView:_poll_background_tasks()
       if dirty and tab.sessions[#tab.sessions] and tab.sessions[#tab.sessions].role == "ai" then
         local last_s = tab.sessions[#tab.sessions]
         if tab._subtitle_hold then
-          if not self._subtitle_state or not self._subtitle_state.active then
+          if not tab._subtitle_state or not tab._subtitle_state.active then
             last_s.text = ""
           end
         else
@@ -6085,7 +6229,7 @@ function AGView:_poll_background_tasks()
         if not tab.stopped_by_user and tab.message_queue and #tab.message_queue > 0 then
           local next_q = table.remove(tab.message_queue, 1)
           tab.autopilot_turns = 0
-          self:_submit_on_tab(tab, next_q.text, false, next_q.attached_items)
+          self:_submit_on_tab(tab, next_q.text, false, next_q.attached_items, next_q.hidden, next_q.voice_turn)
           core.redraw = true
         elseif not tab.stopped_by_user and not (tab._err_buf and (tab._err_buf:find("429") or tab._err_buf:find("quota") or tab._err_buf:find("rate_limit") or tab._err_buf:find("stream_stall") or tab._err_buf:find("No streaming chunk") or tab._err_buf:find("at capacity"))) and not ((tab._ai_buf or ""):find("### ⏱️ Streaming Response Timed Out", 1, true) or (tab._ai_buf or ""):find("### ⏳ ", 1, true)) then
           local full_text = (tab._ai_buf or ""):lower()
@@ -6505,6 +6649,20 @@ local function draw_rect_outline(x, y, w, h, col)
 end
 
 function AGView:reload_tools_and_skills(quiet, on_all_tested)
+  -- Cache by file mtimes so quiet submit-time reloads avoid synchronous JSON parsing on every message
+  if quiet and not on_all_tested and self._tools_skills_mtime_sig then
+    local sk_i = system.get_file_info(USERDIR .. PATHSEP .. "scripts/local_skills.json")
+    local cc_i = system.get_file_info(USERDIR .. PATHSEP .. "scripts/mcp_catalog_cache.json")
+    local mc_i = system.get_file_info(USERDIR .. PATHSEP .. "scripts/mcp_config.json")
+    local sig = table.concat({
+      sk_i and tostring(sk_i.modified) or "0",
+      cc_i and tostring(cc_i.modified) or "0",
+      mc_i and tostring(mc_i.modified) or "0",
+    }, "|")
+    if sig == self._tools_skills_mtime_sig and self.installed_tools_map then
+      return { tools_count = self.installed_tools_count or 0, skills_count = self.installed_skills_count or 0 }
+    end
+  end
   local ok_json, json = pcall(require, "plugins.lsp.json")
   local skills_map, skills_list, skills_count = {}, {}, 0
   local tools_map, tools_count = {}, 0
@@ -6602,6 +6760,16 @@ function AGView:reload_tools_and_skills(quiet, on_all_tested)
   self.installed_skills_count = skills_count
   self.installed_tools_map    = tools_map
   self.installed_tools_count  = tools_count
+  do
+    local sk_i = system.get_file_info(USERDIR .. PATHSEP .. "scripts/local_skills.json")
+    local cc_i = system.get_file_info(USERDIR .. PATHSEP .. "scripts/mcp_catalog_cache.json")
+    local mc_i = system.get_file_info(USERDIR .. PATHSEP .. "scripts/mcp_config.json")
+    self._tools_skills_mtime_sig = table.concat({
+      sk_i and tostring(sk_i.modified) or "0",
+      cc_i and tostring(cc_i.modified) or "0",
+      mc_i and tostring(mc_i.modified) or "0",
+    }, "|")
+  end
 
   if self.active_skill then
     local aid = type(self.active_skill) == "table" and self.active_skill.id or self.active_skill
@@ -6912,7 +7080,8 @@ function AGView:test_tool_health(tool_id, on_done)
   core.add_thread(function()
     local ok_json, json = pcall(require, "plugins.lsp.json")
     local bridge = USERDIR .. PATHSEP .. "scripts/ai_api_bridge.py"
-    local tmp_file = USERDIR .. PATHSEP .. "scripts/.test_tmp.json"
+    local safe_id = tostring(tool_id or "srv"):gsub("[^%w_%-]", "_")
+    local tmp_file = USERDIR .. PATHSEP .. "scripts/.test_tmp_" .. safe_id .. ".json"
     local p = process.start({resolve_python_bin(), bridge, "--test-tool", tool_id, "--out-file", tmp_file})
     if p then
       while p:running() do coroutine.yield(0.1) end
@@ -6921,6 +7090,7 @@ function AGView:test_tool_health(tool_id, on_done)
     local f = io.open(tmp_file, "r")
     if f then
       local raw = f:read("*a"); f:close()
+      os.remove(tmp_file)
       if ok_json then
         local ok, data = pcall(json.decode, raw)
         if ok and type(data) == "table" then res = data end
@@ -7205,10 +7375,17 @@ function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, actio
     or  (24 * SCALE)
   local voice_x = send_x - 4 * SCALE - voice_w
 
+  -- Always-accessible Speaker / TTS Readout Toggle Button (normal mode + interview mode)
+  local tts_on = (config.ai_sidebar and config.ai_sidebar.voice_tts == true)
+  local tts_icon = (tts_on or is_speaking_tts) and "\u{f028}" or "\u{f026}"
+  local tts_icon_w = ifont:get_width(tts_icon)
+  local tts_w = 24 * SCALE
+  local tts_x = voice_x - 4 * SCALE - tts_w
+
   -- Read-Only Toggle (Right aligned)
   local ro_lbl = config.ai_sidebar.read_only and "🔒 RO" or "RO"
   local ro_w = small_font:get_width(ro_lbl) + 16 * SCALE
-  local ro_x = voice_x - 4 * SCALE - ro_w
+  local ro_x = tts_x - 4 * SCALE - ro_w
 
   -- Autopilot Toggle (Right aligned)
   local auto_lbl = config.ai_sidebar.autopilot and "⚡ Auto" or "Auto"
@@ -7250,29 +7427,42 @@ function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, actio
   core.pop_clip_rect()
   self._model_rect = { x = mx, y = my, w = math.min(mw, m_clip_w), h = mh }
 
-  -- Draw Stop Editor Automation Toggle
-  local ed_bg = no_ed and _C_AUTO_STOP_BG or (self.hover_ed_auto_btn and P.bg_btn_hl or _COLOR_CACHE_22)
-  local ed_fg = no_ed and _C_AUTO_STOP_FG or P.fg_muted
-  renderer.draw_rect(ed_x, my, ed_w, mh, ed_bg)
-  draw_rect_outline(ed_x, my, ed_w, mh, no_ed and _C_AUTO_STOP_FG or P.border)
-  draw_text_emoji(small_font, ed_lbl, ed_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), ed_fg)
-  self._ed_auto_rect = { x = ed_x, y = my, w = ed_w, h = mh }
+  -- Draw Stop Editor Automation Toggle (skip if sidebar is too narrow)
+  local min_btn_x = inp_x + c_pad + attach_w + 4 * SCALE
+  if ed_x >= min_btn_x then
+    local ed_bg = no_ed and _C_AUTO_STOP_BG or (self.hover_ed_auto_btn and P.bg_btn_hl or _COLOR_CACHE_22)
+    local ed_fg = no_ed and _C_AUTO_STOP_FG or P.fg_muted
+    renderer.draw_rect(ed_x, my, ed_w, mh, ed_bg)
+    draw_rect_outline(ed_x, my, ed_w, mh, no_ed and _C_AUTO_STOP_FG or P.border)
+    draw_text_emoji(small_font, ed_lbl, ed_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), ed_fg)
+    self._ed_auto_rect = { x = ed_x, y = my, w = ed_w, h = mh }
+  else
+    self._ed_auto_rect = nil
+  end
 
   -- Draw Autopilot
-  local auto_bg = config.ai_sidebar.autopilot and _C_AUTOPILOT_BG or (self.hover_auto_btn and P.bg_btn_hl or _COLOR_CACHE_22)
-  local auto_fg = config.ai_sidebar.autopilot and _C_AUTOPILOT_FG or P.fg_muted
-  renderer.draw_rect(auto_x, my, auto_w, mh, auto_bg)
-  draw_rect_outline(auto_x, my, auto_w, mh, config.ai_sidebar.autopilot and _C_AUTOPILOT_FG or P.border)
-  renderer.draw_text(small_font, auto_lbl, auto_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), auto_fg)
-  self._auto_rect = { x = auto_x, y = my, w = auto_w, h = mh }
+  if auto_x >= min_btn_x then
+    local auto_bg = config.ai_sidebar.autopilot and _C_AUTOPILOT_BG or (self.hover_auto_btn and P.bg_btn_hl or _COLOR_CACHE_22)
+    local auto_fg = config.ai_sidebar.autopilot and _C_AUTOPILOT_FG or P.fg_muted
+    renderer.draw_rect(auto_x, my, auto_w, mh, auto_bg)
+    draw_rect_outline(auto_x, my, auto_w, mh, config.ai_sidebar.autopilot and _C_AUTOPILOT_FG or P.border)
+    renderer.draw_text(small_font, auto_lbl, auto_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), auto_fg)
+    self._auto_rect = { x = auto_x, y = my, w = auto_w, h = mh }
+  else
+    self._auto_rect = nil
+  end
 
   -- Draw Read-Only
-  local ro_bg = config.ai_sidebar.read_only and _C_READONLY_BG or (self.hover_ro_btn and P.bg_btn_hl or _COLOR_CACHE_22)
-  local ro_fg = config.ai_sidebar.read_only and _C_READONLY_FG or P.fg_muted
-  renderer.draw_rect(ro_x, my, ro_w, mh, ro_bg)
-  draw_rect_outline(ro_x, my, ro_w, mh, config.ai_sidebar.read_only and _C_READONLY_FG or P.border)
-  renderer.draw_text(small_font, ro_lbl, ro_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), ro_fg)
-  self._ro_rect = { x = ro_x, y = my, w = ro_w, h = mh }
+  if ro_x >= min_btn_x then
+    local ro_bg = config.ai_sidebar.read_only and _C_READONLY_BG or (self.hover_ro_btn and P.bg_btn_hl or _COLOR_CACHE_22)
+    local ro_fg = config.ai_sidebar.read_only and _C_READONLY_FG or P.fg_muted
+    renderer.draw_rect(ro_x, my, ro_w, mh, ro_bg)
+    draw_rect_outline(ro_x, my, ro_w, mh, config.ai_sidebar.read_only and _C_READONLY_FG or P.border)
+    renderer.draw_text(small_font, ro_lbl, ro_x + 8 * SCALE, my + math.floor((mh - small_font:get_height())/2), ro_fg)
+    self._ro_rect = { x = ro_x, y = my, w = ro_w, h = mh }
+  else
+    self._ro_rect = nil
+  end
 
   -- Draw Unified Voice Mode Button (Listening / Speaking Response / Idle)
   local vy = act_y + math.floor((action_row_h - mh) / 2)
@@ -7306,7 +7496,15 @@ function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, actio
     renderer.draw_text(ifont, v_icon, voice_x + math.floor((voice_w - v_icon_w) / 2), vy + math.floor((mh - ifont:get_height()) / 2), v_fg)
   end
   self._voice_rect = { x = voice_x, y = vy, w = voice_w, h = mh }
-  self._tts_rect = nil
+
+  -- Draw Speaker / TTS Toggle Button
+  local t_bg = (tts_on or is_speaking_tts) and _C_AUTOPILOT_BG or (self.hover_tts_btn and P.bg_btn_hl or _COLOR_CACHE_22)
+  local t_border = (tts_on or is_speaking_tts) and _C_AUTOPILOT_FG or (self.hover_tts_btn and P.fg_accent or P.border)
+  local t_fg = (tts_on or is_speaking_tts) and _C_AUTOPILOT_FG or (self.hover_tts_btn and P.fg_accent or P.fg_muted)
+  renderer.draw_rect(tts_x, vy, tts_w, mh, t_bg)
+  draw_rect_outline(tts_x, vy, tts_w, mh, t_border)
+  renderer.draw_text(ifont, tts_icon, tts_x + math.floor((tts_w - tts_icon_w) / 2), vy + math.floor((mh - ifont:get_height()) / 2), t_fg)
+  self._tts_rect = { x = tts_x, y = vy, w = tts_w, h = mh }
 
   -- Send/Stop Button (Right aligned)
   local send_y = act_y + math.floor((action_row_h - send_h) / 2)
@@ -10511,6 +10709,12 @@ function AGView:on_key_pressed(key, ...)
     end
   end
 
+  if self.show_interview_modal and key == "escape" then
+    self.show_interview_modal = false
+    core.redraw = true
+    return true
+  end
+
   if self.show_team_modal and key == "escape" then
     if self.team_open_dd then
       self.team_open_dd = nil
@@ -11556,6 +11760,7 @@ function AGView:on_mouse_moved(mx, my, ...)
   if ag_point_in(self._auto_rect, mx, my) then self.hover_auto_btn = true; any_hand = true end
   if ag_point_in(self._ro_rect, mx, my) then self.hover_ro_btn = true; any_hand = true end
   if ag_point_in(self._voice_rect, mx, my) then self.hover_voice_btn = true; any_hand = true end
+  if ag_point_in(self._tts_rect, mx, my) then self.hover_tts_btn = true; any_hand = true end
   if ag_point_in(self._model_rect, mx, my) then self.hover_model_btn = true; any_hand = true end
   if ag_point_in(self._tool_hdr_rect, mx, my) then self._tool_hdr_rect_hov = true; any_hand = true end
 
@@ -11596,7 +11801,7 @@ function AGView:on_mouse_moved(mx, my, ...)
                   .. tostring(self.hover_model_btn) .. tostring(self.hover_model_idx)
                   .. tostring(self.hover_copy_idx) .. tostring(self.hover_insert_idx) .. tostring(self.hover_starter_idx) .. tostring(self.hover_hitl) .. tostring(self.hover_gen_img)
                   .. tostring(self.hover_link_url)
-                  .. tostring(self.hover_ed_auto_btn) .. tostring(self.hover_auto_btn) .. tostring(self.hover_ro_btn) .. tostring(self.hover_voice_btn)
+                  .. tostring(self.hover_ed_auto_btn) .. tostring(self.hover_auto_btn) .. tostring(self.hover_ro_btn) .. tostring(self.hover_voice_btn) .. tostring(self.hover_tts_btn)
                   .. tostring(self.hover_queue_run_idx) .. tostring(self.hover_queue_del_idx) .. tostring(self.hover_tool_idx) .. tostring(self._tool_hdr_rect_hov)
                   .. tostring(self.hover_cloud_skill) .. tostring(self.hover_cloud_tools) .. tostring(self.hover_cloud_team)
                   .. tostring(self._usage_links_hover) .. tostring(self._api_hover_btn)
@@ -12834,8 +13039,11 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
                 local pdf_proc = process.start({resolve_python_bin(), pdf_engine, "extract", abs_path, temp_out})
                 if pdf_proc then
                   core.add_thread(function()
-                    coroutine.yield(0.1)
-                    pdf_proc:wait()
+                    local waited = 0
+                    while pdf_proc:running() and waited < 20 do
+                      coroutine.yield(0.1)
+                      waited = waited + 0.1
+                    end
                     local ok, result = pcall(dofile, temp_out)
                     os.remove(temp_out)
                     self._interview_pdf_pending = false
@@ -14134,8 +14342,34 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     return true
   end
   if ag_point_in(self.close_btn_rect, mx, my) then
-    if self:state().process then pcall(function() graceful_kill(self:state().process) end) end
-    if self:state().tmpfile then pcall(os.remove, self:state().tmpfile) end
+    local closing_tab = self:state()
+    if closing_tab and closing_tab.process then pcall(function() graceful_kill(closing_tab.process) end) end
+    if closing_tab and closing_tab.tmpfile then pcall(os.remove, closing_tab.tmpfile) end
+    if self.interview_active and self.interview_tab == closing_tab then
+      self.interview_active = false
+      self.interview_tab = nil
+      self._voice_watcher_gen = (self._voice_watcher_gen or 0) + 1
+      self._voice_processing = false
+      if self.voice_active then self:stop_voice(true) end
+      if self.tts_speaking or self._tts_synthesizing then self:stop_tts() end
+      if self._interview_analyst_procs then
+        for role, proc in pairs(self._interview_analyst_procs) do
+          pcall(function() if proc and proc:running() then proc:terminate() end end)
+          pcall(function() if proc and proc:running() then proc:kill() end end)
+          self._interview_analyst_procs[role] = nil
+        end
+      end
+      self._interview_last_speaker = nil
+      self.interview_questions_asked = 0
+      self.interview_responses = {}
+      self.interview_agent_notes = nil
+      self.interview_start_time = nil
+      self.interview_system_prompt = nil
+      if self._prev_voice_tts ~= nil then
+        config.ai_sidebar.voice_tts = self._prev_voice_tts
+        self._prev_voice_tts = nil
+      end
+    end
     table.remove(self.chats, self.active_idx)
     if self.active_idx > #self.chats then self.active_idx = #self.chats end
     core.redraw = true
@@ -14252,6 +14486,12 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
 
   if ag_point_in(self._voice_rect, mx, my) then
     self:toggle_voice()
+    core.redraw = true
+    return true
+  end
+
+  if ag_point_in(self._tts_rect, mx, my) then
+    self:toggle_voice_tts()
     core.redraw = true
     return true
   end
@@ -15193,6 +15433,7 @@ local keymap = require "core.keymap"
 keymap.add {
   ["ctrl+shift+a"] = "antigravity:toggle",
   ["alt+v"]        = "aether:toggle-voice-typing",
+  ["alt+shift+v"]  = "antigravity:toggle-voice-tts",
   ["return"]       = "antigravity:return",
   ["enter"]        = "antigravity:return",
   ["shift+return"] = "antigravity:newline",
@@ -17048,12 +17289,14 @@ function AGView:_start_interview()
   self._interview_notes_injected = {}
   self:_spawn_interview_analysts()
 
-  -- Auto-enable TTS (with error handling)
-  if not config.ai_sidebar.voice_tts then
-    config.ai_sidebar.voice_tts = true
+  -- Save user's normal-mode TTS preference and enable TTS for Interview Mode only
+  if self._prev_voice_tts == nil then
+    self._prev_voice_tts = (config.ai_sidebar.voice_tts == true)
   end
+  config.ai_sidebar.voice_tts = true
 
-  -- Clear current chat and start fresh interview
+  -- Clear current chat and pin active interview tab (switching tabs won't break watchers)
+  self.interview_tab = self:state()
   self:state().sessions = {}
   self:state().has_session = true
 
@@ -17071,6 +17314,7 @@ function AGView:_start_interview()
   -- Pre-warm voice daemon in paused state (CONTINUOUS_ON is sent on start_voice),
   -- then submit the greeting first so the mic doesn't capture the AI's own TTS.
   pcall(function() self:_ensure_voice_proc() end)
+  pcall(function() self:_ensure_tts_proc() end)
 
   -- Inject system prompt and start first question (hidden from chat)
   local first_prompt = self.interview_system_prompt .. "\n\nStart the interview naturally. Greet the candidate briefly, then ask your first question based on their resume and the job description. Remember: NO 'Question 1' or formal numbering - just talk like a real interviewer."
@@ -17078,27 +17322,32 @@ function AGView:_start_interview()
   -- Submit with hidden flag to not show system prompt in chat
   self:submit(first_prompt, false, true)
 
-  -- Auto-start mic only after the opening greeting finishes generating & speaking
+  -- Auto-start mic only after the opening greeting finishes generating & speaking (epoch-guarded)
+  self._voice_watcher_gen = (self._voice_watcher_gen or 0) + 1
+  local wgen = self._voice_watcher_gen
+  local iv_tab = self.interview_tab
   core.add_thread(function()
     local waited = 0
-    while self.interview_active
-      and (self.tts_speaking or self:state().status == "running")
+    while self.interview_active and self._voice_watcher_gen == wgen
+      and (self.tts_speaking or self._tts_synthesizing or iv_tab.status == "running")
       and waited < 120 do
       coroutine.yield(0.4)
       waited = waited + 0.4
     end
-    if self.interview_active and config.ai_sidebar and config.ai_sidebar.voice_tts then
+    if self.interview_active and self._voice_watcher_gen == wgen and config.ai_sidebar and config.ai_sidebar.voice_tts then
       local grace = 0
-      while self.interview_active and not self.tts_speaking and grace < 1.8 do
-        coroutine.yield(0.2)
-        grace = grace + 0.2
+      while self.interview_active and self._voice_watcher_gen == wgen
+        and not self.tts_speaking and not self._tts_synthesizing and grace < 6.0 do
+        coroutine.yield(0.25)
+        grace = grace + 0.25
       end
-      while self.interview_active and self.tts_speaking and waited < 180 do
+      while self.interview_active and self._voice_watcher_gen == wgen
+        and (self.tts_speaking or self._tts_synthesizing) and waited < 180 do
         coroutine.yield(0.4)
         waited = waited + 0.4
       end
     end
-    if self.interview_active and not self.voice_active then
+    if self.interview_active and self._voice_watcher_gen == wgen and not self.voice_active and not (iv_tab and iv_tab.stopped_by_user) then
       local ok_voice, err = pcall(function() self:start_voice() end)
       if not ok_voice then
         self:_add_session("ai", "⚠️ Voice mode unavailable. Interview will proceed in text-only mode.\nError: " .. tostring(err))
@@ -17115,7 +17364,16 @@ function AGView:_end_interview()
     return
   end
 
+  local prev_iv_tab = self.interview_tab
   self.interview_active = false
+  self._voice_watcher_gen = (self._voice_watcher_gen or 0) + 1
+  self._voice_processing = false
+  self.interview_tab = nil
+  -- Restore user's normal-mode TTS preference before generating the written summary report
+  if self._prev_voice_tts ~= nil then
+    config.ai_sidebar.voice_tts = self._prev_voice_tts
+    self._prev_voice_tts = nil
+  end
   -- Terminate any still-running background analyst subprocesses immediately
   if self._interview_analyst_procs then
     for role, proc in pairs(self._interview_analyst_procs) do
@@ -17128,16 +17386,14 @@ function AGView:_end_interview()
   local elapsed = system.get_time() - (self.interview_start_time or system.get_time())
   local elapsed_min = math.floor(elapsed / 60)
 
-  -- Stop voice mode (with error handling)
+  -- Stop voice mode & TTS (releases any subtitle hold cleanly)
   if self.voice_active then
     if self.voice_proc and self.voice_proc:running() then
-      pcall(function() self.voice_proc:write("CONTINUOUS_OFF\n") end)
+      _proc_write_ok(self.voice_proc, "CONTINUOUS_OFF\n")
     end
     pcall(function() self:stop_voice() end)
   end
-  if self.tts_speaking then
-    pcall(function() self:stop_tts() end)
-  end
+  pcall(function() self:stop_tts() end)
 
   -- Generate summary (with error handling) - only the Review Synthesizer writes the report
   local summary_prompt = string.format(
@@ -17159,7 +17415,13 @@ function AGView:_end_interview()
     summary_prompt = summary_prompt .. "\n\nPANEL ANALYST NOTES (background reviewers' findings - factor into your assessment):" .. notes_ctx
   end
 
-  local ok_submit, err_submit = pcall(function() self:submit(summary_prompt, false) end)
+  local ok_submit, err_submit = pcall(function()
+    if prev_iv_tab then
+      self:_submit_on_tab(prev_iv_tab, summary_prompt, false)
+    else
+      self:submit(summary_prompt, false)
+    end
+  end)
   if not ok_submit then
     self:_add_session("ai", "⚠️ Failed to generate interview summary: " .. tostring(err_submit))
   end
@@ -17195,11 +17457,12 @@ function AGView:_build_interview_system_prompt()
     if self.interview_config.resume_file:lower():match("%.pdf$") then
       resume_content = "[PDF resume file: " .. self.interview_config.resume_file .. " (text not extracted)]"
     else
-      -- Plain text file
+      -- Plain text file (capped at 8 KB to keep prompt/UI-thread reads bounded)
       local f = io.open(self.interview_config.resume_file, "r")
       if f then
-        resume_content = f:read("*a")
+        resume_content = f:read(8192) or ""
         f:close()
+        if #resume_content > 3000 then resume_content = resume_content:sub(1, 3000) .. "\n...[truncated]" end
       else
         resume_content = "[Failed to read resume file]"
       end

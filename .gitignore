@@ -36,4 +36,6 @@ temp_*
 
 # AI Data
 scripts/ai_api_keys.json
+scripts/.ai_daemon_state.json
+scripts/.ai_daemon_spawn.lock
 scripts/ai_threads.db

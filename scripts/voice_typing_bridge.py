@@ -199,10 +199,23 @@ class VoiceEngine:
         self._httpx_unavailable = False
         self.gemini_client = None
         self.local_model = None
+        self._silero_sess = None
+        self._silero_state = None
+        self._silero_ctx = None
+        self._silero_rem = None
+        self._silero_sr = None
+        self._silero_failed = False
+        self._vad_engine = "rms"
+        self._np = None
         self._init_error = None
         self._last_err_emit = 0.0
         self._speech_seq = 0
+        self._pause_gen = 0
+        self._reset_pending = False
+        self._cf_retry_at = 0.0
         self._interim_inflight = threading.Event()
+        self._final_inflight = threading.Event()
+        self._pending_final = None
         self._client_ready_evt = threading.Event()
         self.continuous_mode = False
         # Cloud APIs may be rate-limited, but local Whisper benefits from
@@ -235,18 +248,19 @@ class VoiceEngine:
         return "stt", False, f"{self.active_backend.capitalize()} transcription error: {msg[:180]}"
 
     def _init_clients_fast_check(self):
-        if self.active_backend == "cloudflare":
-            if not (self._cf_account_id and self._cf_token):
+        if self.active_backend in ("cloudflare", "groq"):
+            if self.active_backend == "cloudflare" and not (self._cf_account_id and self._cf_token):
                 self._init_error = ("missing_key", "Cloudflare Workers AI credentials missing/invalid. Set 'ACCOUNT_ID|API_TOKEN' under Cloudflare (STT) in /api.")
                 self._client_ready_evt.set()
                 return
-            threading.Thread(target=self._warm_http_client, daemon=True).start()
-        elif self.active_backend == "groq":
-            if not self.keys.get("groq"):
+            if self.active_backend == "groq" and not self.keys.get("groq"):
                 self._init_error = ("missing_key", "Groq API key not configured for Voice STT. Set it in /api.")
                 self._client_ready_evt.set()
                 return
-            threading.Thread(target=self._warm_http_client, daemon=True).start()
+            # Defer numpy/onnxruntime/httpx warm thread until AFTER PortAudio initializes
+            # inside run() (concurrent Windows native DLL imports deadlock!).
+            self._defer_warm_http = True
+            return
         elif self.active_backend == "gemini":
             if not self.keys.get("gemini"):
                 self._init_error = ("missing_key", "Gemini API key not configured for Voice STT. Set it in /api.")
@@ -265,15 +279,100 @@ class VoiceEngine:
             self._client_ready_evt.set()
 
     def _warm_http_client(self):
+        # Pre-warm numpy, httpx, and bundled Silero VAD off the audio loop so the
+        # first utterance never stalls 10+ seconds on cold DLL/module loads.
+        try:
+            import numpy as np
+            self._np = np
+        except Exception:
+            self._np = None
+        self._load_silero_vad()
         try:
             import httpx
-            self._http_client = httpx.Client(timeout=15.0)
+            self._http_client = httpx.Client(timeout=20.0)
         except ImportError:
             self._httpx_unavailable = True
         except Exception:
             self._httpx_unavailable = True
         finally:
             self._client_ready_evt.set()
+
+    def _load_silero_vad(self):
+        if self._silero_sess is not None or self._silero_failed:
+            return
+        model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "silero_vad_16k_op15.onnx")
+        if not os.path.exists(model_path) or self._np is None:
+            self._silero_failed = True
+            return
+        try:
+            import onnxruntime as ort
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 1
+            so.inter_op_num_threads = 1
+            sess = ort.InferenceSession(model_path, sess_options=so, providers=["CPUExecutionProvider"])
+            st = self._np.zeros((2, 1, 128), dtype=self._np.float32)
+            ctx = self._np.zeros(64, dtype=self._np.float32)
+            rem = self._np.zeros(0, dtype=self._np.float32)
+            sr = self._np.array(self.sample_rate, dtype=self._np.int64)
+            # Assign session LAST so audio thread never sees a half-initialized Silero state
+            self._silero_state = st
+            self._silero_ctx = ctx
+            self._silero_rem = rem
+            self._silero_sr = sr
+            self._silero_sess = sess
+            self._vad_engine = "silero"
+            log_diagnostic("silero_vad_ready", model=os.path.basename(model_path))
+        except Exception as exc:
+            self._silero_failed = True
+            self._vad_engine = "rms"
+            log_diagnostic("silero_vad_unavailable", error=str(exc)[:180])
+
+    def _reset_silero_state(self):
+        if self._silero_sess is not None and self._np is not None:
+            self._silero_state = self._np.zeros((2, 1, 128), dtype=self._np.float32)
+            self._silero_ctx = self._np.zeros(64, dtype=self._np.float32)
+            self._silero_rem = self._np.zeros(0, dtype=self._np.float32)
+
+    def _silero_speech_prob(self, pcm16_bytes: bytes) -> Optional[float]:
+        """Returns peak Silero v5 speech probability (0..1) over an 80ms 16kHz PCM16 chunk.
+        Carries over trailing samples so zero frames are dropped between chunks."""
+        sess = self._silero_sess
+        np = self._np
+        if sess is None or np is None or not pcm16_bytes:
+            return None
+        try:
+            arr = np.frombuffer(pcm16_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            rem = self._silero_rem
+            if rem is not None and rem.size > 0:
+                arr = np.concatenate([rem, arr])
+            win = 512
+            if arr.size < win:
+                self._silero_rem = arr
+                return None
+            if self._silero_ctx is None or self._silero_ctx.shape[0] != 64:
+                self._silero_ctx = np.zeros(64, dtype=np.float32)
+            max_p = 0.0
+            off = 0
+            while off + win <= arr.size:
+                chunk_f = arr[off:off + win]
+                inp = np.concatenate([self._silero_ctx, chunk_f]).reshape(1, win + 64)
+                out, new_state = sess.run(
+                    None,
+                    {"input": inp, "state": self._silero_state, "sr": self._silero_sr},
+                )
+                self._silero_state = new_state
+                self._silero_ctx = chunk_f[-64:]
+                p = float(out[0][0])
+                if p > max_p:
+                    max_p = p
+                off += win
+            self._silero_rem = arr[off:]
+            return max_p
+        except Exception:
+            self._silero_failed = True
+            self._silero_sess = None
+            self._vad_engine = "rms"
+            return None
 
     def _warm_gemini_client(self):
         try:
@@ -311,11 +410,16 @@ class VoiceEngine:
             code, msg = self._init_error
             log_event("error", code=code, message=msg, fatal=True)
             return
+        self._pause_gen += 1
+        self._reset_pending = True
+        self._drain_audio_queue()
         self.listening_active = True
         self.listen_evt.set()
 
     def pause_listening(self):
+        self._pause_gen += 1
         self.listening_active = False
+        self._reset_pending = True
         if self.daemon:
             self.listen_evt.clear()
         else:
@@ -323,6 +427,7 @@ class VoiceEngine:
             self.listen_evt.set()
 
     def shutdown(self):
+        self._pause_gen += 1
         self.listening_active = False
         self.running = False
         self.listen_evt.set()
@@ -330,7 +435,10 @@ class VoiceEngine:
     def _normalize_audio(self, audio_bytes: bytes) -> bytes:
         """Removes DC offset and applies SNR-safe gain without blasting quiet background noise."""
         try:
-            import numpy as np
+            np = self._np
+            if np is None:
+                import numpy as np
+                self._np = np
             samples = np.frombuffer(audio_bytes, dtype=np.int16)
             if len(samples) == 0:
                 return audio_bytes
@@ -348,7 +456,7 @@ class VoiceEngine:
             pass
         return audio_bytes
 
-    def _parse_whisper_verbose(self, data: Any, duration_sec: float) -> Tuple[str, bool]:
+    def _parse_whisper_verbose(self, data: Any, duration_sec: float, voiced_sec: Optional[float] = None) -> Tuple[str, bool]:
         """Filters Whisper verbose_json output using segment no_speech_prob / logprob / compression."""
         if not isinstance(data, dict):
             txt = str(data or "").strip()
@@ -408,15 +516,23 @@ class VoiceEngine:
         if norm_cmp in HALLUCINATION_PHRASES:
             return "", True
         # Only reject short conversational phrases when BOTH tiny AND low-confidence -
-        # answers like "yes"/"no"/"okay" are legitimate in interviews/dictation.
-        if norm_cmp in NOISE_PHRASES and duration_sec < 1.0 and uncertain:
+        # use voiced speech duration (excludes silence gaps) so fan noise hallucinations
+        # like "Thank you." over 4s of silence are caught accurately.
+        eff_dur = voiced_sec if (voiced_sec is not None and voiced_sec > 0) else duration_sec
+        if norm_cmp in NOISE_PHRASES and eff_dur < 1.5 and (uncertain or duration_sec > eff_dur * 2.0):
             return "", True
         if len(cleaned) < 2:
             return "", True
         return cleaned, uncertain
 
+    def _ensure_warm_http_started(self):
+        if getattr(self, "_defer_warm_http", False):
+            self._defer_warm_http = False
+            threading.Thread(target=self._warm_http_client, daemon=True).start()
+
     def _post_cloudflare_whisper(self, wav_bytes: bytes) -> dict:
-        self._client_ready_evt.wait(timeout=3.0)
+        self._ensure_warm_http_started()
+        self._client_ready_evt.wait(timeout=5.0)
         started = time.monotonic()
         log_diagnostic("transcription_request", backend="cloudflare", bytes=len(wav_bytes))
         url = f"https://api.cloudflare.com/client/v4/accounts/{self._cf_account_id}/ai/run/@cf/openai/whisper-large-v3-turbo"
@@ -457,7 +573,8 @@ class VoiceEngine:
         return res if isinstance(res, dict) else {"text": str(res or "")}
 
     def _post_groq_whisper(self, wav_bytes: bytes) -> dict:
-        self._client_ready_evt.wait(timeout=3.0)
+        self._ensure_warm_http_started()
+        self._client_ready_evt.wait(timeout=5.0)
         started = time.monotonic()
         log_diagnostic("transcription_request", backend="groq", bytes=len(wav_bytes))
         url = "https://api.groq.com/openai/v1/audio/transcriptions"
@@ -497,13 +614,23 @@ class VoiceEngine:
             log_diagnostic("transcription_response", backend="groq", transport="urllib", status=he.code, elapsed_ms=round((time.monotonic() - started) * 1000))
             raise RuntimeError(f"HTTP {he.code}: {err_body[:180]}")
 
-    def transcribe_audio_chunk(self, audio_bytes: bytes, is_interim: bool = False) -> Tuple[str, bool]:
+    def transcribe_audio_chunk(self, audio_bytes: bytes, is_interim: bool = False, voiced_sec: Optional[float] = None) -> Tuple[str, bool]:
         """Transcribes PCM 16-bit audio bytes and returns (text, uncertain)."""
         if not audio_bytes or len(audio_bytes) < 6400:  # Less than 0.2s
             return "", True
 
         duration_sec = len(audio_bytes) / float(self.sample_rate * 2)
         proc_bytes = self._normalize_audio(audio_bytes)
+
+        # Allow automatic recovery back to Cloudflare after temporary cooldown
+        if (
+            self.active_backend == "groq"
+            and self.backend_choice == "auto"
+            and self._cf_account_id and self._cf_token
+            and self._cf_retry_at > 0 and time.time() >= self._cf_retry_at
+        ):
+            self._cf_retry_at = 0.0
+            self.active_backend = "cloudflare"
 
         # Backend 0: Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo, ~3.5 hrs/day free, 720 RPM)
         if self.active_backend == "cloudflare":
@@ -515,24 +642,26 @@ class VoiceEngine:
                     wf.setframerate(self.sample_rate)
                     wf.writeframes(proc_bytes)
                 data = self._post_cloudflare_whisper(wav_buffer.getvalue())
-                return self._parse_whisper_verbose(data, duration_sec)
+                return self._parse_whisper_verbose(data, duration_sec, voiced_sec=voiced_sec)
             except Exception as e:
                 log_diagnostic("transcription_error", backend="cloudflare", error_type=type(e).__name__, message=str(e)[:240])
                 code, fatal, msg = self._classify_stt_error(e)
                 now = time.time()
-                if fatal or not is_interim or (now - self._last_err_emit >= 4.0):
-                    self._last_err_emit = now
-                    log_event("error", code=code, message=msg, fatal=fatal)
-                # Auto-fallback: Cloudflare daily quota/network/auth failure -> Groq
-                if self.keys.get("groq"):
+                has_groq = bool(self.keys.get("groq"))
+                if has_groq:
+                    # Seamless fallback to Groq without spamming a scary error banner; retry CF in 5 min
                     self.active_backend = "groq"
+                    self._cf_retry_at = 0.0 if fatal else (now + 300.0)
                     self._init_error = None
-                    log_event("status", state="stt_fallback", backend="groq")
-                elif fatal:
-                    self.shutdown()
-                    return "", True
+                    log_event("status", state="stt_fallback", backend="groq", reason=code)
                 else:
-                    log_event("status", state="listening")
+                    if fatal or not is_interim or (now - self._last_err_emit >= 4.0):
+                        self._last_err_emit = now
+                        log_event("error", code=code, message=msg, fatal=bool(fatal))
+                    if fatal:
+                        self.shutdown()
+                    else:
+                        log_event("status", state="listening")
                     return "", True
                 if self.active_backend != "groq":
                     return "", True
@@ -547,7 +676,7 @@ class VoiceEngine:
                     wf.setframerate(self.sample_rate)
                     wf.writeframes(proc_bytes)
                 data = self._post_groq_whisper(wav_buffer.getvalue())
-                return self._parse_whisper_verbose(data, duration_sec)
+                return self._parse_whisper_verbose(data, duration_sec, voiced_sec=voiced_sec)
             except Exception as e:
                 log_diagnostic("transcription_error", backend=self.active_backend, error_type=type(e).__name__, message=str(e)[:240])
                 code, fatal, msg = self._classify_stt_error(e)
@@ -724,6 +853,13 @@ class VoiceEngine:
             log_event("error", code="audio", message=f"No microphone input device available: {e}", fatal=True)
             return
 
+        # PortAudio MUST NEVER share concurrent DLL imports with numpy/onnxruntime/httpx
+        # on Windows (deadlocks or freezes Pa_StartStream for 15+ seconds).
+        # Warm everything sequentially on the main thread right BEFORE opening the stream.
+        if getattr(self, "_defer_warm_http", False):
+            self._defer_warm_http = False
+            self._warm_http_client()
+
         # Keep microphone capture independent from Whisper model loading.
         # The model is loaded on the first completed utterance, preventing
         # native DLL initialization from starving the PortAudio callback.
@@ -819,14 +955,27 @@ class VoiceEngine:
                     # Reset VAD state so a mid-speech pause doesn't leak stale
                     # buffer/pre-roll audio into the next utterance.
                     if not self.listening_active:
-                        if speaking:
+                        if speaking or self._reset_pending:
                             speaking = False
                             speech_buffer = bytearray()
+                            consecutive_sound_frames = 0
                             voiced_frames = 0
                             silence_start = None
                             self._speech_seq += 1
+                            self._reset_silero_state()
+                            self._reset_pending = False
                         pre_roll_buffer.clear()
                         continue
+
+                    if self._reset_pending:
+                        self._reset_pending = False
+                        speaking = False
+                        speech_buffer = bytearray()
+                        pre_roll_buffer.clear()
+                        consecutive_sound_frames = 0
+                        voiced_frames = 0
+                        silence_start = None
+                        self._reset_silero_state()
 
                     if capture_rate != self.sample_rate:
                         chunk = _resample_pcm16_mono(chunk, capture_rate, self.sample_rate)
@@ -858,9 +1007,15 @@ class VoiceEngine:
                         if self.user_threshold is None:
                             active_threshold = max(140.0, min(700.0, noise_floor + max(70.0, noise_floor * 0.35)))
 
-                    # Hysteresis: enter speech above active_threshold, sustain slightly lower to preserve soft endings
-                    trigger_lvl = active_threshold if not speaking else (active_threshold * 0.80)
-                    is_sound = (rms > trigger_lvl)
+                    # Primary neural Silero VAD (immune to steady room fan/desk noise);
+                    # falls back cleanly to RMS hysteresis if ONNX is unavailable.
+                    speech_prob = self._silero_speech_prob(chunk) if self.user_threshold is None else None
+                    if speech_prob is not None:
+                        prob_thr = 0.45 if not speaking else 0.28
+                        is_sound = (speech_prob >= prob_thr) and (rms >= 90.0)
+                    else:
+                        trigger_lvl = active_threshold if not speaking else (active_threshold * 0.80)
+                        is_sound = (rms > trigger_lvl)
 
                     if is_sound:
                         consecutive_sound_frames += 1
@@ -945,19 +1100,45 @@ class VoiceEngine:
                                     speech_buffer = bytearray()
                                     pre_roll_buffer.clear()
 
-                                    log_diagnostic("vad_final", voiced_frames=v_count, bytes=len(final_bytes), duration_sec=round(len(final_bytes) / float(self.sample_rate * 2), 2), threshold=round(active_threshold, 1))
-                                    final_text, uncertain = self.transcribe_audio_chunk(final_bytes, is_interim=False)
-                                    log_diagnostic("transcription_result", has_text=bool(final_text and final_text.strip()), uncertain=uncertain, text_length=len(final_text or ""))
-                                    if final_text and len(final_text.strip()) >= 2:
-                                        allow_submit = bool(self.auto_submit and not uncertain and v_count >= 3)
-                                        log_event(
-                                            "final",
-                                            text=final_text,
-                                            auto_submit=allow_submit,
-                                            uncertain=(not allow_submit and self.auto_submit),
-                                        )
+                                    voiced_sec = round(v_count * chunk_duration, 2)
+                                    log_diagnostic("vad_final", vad=self._vad_engine, voiced_frames=v_count, voiced_sec=voiced_sec, bytes=len(final_bytes), duration_sec=round(len(final_bytes) / float(self.sample_rate * 2), 2), threshold=round(active_threshold, 1))
+                                    self._reset_silero_state()
+
+                                    # Run cloud/local transcription off the audio loop so queue draining,
+                                    # level events, and PAUSE/QUIT stay instantaneously responsive.
+                                    # Queue at most 1 follow-up utterance instead of silently dropping it.
+                                    job = (final_bytes, v_count, voiced_sec, bool(self.auto_submit), self._pause_gen)
+                                    if not self._final_inflight.is_set():
+                                        self._final_inflight.set()
+
+                                        def _run_final_loop(first_job):
+                                            cur = first_job
+                                            try:
+                                                while cur is not None:
+                                                    fb, vc, vs, auto_sub_flag, pgen = cur
+                                                    cur = None
+                                                    final_text, uncertain = self.transcribe_audio_chunk(fb, is_interim=False, voiced_sec=vs)
+                                                    log_diagnostic("transcription_result", has_text=bool(final_text and final_text.strip()), uncertain=uncertain, text_length=len(final_text or ""))
+                                                    if final_text and len(final_text.strip()) >= 2:
+                                                        allow_submit = bool(auto_sub_flag and not uncertain and vc >= 3)
+                                                        log_event(
+                                                            "final",
+                                                            text=final_text,
+                                                            auto_submit=allow_submit,
+                                                            uncertain=(not allow_submit and auto_sub_flag),
+                                                            voiced_sec=vs,
+                                                        )
+                                                    elif self.listening_active and self._pause_gen == pgen:
+                                                        log_event("status", state="listening")
+                                                    if self._pending_final is not None:
+                                                        cur = self._pending_final
+                                                        self._pending_final = None
+                                            finally:
+                                                self._final_inflight.clear()
+
+                                        threading.Thread(target=_run_final_loop, args=(job,), daemon=True).start()
                                     else:
-                                        log_event("status", state="listening")
+                                        self._pending_final = job
 
             log_event("status", state="paused" if self.daemon else "stopped")
 
@@ -1054,6 +1235,17 @@ def main():
         except Exception as e:
             print(f"Mic test failed: {e}")
         return
+
+    # Pre-warm audio & ML modules on the main thread BEFORE starting stdin_watchdog
+    # so Windows pipe ReadFile + concurrent native DLL loads never stall/deadlock startup.
+    if getattr(engine, "_defer_warm_http", False):
+        try:
+            import sounddevice as _sd  # noqa: F401
+            _sd.query_devices(kind="input")
+        except Exception:
+            pass
+        engine._defer_warm_http = False
+        engine._warm_http_client()
 
     w_thread = threading.Thread(target=stdin_watchdog, args=(engine,), daemon=True)
     w_thread.start()

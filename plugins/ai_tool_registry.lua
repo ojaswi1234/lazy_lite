@@ -231,7 +231,8 @@ M.REGISTRY = {
       }
     end,
     build_run_argv = function(cfg)
-      local bridge = USERDIR .. "/scripts/ai_api_bridge.py"
+      local client = USERDIR .. "/scripts/ai_bridge_client.py"
+      local bridge = system.get_file_info(client) and client or (USERDIR .. "/scripts/ai_api_bridge.py")
       local py_bin = (cfg.bin and cfg.bin:lower():find("python")) and cfg.bin or "python"
       local a = { py_bin, bridge, "--chat" }
       -- Extract provider from model string (e.g. "gemini/gemini-2.5-pro")
@@ -303,13 +304,14 @@ M.REGISTRY = {
         else
           a[#a+1] = "--prompt"; a[#a+1] = cfg.prompt
         end
-      else
+      elseif cfg.prompt then
         a[#a+1] = "--prompt"; a[#a+1] = cfg.prompt
       end
       return a
     end,
     build_models_argv = function(bin, extra)
-      local bridge = USERDIR .. "/scripts/ai_api_bridge.py"
+      local client = USERDIR .. "/scripts/ai_bridge_client.py"
+      local bridge = system.get_file_info(client) and client or (USERDIR .. "/scripts/ai_api_bridge.py")
       local py_bin = (bin and bin:lower():find("python")) and bin or "python"
       -- extra can be passed from UI if we select a specific provider
       local provider = (extra and extra.provider) or "all" 

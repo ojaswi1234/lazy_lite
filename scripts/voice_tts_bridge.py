@@ -107,12 +107,15 @@ CURATED_VOICES = [
 # as well as legacy voice IDs for backward compatibility with saved configs/teams).
 DEFAULT_EDGE_VOICE = "en-US-AvaMultilingualNeural"
 EDGE_VOICE_MAP = {
-    "EXAVITQu4vr4xnSDxMaL": "en-US-AvaMultilingualNeural",
-    "21m00Tcm4TlvDq8ikWAM": "en-US-EmmaMultilingualNeural",
-    "9BWtsMINqrJLrRacOk9x": "en-US-AriaNeural",
-    "XB0fDUnXU5powFXDhCwa": "en-IN-NeerjaExpressiveNeural",
-    "JBFqnCBsd6RMkjVDRZzb": "en-US-AndrewMultilingualNeural",
-    "pNInz6obpgDQGcFmaJgB": "en-US-BrianMultilingualNeural",
+    "EXAVITQu4vr4xnSDxMaL": "en-US-AvaMultilingualNeural",     # Sarah / HR
+    "21m00Tcm4TlvDq8ikWAM": "en-US-EmmaMultilingualNeural",    # Rachel
+    "9BWtsMINqrJLrRacOk9x": "en-US-AriaNeural",                # Aria
+    "XB0fDUnXU5powFXDhCwa": "en-IN-NeerjaExpressiveNeural",    # Charlotte / Neerja
+    "JBFqnCBsd6RMkjVDRZzb": "en-US-AndrewMultilingualNeural",  # George / Technical
+    "pNInz6obpgDQGcFmaJgB": "en-US-BrianMultilingualNeural",   # Adam / Systems
+    # Legacy Interview Mode role IDs (distinct natural voices per persona)
+    "L8fc0nX2ixLV6SQXn5la": "en-US-AndrewMultilingualNeural",  # Technical Evaluator (warm male)
+    "AZnzlk1XvdvUeBnXmlld": "en-US-EmmaMultilingualNeural",    # Behavioral Assessor (calm female)
 }
 
 
@@ -146,12 +149,17 @@ def _prepare_edge_text(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+_EMIT_LOCK = threading.Lock()
+
+
 def emit(event: str, **kwargs):
     payload = {"event": event}
     payload.update(kwargs)
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
     try:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        with _EMIT_LOCK:
+            sys.stdout.write(line)
+            sys.stdout.flush()
     except Exception:
         pass
 
@@ -396,23 +404,32 @@ class AudioPlayer:
                     except Exception:
                         pass
                 mci_paused = False
+                not_ready_since = None
                 while not interrupt_evt.is_set():
                     st_buf = ctypes.create_unicode_buffer(64)
                     rc_st = self.winmm.mciSendStringW(
                         f"status {alias} mode", st_buf, 63, 0
                     )
                     mode = st_buf.value.strip().lower() if rc_st == 0 else "stopped"
+                    if mode == "not ready":
+                        if not_ready_since is None:
+                            not_ready_since = time.monotonic()
+                        if time.monotonic() - not_ready_since < 0.6:
+                            time.sleep(0.04)
+                            continue
+                        break
+                    not_ready_since = None
                     if mode not in ("playing", "seeking", "paused"):
                         break
                     # Honor pause/resume requests (candidate speaking during TTS)
                     if pause_check is not None:
                         want_pause = bool(pause_check())
                         if want_pause and not mci_paused:
-                            self.winmm.mciSendStringW(f"pause {alias}", buf, 255, 0)
-                            mci_paused = True
+                            if self.winmm.mciSendStringW(f"pause {alias}", buf, 255, 0) == 0:
+                                mci_paused = True
                         elif not want_pause and mci_paused:
-                            self.winmm.mciSendStringW(f"resume {alias}", buf, 255, 0)
-                            mci_paused = False
+                            if self.winmm.mciSendStringW(f"resume {alias}", buf, 255, 0) == 0:
+                                mci_paused = False
                     time.sleep(0.04)
             finally:
                 try:
@@ -517,9 +534,10 @@ class ElevenLabsTTSWorker:
             txt = raw.decode("utf-8", errors="replace") if raw else str(he)
             return he.code, b"", txt, dict(he.headers or {})
 
-    def _synthesize_edge_tts(self, text: str, voice_id: str, speed: float = 1.0, reason: str = "") -> Optional[str]:
+    def _synthesize_edge_tts(self, text: str, voice_id: str, speed: float = 1.0, reason: str = "", cancel_evt: Optional[threading.Event] = None) -> Optional[str]:
         """Primary free natural Microsoft Edge Neural TTS engine (no API key or local model needed)."""
-        if self.interrupt_evt.is_set():
+        ev = cancel_evt if cancel_evt is not None else self.interrupt_evt
+        if ev.is_set():
             return None
         plain = _prepare_edge_text(text)
         if not plain:
@@ -537,17 +555,24 @@ class ElevenLabsTTSWorker:
             last_exc = None
             for v_idx, v_name in enumerate(voices_to_try):
                 for attempt in range(2):
-                    if self.interrupt_evt.is_set():
+                    if ev.is_set():
                         return None
                     fd, path = tempfile.mkstemp(suffix=".mp3", dir=self._tmp_dir)
                     os.close(fd)
                     try:
                         async def _save(target_voice=v_name, target_path=path):
-                            comm = edge_tts.Communicate(plain, target_voice, rate=rate_str)
+                            comm = edge_tts.Communicate(
+                                plain,
+                                target_voice,
+                                rate=rate_str,
+                                connect_timeout=8,
+                                receive_timeout=18,
+                                max_retries=1,
+                            )
                             await comm.save(target_path)
 
                         asyncio.run(_save())
-                        if self.interrupt_evt.is_set():
+                        if ev.is_set():
                             try:
                                 os.remove(path)
                             except Exception:
@@ -563,15 +588,17 @@ class ElevenLabsTTSWorker:
                         except Exception:
                             pass
                         # Brief backoff for transient WebSocket close 1006 drops
-                        if attempt == 0 and not self.interrupt_evt.wait(0.35):
+                        if attempt == 0 and not ev.wait(0.35):
                             continue
                         break
-                if v_idx == 0 and len(voices_to_try) > 1 and not self.interrupt_evt.is_set():
+                if v_idx == 0 and len(voices_to_try) > 1 and not ev.is_set():
                     emit("status", state="tts_voice_retry", backend="edge", voice=voices_to_try[1])
-            emit("error", code="edge_tts", message=f"Edge Neural TTS error: {last_exc}")
+            if not ev.is_set():
+                emit("error", code="edge_tts", message=f"Edge Neural TTS error: {last_exc}")
             return None
         except Exception as exc:
-            emit("error", code="edge_tts", message=f"Edge Neural TTS error: {exc}")
+            if not ev.is_set():
+                emit("error", code="edge_tts", message=f"Edge Neural TTS error: {exc}")
             return None
 
     def _synthesize_chunk(
@@ -583,115 +610,13 @@ class ElevenLabsTTSWorker:
         stability: float = 0.52,
         previous_text: Optional[str] = None,
         next_text: Optional[str] = None,
+        cancel_evt: Optional[threading.Event] = None,
     ) -> Optional[str]:
-        if self.interrupt_evt.is_set() or not text:
+        ev = cancel_evt if cancel_evt is not None else self.interrupt_evt
+        if ev.is_set() or not text:
             return None
         # Free Microsoft Edge Neural TTS is the primary & sole active TTS engine.
-        return self._synthesize_edge_tts(text, voice_id, speed=speed, reason="primary")
-
-        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
-        headers = {
-            "xi-api-key": key,
-            "Content-Type": "application/json",
-            "Accept": "audio/mpeg",
-        }
-        models_to_try = [model_id]
-        if model_id != FALLBACK_MODEL_ID:
-            models_to_try.append(FALLBACK_MODEL_ID)
-
-        try:
-            safe_speed = max(0.7, min(1.2, float(speed or 1.0)))
-        except (TypeError, ValueError):
-            safe_speed = 1.0
-        try:
-            safe_stab = max(0.0, min(1.0, float(stability if stability is not None else 0.52)))
-        except (TypeError, ValueError):
-            safe_stab = 0.52
-        prev_ctx = _strip_break_tags(previous_text)
-        next_ctx = _strip_break_tags(next_text)
-
-        last_err = None
-        last_code = "http"
-        for idx, mid in enumerate(models_to_try):
-            if self.interrupt_evt.is_set():
-                return None
-            payload = {
-                "text": text,
-                "model_id": mid,
-                "voice_settings": {
-                    "stability": safe_stab,
-                    "similarity_boost": 0.78,
-                    "use_speaker_boost": True,
-                    "speed": safe_speed,
-                },
-            }
-            if prev_ctx:
-                payload["previous_text"] = prev_ctx
-            if next_ctx:
-                payload["next_text"] = next_ctx
-
-            attempts = 0
-            should_try_next_model = False
-            while attempts < 2:
-                attempts += 1
-                if self.interrupt_evt.is_set():
-                    return None
-                try:
-                    status_code, content, body_text, resp_headers = self._post_tts_request(url, headers, payload)
-                    if status_code == 200 and content:
-                        fd, path = tempfile.mkstemp(suffix=".mp3", dir=self._tmp_dir)
-                        with os.fdopen(fd, "wb") as f:
-                            f.write(content)
-                        return path
-
-                    detail_status, detail_msg, err_code = _parse_elevenlabs_error(status_code, body_text)
-                    last_code = err_code
-
-                    if err_code == "auth":
-                        self._eleven_cooldown_until = time.time() + 600
-                        return self._synthesize_edge_tts(text, voice_id, speed=speed, reason="auth")
-
-                    if err_code == "quota":
-                        # Only do one quick wait on concurrent-request/rate bursts, never when quota is exhausted
-                        if "quota" not in detail_status and "character_limit" not in detail_status and attempts == 1:
-                            try:
-                                ra = float(resp_headers.get("retry-after") or resp_headers.get("Retry-After") or 0.6)
-                            except (TypeError, ValueError):
-                                ra = 0.6
-                            if 0 < ra <= 1.2 and not self.interrupt_evt.wait(ra):
-                                continue
-                        # Cool down ElevenLabs for 10 min and seamlessly continue on free Edge Neural TTS
-                        self._eleven_cooldown_until = time.time() + 600
-                        return self._synthesize_edge_tts(text, voice_id, speed=speed, reason="quota")
-
-                    if status_code in (400, 422) and idx + 1 < len(models_to_try):
-                        last_err = f"HTTP {status_code}: {detail_msg}"
-                        should_try_next_model = True
-                        break
-
-                    if status_code >= 500 and attempts == 1:
-                        if not self.interrupt_evt.wait(0.35):
-                            continue
-
-                    last_err = f"HTTP {status_code}: {detail_msg or 'Unknown error'}"
-                    break
-                except Exception as exc:
-                    last_code = "network"
-                    last_err = str(exc)
-                    if attempts == 1 and not self.interrupt_evt.wait(0.35):
-                        continue
-                    break
-
-            if not should_try_next_model:
-                break
-
-        if last_err:
-            # Seamless fallback to free natural Edge Neural TTS on transient ElevenLabs/network errors
-            edge_path = self._synthesize_edge_tts(text, voice_id, speed=speed, reason=last_code)
-            if edge_path:
-                return edge_path
-            emit("error", code=last_code, message=f"ElevenLabs TTS error: {last_err}")
-        return None
+        return self._synthesize_edge_tts(text, voice_id, speed=speed, reason="primary", cancel_evt=ev)
 
     def enqueue(self, req: dict):
         cmd = req.get("cmd")
@@ -704,8 +629,17 @@ class ElevenLabsTTSWorker:
         if cmd == "stop":
             with self.lock:
                 self._play_gen += 1
+            self._paused = False
             self.interrupt_evt.set()
             self._drain_queue()
+            return
+        if cmd == "pause":
+            self._paused = True
+            emit("status", state="tts_paused")
+            return
+        if cmd == "resume":
+            self._paused = False
+            emit("status", state="tts_resumed")
             return
         if cmd == "set_voice":
             vid = (req.get("voice_id") or "").strip()
@@ -714,15 +648,18 @@ class ElevenLabsTTSWorker:
             return
         if cmd == "speak":
             kind = req.get("kind") or "final"
-            with self.lock:
-                self._play_gen += 1
-                req["_gen"] = self._play_gen
             if kind == "final":
-                # Final answers take priority over any queued progress whispers
+                # New final answer clears any prior pause state and preempts older speech
+                with self.lock:
+                    self._play_gen += 1
+                    req["_gen"] = self._play_gen
+                self._paused = False
                 self.interrupt_evt.set()
                 self._drain_queue(kinds={"progress", "final"})
             elif kind == "progress":
-                # Never queue stale progress backlog behind older progress items
+                # Progress whispers never bump _play_gen (so they can't invalidate a queued final answer!)
+                with self.lock:
+                    req["_gen"] = self._play_gen
                 self._drain_queue(kinds={"progress"})
             self.cmd_queue.put(req)
 
@@ -754,20 +691,33 @@ class ElevenLabsTTSWorker:
 
         clean = sanitize_for_speech(raw_text, kind=kind)
         if not clean:
+            if kind == "final":
+                emit("subtitle_done")
+            emit("speaking", speaking=False, kind=kind, skipped=True)
             return
 
         with self.lock:
             if req.get("_gen") != self._play_gen:
                 return
-            self.interrupt_evt.clear()
+            # Per-utterance cancel event so orphaned prefetch threads never leak into the next turn
+            cancel_evt = threading.Event()
+            self.interrupt_evt = cancel_evt
+            if kind == "final":
+                self._paused = False
         chunks = [clean] if kind == "progress" else split_sentences(clean, max_chunk=240)
         if not chunks:
+            if kind == "final":
+                emit("subtitle_done")
+            emit("speaking", speaking=False, kind=kind, skipped=True)
             return
 
-        emit("speaking", speaking=True, kind=kind)
+        # Signal synthesizing first so callers know Edge TTS is busy without
+        # falsely marking audio as playing (keeps subtitle safety timeout honest).
+        emit("status", state="synthesizing", kind=kind)
+        speaking_emitted = False
         next_fut = None
         try:
-            # Prefetch upcoming chunk using previous_text/next_text request stitching for seamless cadence
+            # Prefetch upcoming chunk for seamless cadence
             next_fut = self._prefetch_pool.submit(
                 self._synthesize_chunk,
                 chunks[0],
@@ -777,13 +727,14 @@ class ElevenLabsTTSWorker:
                 stability,
                 None,
                 chunks[1] if len(chunks) > 1 else None,
+                cancel_evt,
             )
             for i in range(len(chunks)):
-                if self.interrupt_evt.is_set() or not self.running:
+                if cancel_evt.is_set() or not self.running:
                     break
                 cur_path = next_fut.result()
                 next_fut = None
-                if i + 1 < len(chunks) and not self.interrupt_evt.is_set() and self.running:
+                if i + 1 < len(chunks) and not cancel_evt.is_set() and self.running:
                     next_fut = self._prefetch_pool.submit(
                         self._synthesize_chunk,
                         chunks[i + 1],
@@ -793,6 +744,7 @@ class ElevenLabsTTSWorker:
                         stability,
                         chunks[i],
                         chunks[i + 2] if i + 2 < len(chunks) else None,
+                        cancel_evt,
                     )
                 if not cur_path:
                     break
@@ -802,12 +754,16 @@ class ElevenLabsTTSWorker:
                     total_snap = len(chunks)
 
                     def _emit_sub(dur_ms, _t=sub_txt, _i=idx_snap, _n=total_snap, _k=kind):
+                        nonlocal speaking_emitted
+                        if not speaking_emitted:
+                            speaking_emitted = True
+                            emit("speaking", speaking=True, kind=_k)
                         if _k == "final" and _t:
                             emit("subtitle", text=_t, idx=_i, total=_n, dur_ms=int(dur_ms or 0))
 
                     self.player.play_mp3(
                         cur_path,
-                        self.interrupt_evt,
+                        cancel_evt,
                         pause_check=lambda: self._paused,
                         on_start=_emit_sub,
                     )
@@ -831,7 +787,10 @@ class ElevenLabsTTSWorker:
                     pass
             if kind == "final":
                 emit("subtitle_done")
-            emit("speaking", speaking=False, kind=kind)
+            if speaking_emitted:
+                emit("speaking", speaking=False, kind=kind)
+            else:
+                emit("speaking", speaking=False, kind=kind, skipped=True)
 
     def run(self):
         emit("ready", has_key=True, backend="edge", voice_id=_resolve_edge_voice(self.voice_id))
@@ -866,14 +825,6 @@ class ElevenLabsTTSWorker:
                     continue
                 if req.get("cmd") == "quit":
                     break
-                if req.get("cmd") == "pause":
-                    self._paused = True
-                    emit("status", state="tts_paused")
-                    continue
-                if req.get("cmd") == "resume":
-                    self._paused = False
-                    emit("status", state="tts_resumed")
-                    continue
                 if req.get("cmd") == "speak":
                     self._speak_request(req)
         finally:
