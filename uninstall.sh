@@ -36,6 +36,7 @@ FILES=(
     "fonts/FiraCodeNerdFont-Regular.ttf"
     "fonts/NotoColorEmoji.ttf"
     "plugins/activity_bar.lua"
+    "plugins/ag_modules/ag_voice_helpers.lua"
     "plugins/agent_capabilities.lua"
     "plugins/agent_guardrails.lua"
     "plugins/agent_helpers.lua"

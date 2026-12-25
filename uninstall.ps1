@@ -38,6 +38,7 @@ $files = @(
     "$configDir\fonts\FiraCodeNerdFont-Regular.ttf",
     "$configDir\fonts\NotoColorEmoji.ttf",
     "$configDir\plugins\activity_bar.lua",
+    "$configDir\plugins\ag_modules\ag_voice_helpers.lua",
     "$configDir\plugins\agent_capabilities.lua",
     "$configDir\plugins\agent_guardrails.lua",
     "$configDir\plugins\agent_helpers.lua",

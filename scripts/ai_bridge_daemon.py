@@ -43,6 +43,7 @@ _MAIN_ARGV_LOCK = threading.Lock()
 
 _CUR_OUT: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("_cur_out", default=None)
 _CUR_ERR: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("_cur_err", default=None)
+_CUR_IN: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("_cur_in", default=None)
 _ORIG_STDOUT = sys.stdout
 _ORIG_STDERR = sys.stderr
 
@@ -429,9 +430,12 @@ class BridgeDaemon:
 
                 self.active_reqs += 1
                 try:
+                    # Cancel run_task immediately on explicit cancel frame OR client disconnect (EOF),
+                    # and route HITL {"t": "in", "d": ...} lines into per-request queue inherited by run_task.
+                    in_q: asyncio.Queue = asyncio.Queue()
+                    tok_in = _CUR_IN.set(in_q)
                     run_task = asyncio.create_task(self._dispatch_run(argv, loop, writer, wlock))
 
-                    # Cancel run_task immediately on explicit cancel frame OR client disconnect (EOF)
                     async def _watch_client():
                         try:
                             while not run_task.done():
@@ -445,10 +449,14 @@ class BridgeDaemon:
                                     break
                                 try:
                                     msg = json.loads(ln.decode("utf-8", errors="replace"))
-                                    if isinstance(msg, dict) and msg.get("t") == "cancel":
-                                        if not run_task.done():
-                                            run_task.cancel()
-                                        break
+                                    if isinstance(msg, dict):
+                                        mt = msg.get("t")
+                                        if mt == "cancel":
+                                            if not run_task.done():
+                                                run_task.cancel()
+                                            break
+                                        elif mt == "in" and "d" in msg:
+                                            await in_q.put(str(msg.get("d") or ""))
                                 except Exception:
                                     pass
                         except Exception:
@@ -461,6 +469,7 @@ class BridgeDaemon:
                         rc = 130
                     finally:
                         watcher.cancel()
+                        _CUR_IN.reset(tok_in)
                     self.last_activity = time.monotonic()
                     await self._send_frame(writer, wlock, {"t": "exit", "rc": int(rc or 0)})
                 finally:

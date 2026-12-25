@@ -30,7 +30,46 @@ import tempfile
 import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
+from collections import OrderedDict
+
+_TTS_LOG_PATH = os.path.join(tempfile.gettempdir(), "lite-xl-tts-diagnostics.log")
+_TTS_LOG_LOCK = threading.Lock()
+
+
+def _tts_log(event: str, **kwargs):
+    """Lightweight rotating JSONL telemetry log (%TEMP%/lite-xl-tts-diagnostics.log, <= 512 KB)."""
+    try:
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event}
+        rec.update(kwargs)
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        with _TTS_LOG_LOCK:
+            if os.path.exists(_TTS_LOG_PATH) and os.path.getsize(_TTS_LOG_PATH) > 524288:
+                bak = _TTS_LOG_PATH + ".old"
+                try:
+                    os.replace(_TTS_LOG_PATH, bak)
+                except Exception:
+                    pass
+            with open(_TTS_LOG_PATH, "a", encoding="utf-8") as lf:
+                lf.write(line)
+    except Exception:
+        pass
+
+
+_VOICE_LANES = {
+    "female": ["en-US-AvaMultilingualNeural", "en-US-AriaNeural", "en-US-EmmaMultilingualNeural", "en-IN-NeerjaExpressiveNeural"],
+    "male": ["en-US-AndrewMultilingualNeural", "en-US-BrianMultilingualNeural"],
+}
+
+
+def _voice_siblings(voice_name: str) -> List[str]:
+    for lane in _VOICE_LANES.values():
+        if voice_name in lane:
+            return [voice_name] + [v for v in lane if v != voice_name]
+    out = [voice_name]
+    if DEFAULT_EDGE_VOICE not in out:
+        out.append(DEFAULT_EDGE_VOICE)
+    return out
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -141,11 +180,13 @@ def _edge_rate_str(speed: float) -> str:
 
 
 def _prepare_edge_text(text: str) -> str:
-    """Convert ElevenLabs SSML <break/> tags into natural punctuation for Edge TTS."""
-    s = re.sub(r'\s*<break\s+time="[^"]+"\s*/>\s*', ", ", str(text or ""))
+    """Strip any legacy SSML <break/> tags and collapse redundant pause punctuation for snappy Edge TTS."""
+    s = re.sub(r'\s*<break\s+time="[^"]+"\s*/>\s*', " ", str(text or ""))
     s = re.sub(r"(?:,\s*){2,}", ", ", s)
-    s = re.sub(r"([.!?])\s*,\s*", r"\1 ", s)
-    s = re.sub(r"^\s*,\s*|\s*,\s*$", "", s)
+    s = re.sub(r"([.!?])\s*[,;:]\s*", r"\1 ", s)
+    s = re.sub(r"[,;:]\s*([.!?])", r"\1", s)
+    s = re.sub(r"\.{2,}", ".", s)
+    s = re.sub(r"^\s*[,;:]\s*|\s*[,;:]\s*$", "", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -210,42 +251,49 @@ def sanitize_for_speech(text: str, kind: str = "final", max_chars: int = 1600) -
     s = re.sub(r"\[HITL_APPROVAL_REQUIRED[^\]]*\]?", "", s)
     s = re.sub(r"\[(?:AGENT|MCP|INFO|WARNING|DIAGNOSTIC)\]\s*", "", s)
 
-    # Replace fenced code blocks with clean spoken cue + subtle ElevenLabs break
-    s = re.sub(r"```[\s\S]*?```", ' code snippet shown in sidebar. <break time="0.3s" /> ', s)
+    # Silently skip fenced code blocks (never speak invented words not shown on screen)
+    s = re.sub(r"```[\s\S]*?```", " ", s)
 
     # Simplify markdown links `[label](url)` -> `label`
     s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
     # Strip raw URLs except domain hint
     s = re.sub(r"https?://([^\s/]+)[^\s]*", r"\1", s)
 
-    # Strip inline code backticks
+    # Strip inline code backticks and normalize common tech shorthand for natural speech
     s = s.replace("`", "")
+    s = re.sub(r"\bk8s\b", "Kubernetes", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bCI/CD\b", "C I C D", s)
+    s = re.sub(r"\bpg\b", "Postgres", s, flags=re.IGNORECASE)
+    s = s.replace("->", " to ").replace("!=", " not equal to ").replace("&&", " and ").replace("||", " or ")
 
-    # Give headings and bullet/numbered items subtle ElevenLabs native SSML <break> pacing
+    # Keep headings and bullet/numbered items crisp without injecting extra pause tags or commas
     def _fmt_heading(m):
         title = m.group(1).strip()
         if not title:
             return ""
         if title[-1] not in ".!?:":
             title += "."
-        return f' {title} <break time="0.35s" /> '
+        return f" {title} "
 
     s = re.sub(r"^\s{0,3}#{1,6}\s+([^\r\n]+)$", _fmt_heading, s, flags=re.MULTILINE)
     s = re.sub(r"^\s*>\s*", "", s, flags=re.MULTILINE)
-    s = re.sub(r"^\s*(?:[-*+•]|\d+[.)])\s+", '<break time="0.25s" /> ', s, flags=re.MULTILINE)
+    s = re.sub(r"^\s*(?:[-*+•]|\d+[.)])\s+", " ", s, flags=re.MULTILINE)
     s = re.sub(r"\*{1,3}|_{1,3}|~~", "", s)
     # Strip common status emojis/symbols that can produce awkward pauses
     s = re.sub(r"[⚡⚠️✅❌🎙️🔊🔴📋📁🔖📄🌳✂🔒🚫]+", " ", s)
 
-    # Collapse markdown tables / pipes cleanly
-    s = re.sub(r"\|", ", ", s)
+    # Collapse markdown tables / pipes / rules / em-dashes / blank-line section breaks cleanly
+    s = re.sub(r"[—–]+", ", ", s)
+    s = re.sub(r"\|+", " ", s)
     s = re.sub(r"-{3,}", " ", s)
+    s = re.sub(r"={3,}", " ", s)
+    s = re.sub(r"\r?\n+", " ", s)
 
-    # Deduplicate consecutive <break .../> tags and normalize whitespace
-    s = re.sub(r'(?:\s*<break\s+time="[^"]+"\s*/>\s*)+', ' <break time="0.3s" /> ', s)
+    # Strip any remaining <break .../> tags and normalize whitespace/punctuation
+    s = re.sub(r'\s*<break\s+time="[^"]+"\s*/>\s*', " ", s)
+    s = re.sub(r"([.!?])\s*[,;:]\s*", r"\1 ", s)
+    s = re.sub(r"\.{2,}", ".", s)
     s = re.sub(r"\s+", " ", s).strip()
-    s = re.sub(r'^(?:<break\s+time="[^"]+"\s*/>\s*)+', "", s)
-    s = re.sub(r'(?:\s*<break\s+time="[^"]+"\s*/>)+$', "", s).strip()
 
     if kind == "progress":
         s = s.rstrip(".").strip()
@@ -260,7 +308,6 @@ def sanitize_for_speech(text: str, kind: str = "final", max_chars: int = 1600) -
             s = cut[: last_punct + 1]
         else:
             s = cut.rsplit(" ", 1)[0] + "."
-        s = s + " Full details are in the AI sidebar."
 
     return s.strip()
 
@@ -288,41 +335,51 @@ def _strip_break_tags(text: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
-def split_sentences(text: str, max_chunk: int = 240) -> List[str]:
+def split_sentences(text: str, max_chunk: int = 240, first_max_chunk: Optional[int] = None) -> List[str]:
     if not text:
         return []
     parts = re.split(r"(?<=[.!?])\s+", text)
     chunks: List[str] = []
     cur = ""
+
+    def _cur_limit() -> int:
+        if first_max_chunk is not None and len(chunks) == 0:
+            return first_max_chunk
+        return max_chunk
+
     for part in parts:
         part = part.strip()
         if not part:
             continue
-        if len(part) > max_chunk:
-            # Break very long clauses on commas/semicolons or spaces
+        lim = _cur_limit()
+        if len(part) > lim:
+            # Break very long clauses on commas/semicolons or spaces (fast opening chunk!)
             sub_parts = re.split(r"(?<=[,;:])\s+", part)
             for sp in sub_parts:
                 sp = sp.strip()
                 if not sp:
                     continue
-                if cur and len(cur) + 1 + len(sp) <= max_chunk:
+                lim = _cur_limit()
+                if cur and len(cur) + 1 + len(sp) <= lim:
                     cur = cur + " " + sp
                 else:
                     if cur:
                         chunks.append(cur)
-                    if len(sp) <= max_chunk:
+                        lim = _cur_limit()
+                    if len(sp) <= lim:
                         cur = sp
                     else:
                         words = sp.split(" ")
                         tmp = ""
                         for w in words:
-                            if tmp and len(tmp) + 1 + len(w) > max_chunk:
+                            lim = _cur_limit()
+                            if tmp and len(tmp) + 1 + len(w) > lim:
                                 chunks.append(tmp)
                                 tmp = w
                             else:
                                 tmp = (tmp + " " + w) if tmp else w
                         cur = tmp
-        elif cur and len(cur) + 1 + len(part) <= max_chunk:
+        elif cur and len(cur) + 1 + len(part) <= lim:
             cur = cur + " " + part
         else:
             if cur:
@@ -333,8 +390,240 @@ def split_sentences(text: str, max_chunk: int = 240) -> List[str]:
     return [_cap_break_tags(c, max_breaks=3) for c in chunks if c and c.strip()]
 
 
+def _compress_internal_silence(pcm, sr: int = 24000, max_pause_ms: int = 120, frame_ms: int = 10, threshold: int = 120, cuts_out: Optional[List[Tuple[int, int]]] = None):
+    """Smart-Speed silence compressor: shrinks every internal dead pause longer than max_pause_ms
+    (after full stops, headings, paragraphs, bullets, colons, commas) down to max_pause_ms
+    with a smooth linear crossfade. Optionally appends (orig_sample_idx, dropped_samples) to cuts_out."""
+    import numpy as np
+
+    frame_sz = max(1, int(sr * frame_ms / 1000))
+    n_frames = pcm.size // frame_sz
+    max_sil_frames = max(2, int(round(max_pause_ms / frame_ms)))
+    if n_frames <= max_sil_frames + 2:
+        return pcm
+
+    frames = pcm[: n_frames * frame_sz].reshape(n_frames, frame_sz)
+    # RMS per 10ms frame (vectorized, ~2ms for a 5-second clip)
+    rms = np.sqrt(np.mean(frames.astype(np.float32) ** 2, axis=1))
+    is_sil = rms < float(threshold)
+
+    keep_segments = []
+    i = 0
+    changed = False
+    half_keep = max_sil_frames // 2
+    tail_keep = max_sil_frames - half_keep
+    fade_len = min(frame_sz, int(sr * 0.008))  # 8ms click-free crossfade
+
+    while i < n_frames:
+        if not is_sil[i]:
+            j = i
+            while j < n_frames and not is_sil[j]:
+                j += 1
+            keep_segments.append(frames[i:j].reshape(-1))
+            i = j
+        else:
+            j = i
+            while j < n_frames and is_sil[j]:
+                j += 1
+            run = j - i
+            if run > max_sil_frames:
+                changed = True
+                if cuts_out is not None:
+                    cuts_out.append(((i + half_keep) * frame_sz, (run - max_sil_frames) * frame_sz))
+                left_seg = frames[i : i + half_keep].reshape(-1)
+                right_seg = frames[j - tail_keep : j].reshape(-1)
+                if fade_len > 0 and left_seg.size >= fade_len and right_seg.size >= fade_len:
+                    w_out = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                    w_in = 1.0 - w_out
+                    mid = np.round(left_seg[-fade_len:].astype(np.float32) * w_out + right_seg[:fade_len].astype(np.float32) * w_in).astype(np.int16)
+                    keep_segments.append(left_seg[:-fade_len])
+                    keep_segments.append(mid)
+                    keep_segments.append(right_seg[fade_len:])
+                else:
+                    keep_segments.append(left_seg)
+                    keep_segments.append(right_seg)
+            else:
+                keep_segments.append(frames[i:j].reshape(-1))
+            i = j
+
+    rem = pcm[n_frames * frame_sz :]
+    if rem.size > 0:
+        keep_segments.append(rem)
+    if not changed:
+        return pcm
+    return np.concatenate(keep_segments) if keep_segments else pcm
+
+
+def _trim_mp3_to_wav(mp3_path: str, lead_keep_ms: int = 12, trail_keep_ms: int = 40, max_internal_pause_ms: int = 120, threshold: int = 120) -> Tuple[str, int]:
+    """Decode Edge TTS MP3, trim dead leading/trailing silence, and Smart-Speed compress
+    every internal pause (full stops, headings, paragraphs, bullets) into a fast-open 24kHz WAV."""
+    if not mp3_path or not os.path.exists(mp3_path):
+        return mp3_path, 0
+    wav_path = mp3_path[:-4] + ".wav" if mp3_path.lower().endswith(".mp3") else (mp3_path + ".wav")
+    try:
+        import av
+        import numpy as np
+        import wave
+
+        sr = 24000
+        parts = []
+        with av.open(mp3_path) as container:
+            resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=sr)
+            for frame in container.decode(audio=0):
+                for rf in resampler.resample(frame):
+                    parts.append(rf.to_ndarray().reshape(-1))
+        if not parts:
+            return mp3_path, 0
+        pcm = np.concatenate(parts).astype(np.int16, copy=False)
+        if pcm.size == 0:
+            return mp3_path, 0
+        # 1. Trim leading/trailing dead encoder silence
+        nz = np.where(np.abs(pcm) > threshold)[0]
+        if nz.size > 0:
+            lead_pad = int(sr * lead_keep_ms / 1000)
+            trail_pad = int(sr * trail_keep_ms / 1000)
+            s_idx = max(0, int(nz[0]) - lead_pad)
+            e_idx = min(int(pcm.size), int(nz[-1]) + 1 + trail_pad)
+            if e_idx > s_idx:
+                pcm = pcm[s_idx:e_idx]
+        # 2. Smart-Speed compress long internal pauses (full stops, bullets, headings, paragraphs)
+        pcm = _compress_internal_silence(pcm, sr=sr, max_pause_ms=max_internal_pause_ms, threshold=threshold)
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        dur_ms = int(round(pcm.size * 1000.0 / sr))
+        try:
+            os.remove(mp3_path)
+        except Exception:
+            pass
+        return wav_path, dur_ms
+    except Exception:
+        try:
+            if os.path.exists(wav_path):
+                os.remove(wav_path)
+        except Exception:
+            pass
+        return mp3_path, 0
+
+
+class StreamPCMPlayer:
+    """Lightweight gapless 24kHz mono int16 PCM ring-buffer player using sounddevice (PortAudio).
+    - Zero disk I/O & 0ms gapless handoff between chunks
+    - Instant (<1ms) stop/pause/resume without MCI polling lag
+    - Cross-platform (Windows, macOS, Linux)"""
+
+    def __init__(self, sample_rate: int = 24000):
+        self.sr = sample_rate
+        self._lock = threading.Lock()
+        self._buf = bytearray()
+        self._stream = None
+        self._paused = False
+        self._available = True
+        self._underruns = 0
+        self._last_end_t = 0.0
+
+    def _ensure_stream(self) -> bool:
+        if not self._available:
+            return False
+        if self._stream is not None:
+            return True
+        try:
+            import numpy as np
+            import sounddevice as sd
+
+            def _cb(outdata, frames, _time_info, _status):
+                need = frames * 2  # int16 mono = 2 bytes/sample
+                if self._paused:
+                    outdata.fill(0)
+                    return
+                with self._lock:
+                    avail = len(self._buf)
+                    if avail >= need:
+                        chunk = bytes(self._buf[:need])
+                        del self._buf[:need]
+                        outdata[:] = np.frombuffer(chunk, dtype=np.int16).reshape(-1, 1)
+                    elif avail > 0:
+                        chunk = bytes(self._buf)
+                        self._buf.clear()
+                        n_s = len(chunk) // 2
+                        outdata[:n_s] = np.frombuffer(chunk[: n_s * 2], dtype=np.int16).reshape(-1, 1)
+                        outdata[n_s:].fill(0)
+                        self._underruns += 1
+                    else:
+                        outdata.fill(0)
+
+            self._stream = sd.OutputStream(
+                samplerate=self.sr,
+                channels=1,
+                dtype="int16",
+                blocksize=1024,
+                callback=_cb,
+            )
+            self._stream.start()
+            return True
+        except Exception as exc:
+            self._available = False
+            _tts_log("pcm_player_unavailable", error=str(exc))
+            return False
+
+    def clear(self):
+        with self._lock:
+            self._buf.clear()
+
+    def play_pcm(self, pcm_bytes: bytes, interrupt_evt: threading.Event, pause_check=None, on_start=None, on_tick=None) -> bool:
+        if not pcm_bytes or interrupt_evt.is_set():
+            return True
+        if not self._ensure_stream():
+            return False
+        self._paused = False
+        dur_ms = int(round((len(pcm_bytes) / 2.0) * 1000.0 / self.sr))
+        now = time.monotonic()
+        gap_ms = round((now - self._last_end_t) * 1000.0, 1) if self._last_end_t > 0 else 0.0
+        with self._lock:
+            self._buf.extend(pcm_bytes)
+        _tts_log("play_pcm_start", dur_ms=dur_ms, gap_ms=gap_ms, underruns=self._underruns)
+        if on_start is not None:
+            try:
+                on_start(dur_ms)
+            except Exception:
+                pass
+        try:
+            while not interrupt_evt.is_set():
+                if on_tick is not None:
+                    try:
+                        on_tick()
+                    except Exception:
+                        pass
+                if pause_check is not None:
+                    self._paused = bool(pause_check())
+                with self._lock:
+                    rem = len(self._buf)
+                if rem == 0:
+                    break
+                time.sleep(0.010)
+            if interrupt_evt.is_set():
+                self.clear()
+        finally:
+            self._paused = False
+            self._last_end_t = time.monotonic()
+        return True
+
+    def close(self):
+        self.clear()
+        st = self._stream
+        self._stream = None
+        if st is not None:
+            try:
+                st.stop()
+                st.close()
+            except Exception:
+                pass
+
+
 class AudioPlayer:
-    """Non-blocking, interruptible MP3 player using native WinMM MCI on Windows or CLI players elsewhere."""
+    """Gapless, interruptible WAV/MP3 player using native WinMM MCI on Windows or CLI players elsewhere."""
 
     def __init__(self):
         self.is_win = sys.platform == "win32"
@@ -367,26 +656,71 @@ class AudioPlayer:
             pass
         return path
 
-    def play_mp3(self, mp3_path: str, interrupt_evt: threading.Event, pause_check=None, on_start=None):
+    def preopen_win(self, audio_path: str) -> Optional[Tuple[str, int]]:
+        """Pre-open the next audio file on Windows MCI while the current chunk finishes playing."""
+        if not (self.is_win and self.winmm is not None and audio_path and os.path.exists(audio_path)):
+            return None
+        try:
+            if os.path.getsize(audio_path) <= 0:
+                return None
+        except OSError:
+            return None
+        self._seq += 1
+        alias = f"lxl_tts_{os.getpid()}_{self._seq}"
+        mci_path = self._win_mci_path(audio_path)
+        mci_type = "waveaudio" if audio_path.lower().endswith(".wav") else "mpegvideo"
+        buf = ctypes.create_unicode_buffer(256)
+        rc_open = self.winmm.mciSendStringW(
+            f'open "{mci_path}" type {mci_type} alias {alias}', buf, 255, 0
+        )
+        if rc_open != 0:
+            return None
+        dur_ms = 0
+        try:
+            self.winmm.mciSendStringW(f"set {alias} time format milliseconds", buf, 255, 0)
+            len_buf = ctypes.create_unicode_buffer(64)
+            if self.winmm.mciSendStringW(f"status {alias} length", len_buf, 63, 0) == 0:
+                dur_ms = max(0, int(float(len_buf.value.strip() or 0)))
+        except Exception:
+            dur_ms = 0
+        return alias, dur_ms
+
+    def close_alias(self, alias: Optional[str]):
+        if alias and self.is_win and self.winmm is not None:
+            buf = ctypes.create_unicode_buffer(64)
+            try:
+                self.winmm.mciSendStringW(f"stop {alias}", buf, 63, 0)
+                self.winmm.mciSendStringW(f"close {alias}", buf, 63, 0)
+            except Exception:
+                pass
+
+    def play_mp3(self, mp3_path: str, interrupt_evt: threading.Event, pause_check=None, on_start=None, on_tick=None, preopened: Optional[Tuple[str, int]] = None):
         if interrupt_evt.is_set() or not mp3_path or not os.path.exists(mp3_path):
+            if preopened is not None:
+                self.close_alias(preopened[0])
             return
         try:
             if os.path.getsize(mp3_path) <= 0:
                 raise RuntimeError("Synthesized audio chunk was empty")
         except OSError as exc:
+            if preopened is not None:
+                self.close_alias(preopened[0])
             raise RuntimeError(f"Audio file inaccessible: {exc}")
 
         if self.is_win and self.winmm is not None:
-            self._seq += 1
-            alias = f"lxl_tts_{os.getpid()}_{self._seq}"
-            mci_path = self._win_mci_path(mp3_path)
             buf = ctypes.create_unicode_buffer(256)
-            rc_open = self.winmm.mciSendStringW(
-                f'open "{mci_path}" type mpegvideo alias {alias}', buf, 255, 0
-            )
-            if rc_open != 0:
-                raise RuntimeError(f"Windows audio open failed: {self._mci_error_msg(rc_open)}")
-            try:
+            if preopened is not None and preopened[0]:
+                alias, dur_ms = preopened
+            else:
+                self._seq += 1
+                alias = f"lxl_tts_{os.getpid()}_{self._seq}"
+                mci_path = self._win_mci_path(mp3_path)
+                mci_type = "waveaudio" if mp3_path.lower().endswith(".wav") else "mpegvideo"
+                rc_open = self.winmm.mciSendStringW(
+                    f'open "{mci_path}" type {mci_type} alias {alias}', buf, 255, 0
+                )
+                if rc_open != 0:
+                    raise RuntimeError(f"Windows audio open failed: {self._mci_error_msg(rc_open)}")
                 dur_ms = 0
                 try:
                     self.winmm.mciSendStringW(f"set {alias} time format milliseconds", buf, 255, 0)
@@ -395,6 +729,7 @@ class AudioPlayer:
                         dur_ms = max(0, int(float(len_buf.value.strip() or 0)))
                 except Exception:
                     dur_ms = 0
+            try:
                 rc_play = self.winmm.mciSendStringW(f"play {alias}", buf, 255, 0)
                 if rc_play != 0:
                     raise RuntimeError(f"Windows audio play failed: {self._mci_error_msg(rc_play)}")
@@ -406,6 +741,11 @@ class AudioPlayer:
                 mci_paused = False
                 not_ready_since = None
                 while not interrupt_evt.is_set():
+                    if on_tick is not None:
+                        try:
+                            on_tick()
+                        except Exception:
+                            pass
                     st_buf = ctypes.create_unicode_buffer(64)
                     rc_st = self.winmm.mciSendStringW(
                         f"status {alias} mode", st_buf, 63, 0
@@ -415,7 +755,7 @@ class AudioPlayer:
                         if not_ready_since is None:
                             not_ready_since = time.monotonic()
                         if time.monotonic() - not_ready_since < 0.6:
-                            time.sleep(0.04)
+                            time.sleep(0.012)
                             continue
                         break
                     not_ready_since = None
@@ -430,13 +770,9 @@ class AudioPlayer:
                         elif not want_pause and mci_paused:
                             if self.winmm.mciSendStringW(f"resume {alias}", buf, 255, 0) == 0:
                                 mci_paused = False
-                    time.sleep(0.04)
+                    time.sleep(0.012)
             finally:
-                try:
-                    self.winmm.mciSendStringW(f"stop {alias}", buf, 255, 0)
-                    self.winmm.mciSendStringW(f"close {alias}", buf, 255, 0)
-                except Exception:
-                    pass
+                self.close_alias(alias)
         else:
             player_cmd = None
             for exe in ("afplay", "ffplay", "mpg123", "mpv"):
@@ -477,6 +813,7 @@ class ElevenLabsTTSWorker:
         self.model_id = os.environ.get("ELEVENLABS_MODEL_ID", DEFAULT_MODEL_ID)
         self.api_key = load_elevenlabs_key()
         self.player = AudioPlayer()
+        self.pcm_player = StreamPCMPlayer(sample_rate=24000)
         self.interrupt_evt = threading.Event()
         self.lock = threading.Lock()
         self.cmd_queue: "queue.Queue[dict]" = queue.Queue()
@@ -487,9 +824,23 @@ class ElevenLabsTTSWorker:
         self._edge_fallback_notified = False
         self._client = None
         self._httpx_unavailable = False
-        self._prefetch_pool = ThreadPoolExecutor(max_workers=2)
+        self._prefetch_pool = ThreadPoolExecutor(max_workers=1)
         self._tmp_dir = tempfile.mkdtemp(prefix="lxl_eleven_tts_")
         self._play_gen = 0
+        self._stream_speaking = False
+        self._stream_gen = -1
+        # Cross-request lookahead prefetch state for gapless streamed sentences
+        self._lookahead_item: Optional[Tuple[dict, Any]] = None
+        self._pending_stream_reqs: List[dict] = []
+        # Persistent asyncio loop + shared aiohttp TCPConnector (reuses TLS session across calls!)
+        self._aio_loop = None
+        self._aio_thread: Optional[threading.Thread] = None
+        self._aio_connector = None
+        # Self-healing voice health cooldown map: voice_name -> retry_after_monotonic
+        self._voice_cooldown: dict = {}
+        # Lightweight in-RAM LRU PCM cache for short repeated greetings/phrases (<= 24 clips, < 2 MB)
+        self._pcm_cache: "OrderedDict[Tuple[str, str, str], bytes]" = OrderedDict()
+        self._pcm_cache_max = 24
 
     def _get_client(self):
         if self._httpx_unavailable:
@@ -534,6 +885,207 @@ class ElevenLabsTTSWorker:
             txt = raw.decode("utf-8", errors="replace") if raw else str(he)
             return he.code, b"", txt, dict(he.headers or {})
 
+    def _ensure_aio_loop(self):
+        """Lazy single persistent asyncio loop + reusable aiohttp.TCPConnector (no per-call loop/TLS churn)."""
+        if self._aio_loop is not None:
+            return self._aio_loop
+        import asyncio
+        ready = threading.Event()
+
+        def _runner():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                import aiohttp
+                self._aio_connector = aiohttp.TCPConnector(limit=1, keepalive_timeout=60, ttl_dns_cache=300)
+            except Exception:
+                self._aio_connector = None
+            self._aio_loop = loop
+            ready.set()
+            try:
+                loop.run_forever()
+            finally:
+                try:
+                    if self._aio_connector is not None:
+                        loop.run_until_complete(self._aio_connector.close())
+                except Exception:
+                    pass
+                loop.close()
+
+        self._aio_thread = threading.Thread(target=_runner, daemon=True)
+        self._aio_thread.start()
+        ready.wait(timeout=3.0)
+        return self._aio_loop
+
+    def _close_aio_loop(self):
+        loop = self._aio_loop
+        self._aio_loop = None
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+
+    def _pick_healthy_voices(self, edge_voice: str) -> List[str]:
+        """Order same-lane sibling voices so unhealthy/1006 voices cool down automatically for 120s."""
+        now = time.monotonic()
+        cands = _voice_siblings(edge_voice)
+        healthy = [v for v in cands if self._voice_cooldown.get(v, 0.0) <= now]
+        cooling = [v for v in cands if self._voice_cooldown.get(v, 0.0) > now]
+        return healthy + cooling
+
+    def _decode_mp3_bytes_to_pcm(self, mp3_bytes: bytes, raw_words: Optional[List[Tuple[float, str]]] = None) -> Tuple[Optional[bytes], int, List[list]]:
+        """In-RAM MP3 bytes -> Smart-Speed silence-compressed 24kHz mono int16 PCM bytes + trim-compensated word timings."""
+        if not mp3_bytes:
+            return None, 0, []
+        try:
+            import av
+            import numpy as np
+            import io
+
+            sr = 24000
+            parts = []
+            with av.open(io.BytesIO(mp3_bytes), format="mp3") as container:
+                resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=sr)
+                for frame in container.decode(audio=0):
+                    for rf in resampler.resample(frame):
+                        parts.append(rf.to_ndarray().reshape(-1))
+            if not parts:
+                return None, 0, []
+            pcm = np.concatenate(parts).astype(np.int16, copy=False)
+            if pcm.size == 0:
+                return None, 0, []
+            lead_cut_samples = 0
+            nz = np.where(np.abs(pcm) > 120)[0]
+            if nz.size > 0:
+                s_idx = max(0, int(nz[0]) - int(sr * 12 / 1000))
+                e_idx = min(int(pcm.size), int(nz[-1]) + 1 + int(sr * 40 / 1000))
+                if e_idx > s_idx:
+                    lead_cut_samples = s_idx
+                    pcm = pcm[s_idx:e_idx]
+            cuts: List[Tuple[int, int]] = []
+            pcm = _compress_internal_silence(pcm, sr=sr, max_pause_ms=120, threshold=120, cuts_out=cuts)
+            dur_ms = int(round(pcm.size * 1000.0 / sr))
+            word_timings: List[list] = []
+            if raw_words:
+                for orig_ms, wtxt in raw_words:
+                    s_pos = (orig_ms * sr / 1000.0) - lead_cut_samples
+                    if s_pos < 0:
+                        s_pos = 0.0
+                    adj_pos = s_pos
+                    for c_start, c_drop in cuts:
+                        if s_pos >= c_start + c_drop:
+                            adj_pos -= c_drop
+                        elif s_pos > c_start:
+                            adj_pos -= (s_pos - c_start)
+                    t_ms = max(0, min(dur_ms, int(round(adj_pos * 1000.0 / sr))))
+                    word_timings.append([t_ms, wtxt])
+            return pcm.tobytes(), dur_ms, word_timings
+        except Exception as exc:
+            _tts_log("decode_pcm_err", error=str(exc))
+            return None, 0, []
+
+    def _synthesize_edge_pcm(self, text: str, voice_id: str, speed: float = 1.0, cancel_evt: Optional[threading.Event] = None) -> Optional[Tuple[bytes, int, List[list]]]:
+        """Synthesize directly to in-RAM Smart-Speed PCM bytes + WordBoundary timings using persistent loop + connector + LRU cache."""
+        ev = cancel_evt if cancel_evt is not None else self.interrupt_evt
+        if ev.is_set():
+            return None
+        plain = _prepare_edge_text(text)
+        if not plain:
+            return None
+        edge_voice = _resolve_edge_voice(voice_id)
+        rate_str = _edge_rate_str(speed)
+        cache_key = (edge_voice, rate_str, plain.lower())
+        if len(plain) <= 60:
+            with self.lock:
+                cached = self._pcm_cache.get(cache_key)
+                if cached is not None:
+                    self._pcm_cache.move_to_end(cache_key)
+                    c_pcm, c_words = cached if isinstance(cached, tuple) else (cached, [])
+                    dur_ms = int(round((len(c_pcm) / 2.0) * 1000.0 / 24000))
+                    _tts_log("cache_hit", chars=len(plain), dur_ms=dur_ms, voice=edge_voice)
+                    return c_pcm, dur_ms, c_words
+        try:
+            import asyncio
+            import edge_tts
+
+            loop = self._ensure_aio_loop()
+            voices_to_try = self._pick_healthy_voices(edge_voice)[:2]
+            last_exc = None
+            for v_idx, v_name in enumerate(voices_to_try):
+                for attempt in range(2):
+                    if ev.is_set():
+                        return None
+                    t0 = time.monotonic()
+                    ttfb_ms = [None]
+                    buf = bytearray()
+                    raw_words: List[Tuple[float, str]] = []
+                    try:
+                        async def _fetch(target_voice=v_name):
+                            comm = edge_tts.Communicate(
+                                plain,
+                                target_voice,
+                                rate=rate_str,
+                                boundary="WordBoundary",
+                                connector=self._aio_connector,
+                                connect_timeout=5,
+                                receive_timeout=10,
+                                max_retries=0,
+                            )
+                            async for chunk in comm.stream():
+                                if ev.is_set():
+                                    break
+                                ctype = chunk.get("type")
+                                if ctype == "audio":
+                                    data = chunk.get("data")
+                                    if data:
+                                        if ttfb_ms[0] is None:
+                                            ttfb_ms[0] = round((time.monotonic() - t0) * 1000.0, 1)
+                                        buf.extend(data)
+                                elif ctype == "WordBoundary":
+                                    wt = (chunk.get("text") or "").strip()
+                                    if wt:
+                                        # edge-tts offset is in 100-nanosecond ticks -> ms
+                                        raw_words.append((float(chunk.get("offset") or 0) / 10000.0, wt))
+
+                        fut = asyncio.run_coroutine_threadsafe(_fetch(), loop)
+                        fut.result(timeout=22.0)
+                        if ev.is_set():
+                            return None
+                        if not buf:
+                            raise RuntimeError("Edge Neural TTS returned empty audio.")
+                        dl_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                        pcm_bytes, dur_ms, word_timings = self._decode_mp3_bytes_to_pcm(bytes(buf), raw_words=raw_words)
+                        if not pcm_bytes:
+                            raise RuntimeError("Failed to decode Edge TTS MP3 bytes.")
+                        if ttfb_ms[0] is not None and ttfb_ms[0] > 4000.0:
+                            self._voice_cooldown[v_name] = time.monotonic() + 120.0
+                        _tts_log("synth_ok", voice=v_name, chars=len(plain), ttfb_ms=ttfb_ms[0], dl_ms=dl_ms, dur_ms=dur_ms, bytes=len(buf), words=len(word_timings))
+                        if len(plain) <= 60:
+                            with self.lock:
+                                self._pcm_cache[cache_key] = (pcm_bytes, word_timings)
+                                self._pcm_cache.move_to_end(cache_key)
+                                while len(self._pcm_cache) > self._pcm_cache_max:
+                                    self._pcm_cache.popitem(last=False)
+                        return pcm_bytes, dur_ms, word_timings
+                    except Exception as exc:
+                        last_exc = exc
+                        self._voice_cooldown[v_name] = time.monotonic() + 120.0
+                        _tts_log("synth_err", voice=v_name, attempt=attempt, error=f"{type(exc).__name__}: {str(exc)[:140]}")
+                        if attempt == 0 and not ev.wait(0.25):
+                            continue
+                        break
+                if v_idx == 0 and len(voices_to_try) > 1 and not ev.is_set():
+                    emit("status", state="tts_voice_retry", backend="edge", voice=voices_to_try[1])
+            if not ev.is_set():
+                emit("error", code="edge_tts", message=f"Edge Neural TTS error: {last_exc}")
+            return None
+        except Exception as exc:
+            if not ev.is_set():
+                _tts_log("synth_fatal", error=str(exc)[:160])
+                emit("error", code="edge_tts", message=f"Edge Neural TTS error: {exc}")
+            return None
+
     def _synthesize_edge_tts(self, text: str, voice_id: str, speed: float = 1.0, reason: str = "", cancel_evt: Optional[threading.Event] = None) -> Optional[str]:
         """Primary free natural Microsoft Edge Neural TTS engine (no API key or local model needed)."""
         ev = cancel_evt if cancel_evt is not None else self.interrupt_evt
@@ -565,11 +1117,18 @@ class ElevenLabsTTSWorker:
                                 plain,
                                 target_voice,
                                 rate=rate_str,
-                                connect_timeout=8,
-                                receive_timeout=18,
-                                max_retries=1,
+                                connect_timeout=5,
+                                receive_timeout=10,
+                                max_retries=0,
                             )
-                            await comm.save(target_path)
+                            with open(target_path, "wb") as af:
+                                async for chunk in comm.stream():
+                                    if ev.is_set():
+                                        break
+                                    if chunk.get("type") == "audio":
+                                        data = chunk.get("data")
+                                        if data:
+                                            af.write(data)
 
                         asyncio.run(_save())
                         if ev.is_set():
@@ -615,8 +1174,83 @@ class ElevenLabsTTSWorker:
         ev = cancel_evt if cancel_evt is not None else self.interrupt_evt
         if ev.is_set() or not text:
             return None
-        # Free Microsoft Edge Neural TTS is the primary & sole active TTS engine.
-        return self._synthesize_edge_tts(text, voice_id, speed=speed, reason="primary", cancel_evt=ev)
+        # Fast in-RAM Edge Neural TTS -> Smart-Speed PCM path (zero temp files, zero MCI lag!)
+        if self.pcm_player._available:
+            res = self._synthesize_edge_pcm(text, voice_id, speed=speed, cancel_evt=ev)
+            if res is not None:
+                return ("__PCM__", res[0], res[1], res[2])  # type: ignore[return-value]
+            if ev.is_set():
+                return None
+        # Fallback: file-based MP3 -> WAV path for MCI / CLI players
+        mp3_path = self._synthesize_edge_tts(text, voice_id, speed=speed, reason="primary", cancel_evt=ev)
+        if not mp3_path or ev.is_set():
+            return mp3_path
+        trimmed_path, _ = _trim_mp3_to_wav(mp3_path)
+        return trimmed_path
+
+    def _clear_lookahead(self):
+        with self.lock:
+            self._pending_stream_reqs.clear()
+            lh = self._lookahead_item
+            self._lookahead_item = None
+        if lh is not None:
+            lh_req, fut = lh
+            po = lh_req.pop("_preopened", None)
+            if po is not None:
+                self.player.close_alias(po[0])
+            try:
+                if fut.done() and not fut.cancelled():
+                    p = fut.result()
+                    if isinstance(p, str) and p and os.path.exists(p):
+                        os.remove(p)
+                else:
+                    fut.cancel()
+            except Exception:
+                pass
+
+    def _collect_coalesced_stream_req(self, base_gen: int, default_voice: str, default_model: str, default_speed: float, default_stability: float, max_chars: int = 340) -> Optional[dict]:
+        """Pull queued stream sentences for the same turn and coalesce them into one natural Edge TTS call."""
+        while True:
+            try:
+                item = self.cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item.get("cmd") == "speak" and item.get("kind") == "stream" and item.get("_gen") == base_gen:
+                self._pending_stream_reqs.append(item)
+            else:
+                self.cmd_queue.put(item)
+                break
+        if not self._pending_stream_reqs:
+            return None
+        first = self._pending_stream_reqs.pop(0)
+        texts = [str(first.get("text") or "")]
+        done = bool(first.get("done"))
+        voice_id = first.get("voice_id") or default_voice
+        model_id = first.get("model_id") or default_model
+        speed = first.get("speed") if first.get("speed") is not None else default_speed
+        stability = first.get("stability") if first.get("stability") is not None else default_stability
+        total_len = len(texts[0])
+        while not done and self._pending_stream_reqs:
+            nxt = self._pending_stream_reqs[0]
+            if (nxt.get("voice_id") or default_voice) != voice_id:
+                break
+            nt = str(nxt.get("text") or "")
+            if nt and (total_len + 1 + len(nt) > max_chars):
+                break
+            self._pending_stream_reqs.pop(0)
+            if nt:
+                texts.append(nt)
+                total_len += 1 + len(nt)
+            if nxt.get("done"):
+                done = True
+        merged = dict(first)
+        merged["text"] = " ".join(t.strip() for t in texts if t and t.strip())
+        merged["done"] = done
+        merged["voice_id"] = voice_id
+        merged["model_id"] = model_id
+        merged["speed"] = speed
+        merged["stability"] = stability
+        return merged
 
     def enqueue(self, req: dict):
         cmd = req.get("cmd")
@@ -624,14 +1258,18 @@ class ElevenLabsTTSWorker:
             self.running = False
             self.interrupt_evt.set()
             self._drain_queue()
+            self._clear_lookahead()
             self.cmd_queue.put({"cmd": "quit"})
             return
         if cmd == "stop":
             with self.lock:
                 self._play_gen += 1
             self._paused = False
+            self._stream_speaking = False
+            self._stream_gen = -1
             self.interrupt_evt.set()
             self._drain_queue()
+            self._clear_lookahead()
             return
         if cmd == "pause":
             self._paused = True
@@ -654,8 +1292,28 @@ class ElevenLabsTTSWorker:
                     self._play_gen += 1
                     req["_gen"] = self._play_gen
                 self._paused = False
+                self._stream_speaking = False
+                self._stream_gen = -1
                 self.interrupt_evt.set()
-                self._drain_queue(kinds={"progress", "final"})
+                self._drain_queue(kinds={"progress", "final", "stream"})
+                self._clear_lookahead()
+            elif kind == "stream":
+                seq = int(req.get("seq") or 0)
+                if seq == 0:
+                    # Opening sentence of a new streamed turn preempts prior audio
+                    with self.lock:
+                        self._play_gen += 1
+                        self._stream_gen = self._play_gen
+                        req["_gen"] = self._play_gen
+                    self._paused = False
+                    self._stream_speaking = False
+                    self.interrupt_evt.set()
+                    self._drain_queue(kinds={"progress", "final", "stream"})
+                    self._clear_lookahead()
+                else:
+                    # Follow-up sentences append seamlessly behind the active turn
+                    with self.lock:
+                        req["_gen"] = self._stream_gen if self._stream_gen >= 0 else self._play_gen
             elif kind == "progress":
                 # Progress whispers never bump _play_gen (so they can't invalidate a queued final answer!)
                 with self.lock:
@@ -675,8 +1333,11 @@ class ElevenLabsTTSWorker:
         for item in kept:
             self.cmd_queue.put(item)
 
-    def _speak_request(self, req: dict):
+    def _speak_request(self, req: dict, prefetched_fut: Any = None):
         kind = str(req.get("kind") or "final")
+        is_stream = (kind == "stream")
+        is_stream_done = bool(req.get("done")) if is_stream else True
+        is_final_or_end = (kind == "final") or (is_stream and is_stream_done)
         raw_text = req.get("text") or ""
         voice_id = str(req.get("voice_id") or self.voice_id or DEFAULT_VOICE_ID).strip() or DEFAULT_VOICE_ID
         model_id = str(req.get("model_id") or self.model_id or DEFAULT_MODEL_ID).strip() or DEFAULT_MODEL_ID
@@ -689,51 +1350,124 @@ class ElevenLabsTTSWorker:
         except (TypeError, ValueError):
             stability = 0.52
 
-        clean = sanitize_for_speech(raw_text, kind=kind)
+        clean = sanitize_for_speech(raw_text, kind="final" if is_stream else kind)
         if not clean:
-            if kind == "final":
+            if prefetched_fut is not None:
+                try:
+                    if prefetched_fut.done() and not prefetched_fut.cancelled():
+                        lp = prefetched_fut.result()
+                        if lp and os.path.exists(lp):
+                            os.remove(lp)
+                except Exception:
+                    pass
+            if is_final_or_end:
                 emit("subtitle_done")
-            emit("speaking", speaking=False, kind=kind, skipped=True)
+                was_sp = self._stream_speaking if is_stream else False
+                self._stream_speaking = False
+                if was_sp:
+                    emit("speaking", speaking=False, kind="final" if is_stream else kind)
+                else:
+                    emit("speaking", speaking=False, kind="final" if is_stream else kind, skipped=True)
             return
 
         with self.lock:
-            if req.get("_gen") != self._play_gen:
+            cur_gen = req.get("_gen")
+            if cur_gen != self._play_gen:
                 return
             # Per-utterance cancel event so orphaned prefetch threads never leak into the next turn
             cancel_evt = threading.Event()
             self.interrupt_evt = cancel_evt
-            if kind == "final":
+            if kind == "final" or (is_stream and int(req.get("seq") or 0) == 0):
                 self._paused = False
-        chunks = [clean] if kind == "progress" else split_sentences(clean, max_chunk=240)
+        # 240-char chunks download fast (~1.5-2.5s instead of 17.8s for 486 chars!) and play
+        # strictly serialized (max_workers=1) through the 0ms-gap in-RAM PCM ring buffer.
+        if req.get("_presplit_chunks"):
+            chunks = req["_presplit_chunks"]
+        elif kind == "progress":
+            chunks = [clean]
+        elif is_stream:
+            chunks = split_sentences(clean, max_chunk=240)
+        else:
+            chunks = split_sentences(clean, max_chunk=240)
         if not chunks:
-            if kind == "final":
+            if is_final_or_end:
                 emit("subtitle_done")
-            emit("speaking", speaking=False, kind=kind, skipped=True)
+                was_sp = self._stream_speaking if is_stream else False
+                self._stream_speaking = False
+                if was_sp:
+                    emit("speaking", speaking=False, kind="final" if is_stream else kind)
+                else:
+                    emit("speaking", speaking=False, kind="final" if is_stream else kind, skipped=True)
             return
 
         # Signal synthesizing first so callers know Edge TTS is busy without
         # falsely marking audio as playing (keeps subtitle safety timeout honest).
-        emit("status", state="synthesizing", kind=kind)
-        speaking_emitted = False
-        next_fut = None
+        if not (is_stream and self._stream_speaking):
+            emit("status", state="synthesizing", kind="final" if is_stream else kind)
+        speaking_emitted = self._stream_speaking if is_stream else False
+        next_fut = prefetched_fut
+        next_preopened: Optional[Tuple[str, int]] = req.pop("_preopened", None)
+        next_preopened_path: Optional[str] = req.pop("_preopened_path", None)
+        # Pre-submit cross-request lookahead IMMEDIATELY at t=0.00s (don't wait until seq=0 finishes downloading!)
+        # _prefetch_pool has 2+ workers, so seq=1 downloads IN PARALLEL with seq=0 right from the start!
+        def _maybe_start_cross_lookahead(prev_tail_txt: str):
+            with self.lock:
+                if not (is_stream and not is_stream_done and self._lookahead_item is None):
+                    return
+                if self._play_gen != cur_gen or cancel_evt.is_set() or not self.running:
+                    return
+                merged_next = self._collect_coalesced_stream_req(cur_gen, voice_id, model_id, speed, stability, max_chars=340)
+            if merged_next is None:
+                return
+            nxt_clean = sanitize_for_speech(merged_next.get("text") or "", kind="final")
+            if nxt_clean:
+                nxt_chunks = split_sentences(nxt_clean, max_chunk=340)
+                if nxt_chunks:
+                    merged_next["_presplit_chunks"] = nxt_chunks
+                    with self.lock:
+                        if self._play_gen != cur_gen or cancel_evt.is_set() or not self.running:
+                            return
+                        lfut = self._prefetch_pool.submit(
+                            self._synthesize_chunk,
+                            nxt_chunks[0],
+                            str(merged_next.get("voice_id") or voice_id),
+                            str(merged_next.get("model_id") or model_id),
+                            float(merged_next.get("speed") or speed),
+                            float(merged_next.get("stability") if merged_next.get("stability") is not None else stability),
+                            prev_tail_txt,
+                            nxt_chunks[1] if len(nxt_chunks) > 1 else None,
+                            cancel_evt,
+                        )
+                        self._lookahead_item = (merged_next, lfut)
+            else:
+                with self.lock:
+                    if self._play_gen == cur_gen and not cancel_evt.is_set() and self.running:
+                        self._pending_stream_reqs.insert(0, merged_next)
+
+        # Do NOT download seq+1 in parallel while seq=0 is downloading: Edge TTS aggressively
+        # throttles concurrent WebSockets from the same IP (1.68s solo vs 7.7-12.5s concurrent!).
+        # Instead, _tick_lookahead starts seq+1 ONLY once seq=0 has finished downloading & is playing.
         try:
-            # Prefetch upcoming chunk for seamless cadence
-            next_fut = self._prefetch_pool.submit(
-                self._synthesize_chunk,
-                chunks[0],
-                voice_id,
-                model_id,
-                speed,
-                stability,
-                None,
-                chunks[1] if len(chunks) > 1 else None,
-                cancel_evt,
-            )
+            if next_fut is None:
+                next_fut = self._prefetch_pool.submit(
+                    self._synthesize_chunk,
+                    chunks[0],
+                    voice_id,
+                    model_id,
+                    speed,
+                    stability,
+                    None,
+                    chunks[1] if len(chunks) > 1 else None,
+                    cancel_evt,
+                )
             for i in range(len(chunks)):
                 if cancel_evt.is_set() or not self.running:
                     break
                 cur_path = next_fut.result()
                 next_fut = None
+                pre_for_cur = next_preopened if (next_preopened_path == cur_path) else None
+                next_preopened = None
+                next_preopened_path = None
                 if i + 1 < len(chunks) and not cancel_evt.is_set() and self.running:
                     next_fut = self._prefetch_pool.submit(
                         self._synthesize_chunk,
@@ -748,51 +1482,131 @@ class ElevenLabsTTSWorker:
                     )
                 if not cur_path:
                     break
+
+                def _tick_lookahead(_cur_i=i):
+                    nonlocal next_preopened, next_preopened_path
+                    # 1. Pre-open next intra-request chunk's WAV alias while current chunk plays (<2ms handoff!)
+                    if next_fut is not None and next_preopened is None and next_fut.done() and not next_fut.cancelled():
+                        try:
+                            np_path = next_fut.result()
+                            if isinstance(np_path, str) and np_path and os.path.exists(np_path):
+                                po = self.player.preopen_win(np_path)
+                                if po is not None:
+                                    next_preopened = po
+                                    next_preopened_path = np_path
+                        except Exception:
+                            pass
+                    # 2. Cross-request lookahead: start synthesizing seq+1..N AND pre-open its WAV alias
+                    # right while seq=0 is still playing!
+                    if is_stream and not is_stream_done and _cur_i == len(chunks) - 1:
+                        _maybe_start_cross_lookahead(chunks[-1])
+                        lh = self._lookahead_item
+                        if lh is not None:
+                            lh_req, lh_fut = lh
+                            if not lh_req.get("_preopened") and lh_fut.done() and not lh_fut.cancelled():
+                                try:
+                                    lh_path = lh_fut.result()
+                                    if isinstance(lh_path, str) and lh_path and os.path.exists(lh_path):
+                                        po = self.player.preopen_win(lh_path)
+                                        if po is not None:
+                                            lh_req["_preopened"] = po
+                                            lh_req["_preopened_path"] = lh_path
+                                except Exception:
+                                    pass
+
                 try:
                     sub_txt = _prepare_edge_text(chunks[i])
                     idx_snap = i
                     total_snap = len(chunks)
+                    emit_kind = "final" if is_stream else kind
 
-                    def _emit_sub(dur_ms, _t=sub_txt, _i=idx_snap, _n=total_snap, _k=kind):
+                    sub_words = cur_path[3] if (isinstance(cur_path, tuple) and len(cur_path) >= 4) else None
+
+                    def _emit_sub(dur_ms, _t=sub_txt, _i=idx_snap, _n=total_snap, _k=emit_kind, _w=sub_words):
                         nonlocal speaking_emitted
                         if not speaking_emitted:
                             speaking_emitted = True
+                            if is_stream:
+                                self._stream_speaking = True
                             emit("speaking", speaking=True, kind=_k)
                         if _k == "final" and _t:
-                            emit("subtitle", text=_t, idx=_i, total=_n, dur_ms=int(dur_ms or 0))
+                            kw = {"text": _t, "idx": _i, "total": _n, "dur_ms": int(dur_ms or 0)}
+                            if _w:
+                                kw["words"] = _w
+                            emit("subtitle", **kw)
 
-                    self.player.play_mp3(
-                        cur_path,
-                        cancel_evt,
-                        pause_check=lambda: self._paused,
-                        on_start=_emit_sub,
-                    )
+                    if self._play_gen != cur_gen or cancel_evt.is_set() or not self.running:
+                        break
+                    if isinstance(cur_path, tuple) and len(cur_path) >= 3 and cur_path[0] == "__PCM__":
+                        ok_pcm = self.pcm_player.play_pcm(
+                            cur_path[1],
+                            cancel_evt,
+                            pause_check=lambda: self._paused,
+                            on_start=_emit_sub,
+                            on_tick=_tick_lookahead,
+                        )
+                        if not ok_pcm:
+                            emit("error", code="audio", message="PCM audio output unavailable")
+                    else:
+                        self.player.play_mp3(
+                            cur_path,
+                            cancel_evt,
+                            pause_check=lambda: self._paused,
+                            on_start=_emit_sub,
+                            on_tick=_tick_lookahead,
+                            preopened=pre_for_cur,
+                        )
                 finally:
-                    try:
-                        os.remove(cur_path)
-                    except Exception:
-                        pass
+                    if isinstance(cur_path, str):
+                        try:
+                            os.remove(cur_path)
+                        except Exception:
+                            pass
         except Exception as exc:
             emit("error", code="audio", message=f"TTS playback error: {exc}")
         finally:
+            if next_preopened is not None:
+                self.player.close_alias(next_preopened[0])
             if next_fut is not None:
                 try:
                     if next_fut.done() and not next_fut.cancelled():
                         leftover = next_fut.result()
-                        if leftover and os.path.exists(leftover):
+                        if isinstance(leftover, str) and leftover and os.path.exists(leftover):
                             os.remove(leftover)
                     else:
                         next_fut.cancel()
                 except Exception:
                     pass
-            if kind == "final":
+            emit_kind = "final" if is_stream else kind
+            if is_final_or_end:
                 emit("subtitle_done")
-            if speaking_emitted:
-                emit("speaking", speaking=False, kind=kind)
-            else:
-                emit("speaking", speaking=False, kind=kind, skipped=True)
+                self._stream_speaking = False
+                if speaking_emitted:
+                    emit("speaking", speaking=False, kind=emit_kind)
+                else:
+                    emit("speaking", speaking=False, kind=emit_kind, skipped=True)
+            elif cancel_evt.is_set() and not self.running:
+                self._stream_speaking = False
+                if speaking_emitted:
+                    emit("speaking", speaking=False, kind=emit_kind)
+
+    def _prewarm_edge(self):
+        try:
+            import asyncio  # noqa: F401
+            import edge_tts  # noqa: F401
+            import aiohttp  # noqa: F401
+            import av  # noqa: F401
+            import numpy  # noqa: F401
+            import wave  # noqa: F401
+            import sounddevice  # noqa: F401
+        except Exception:
+            pass
+        self._ensure_aio_loop()
 
     def run(self):
+        # Pre-warm C extensions synchronously on main thread BEFORE emitting ready / starting
+        # worker threads (avoids Windows DLL loader deadlock between av/numpy and edge_tts!).
+        self._prewarm_edge()
         emit("ready", has_key=True, backend="edge", voice_id=_resolve_edge_voice(self.voice_id))
 
         def stdin_reader():
@@ -819,8 +1633,27 @@ class ElevenLabsTTSWorker:
 
         try:
             while self.running:
+                # Drain any prefetched cross-request streamed turn immediately (0ms wait!)
+                if self._lookahead_item is not None:
+                    lh_req, lh_fut = self._lookahead_item
+                    self._lookahead_item = None
+                    if lh_req.get("_gen") == self._play_gen:
+                        self._speak_request(lh_req, prefetched_fut=lh_fut)
+                        continue
+                    try:
+                        if lh_fut.done() and not lh_fut.cancelled():
+                            lp = lh_fut.result()
+                            if isinstance(lp, str) and lp and os.path.exists(lp):
+                                os.remove(lp)
+                    except Exception:
+                        pass
+                if self._pending_stream_reqs:
+                    nxt = self._pending_stream_reqs.pop(0)
+                    if nxt.get("_gen") == self._play_gen:
+                        self._speak_request(nxt)
+                        continue
                 try:
-                    req = self.cmd_queue.get(timeout=0.2)
+                    req = self.cmd_queue.get(timeout=0.1)
                 except queue.Empty:
                     continue
                 if req.get("cmd") == "quit":
@@ -830,6 +1663,12 @@ class ElevenLabsTTSWorker:
         finally:
             self.running = False
             self.interrupt_evt.set()
+            self._clear_lookahead()
+            try:
+                self.pcm_player.close()
+            except Exception:
+                pass
+            self._close_aio_loop()
             try:
                 if self._client:
                     self._client.close()

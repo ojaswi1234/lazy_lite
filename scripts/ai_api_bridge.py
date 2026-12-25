@@ -389,6 +389,38 @@ AMD_MODEL_CATALOG = {
         "output_modalities": ["text"],
         "chat_capable": True,
     },
+    "Patram1.5-7B": {
+        "category": "fast",
+        "label": "Fast (Lightweight Instruct)",
+        "context_length": 131072,
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "Muse-Glimmer-1.5-30B": {
+        "category": "general",
+        "label": "General (Reasoning)",
+        "context_length": 131072,
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "Qwen4-35B-A3B": {
+        "category": "coder",
+        "label": "Coder MoE (Fast)",
+        "context_length": 262144,
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
+    "GLM-5.3-Flash": {
+        "category": "flash",
+        "label": "Flash (Deep Reasoning)",
+        "context_length": 262144,
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "chat_capable": True,
+    },
     "Clef": {
         "category": "router",
         "label": "Aux-Router (Decision)",
@@ -5136,7 +5168,14 @@ HOW TO ACT:
             sys.stdout.write(f"> *Running {len(workers)} team agents in parallel: {roles_lbl}...*\n\n")
             sys.stdout.flush()
 
+            # AMD Token Lab enforces max 4 concurrent requests/key; cap parallel workers to 3 safely
+            _amd_sem = asyncio.Semaphore(3) if provider == "amd" else None
+
             async def _run_w(w):
+                w_prov = (w.get("provider") or provider or "").lower()
+                if w_prov == "amd" and _amd_sem is not None:
+                    async with _amd_sem:
+                        return await _invoke_agent_turn(w, state["messages"], is_hunter=False)
                 return await _invoke_agent_turn(w, state["messages"], is_hunter=False)
 
             worker_msgs = await asyncio.gather(*[_run_w(w) for w in workers], return_exceptions=True)

@@ -29,6 +29,8 @@ local _COLOR_CACHE_25 = { 255, 100, 100, 255 }
 local _COLOR_CACHE_26 = {220,60,60,255}
 local _COLOR_CACHE_27 = { 255, 255, 255, 255 }
 local ui_s = require "libraries.ui_smooth"
+local _ok_vh, ag_voice_helpers = pcall(require, "plugins.ag_modules.ag_voice_helpers")
+if not _ok_vh then ag_voice_helpers = nil end
 local _C_AUTO_STOP_BG = { 102, 40, 40, 255 }
 local _C_AUTO_STOP_FG = { 251, 73, 52, 255 }
 local _C_AUTOPILOT_BG = { 45, 90, 56, 255 }
@@ -3791,7 +3793,8 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
   self._voice_turn_pending = nil
   self:state().status              = "running"
   self:state()._ai_buf             = ""
-  self:state()._subtitle_hold      = (self.interview_active == true and config.ai_sidebar and config.ai_sidebar.voice_tts == true) or nil
+  local will_speak = (is_voice_turn == true) or (config.ai_sidebar and config.ai_sidebar.voice_tts == true)
+  self:state()._subtitle_hold      = will_speak or nil
   self:state()._subtitle_done_at   = nil
   if self:state()._subtitle_hold then
     self:state()._subtitle_state = { active = false, tab = self:state(), prefix = "", chunk_words = {}, shown_words = 0, started_at = 0, dur_sec = 0, last_blk_inv = 0 }
@@ -3811,6 +3814,8 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
   self:state()._turn_recorded      = false
   self:state()._voice_turn         = is_voice_turn
   self:state()._tts_final_spoken   = false
+  self:state()._tts_streamed_pos   = 0
+  self:state()._tts_stream_seq     = 0
   self:state()._last_tts_progress  = nil
   self:state()._last_tts_progress_t = 0
   self:state()._tts_stage_idx      = 0
@@ -4238,8 +4243,20 @@ function AGView:_ensure_tts_proc()
         if not words or #words == 0 then return end
         local now_t = system.get_time()
         local elapsed = math.max(0, now_t - (ss.started_at or 0))
-        local frac = (ss.dur_sec and ss.dur_sec > 0) and math.min(1.0, elapsed / ss.dur_sec) or 1.0
-        local target_n = math.max(1, math.min(#words, math.floor(frac * #words + 0.5)))
+        local elapsed_ms = elapsed * 1000.0
+        local target_n
+        if ss.word_timings and #ss.word_timings > 0 then
+          -- Exact WordBoundary timestamp sync (compensated for Smart-Speed silence trims!)
+          local count = 0
+          for wi = 1, #ss.word_timings do
+            local t_ms = tonumber(ss.word_timings[wi][1]) or 0
+            if t_ms <= elapsed_ms then count = wi else break end
+          end
+          target_n = math.max(1, math.min(#words, count))
+        else
+          local frac = (ss.dur_sec and ss.dur_sec > 0) and math.min(1.0, elapsed / ss.dur_sec) or 1.0
+          target_n = math.max(1, math.min(#words, math.floor(frac * #words + 0.5)))
+        end
         if target_n ~= ss.shown_words then
           ss.shown_words = target_n
           local part = table.concat(words, " ", 1, target_n)
@@ -4271,7 +4288,7 @@ function AGView:_ensure_tts_proc()
               if evt.event == "subtitle" and evt.text and #evt.text > 0 then
                 local st = _active_sub_tab()
                 local ss = st and st._subtitle_state
-                if self.interview_active and st and ss and st._subtitle_hold then
+                if st and ss and st._subtitle_hold then
                   if ss.active and ss.chunk_words and #ss.chunk_words > 0 then
                     local prev_full = table.concat(ss.chunk_words, " ")
                     ss.prefix = (#ss.prefix > 0) and (ss.prefix .. " " .. prev_full) or prev_full
@@ -4282,6 +4299,7 @@ function AGView:_ensure_tts_proc()
                   end
                   ss.active = true
                   ss.chunk_words = words
+                  ss.word_timings = (type(evt.words) == "table" and #evt.words > 0) and evt.words or nil
                   ss.shown_words = 0
                   ss.started_at = system.get_time()
                   local dur_ms = tonumber(evt.dur_ms) or 0
@@ -4346,7 +4364,7 @@ function AGView:_ensure_tts_proc()
         if ech and #ech > 0 then
           stderr_acc = (stderr_acc .. ech):sub(-2048)
         end
-        coroutine.yield(0.04)
+        coroutine.yield(0.025)
       end
 
       if active_proc then
@@ -4364,11 +4382,17 @@ function AGView:_ensure_tts_proc()
         end)
         local rc = nil
         pcall(function() rc = active_proc:returncode() end)
-        if rc and rc ~= 0 and not saw_evt_err then
+        -- Suppress bogus fatal errors when we intentionally stopped/replaced/killed the TTS daemon
+        -- (Lite-XL reports rc == -1 on Windows terminate/kill, and self.tts_proc ~= active_proc on respawn).
+        if self.tts_proc == active_proc and rc and rc ~= 0 and not saw_evt_err and not self._tts_intentional_stop then
           local detail = stderr_acc:gsub("[\r\n]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
           if #detail > 160 then detail = detail:sub(-160) end
-          self:_set_voice_error("Voice TTS exited unexpectedly (code " .. tostring(rc) .. ")" .. (#detail > 0 and (": " .. detail) or ""), true)
+          if rc ~= -1 or #detail > 0 then
+            local suffix = (#detail > 0) and (": " .. detail) or ""
+            self:_set_voice_error("Voice TTS exited unexpectedly (code " .. tostring(rc) .. ")" .. suffix, true)
+          end
         end
+        self._tts_intentional_stop = false
       end
 
       if self.tts_proc == active_proc then
@@ -4390,35 +4414,18 @@ function AGView:_ensure_tts_proc()
   return proc
 end
 
-function AGView:speak_tts(text, kind)
-  if not text or text == "" then return end
+function AGView:speak_tts(text, kind, opts)
+  local is_stream_end = (kind == "stream" and opts and opts.done == true)
+  if (not text or text == "") and not is_stream_end then return end
+  text = text or ""
   -- Edge Neural TTS runs primary (zero API key, zero quota) inside voice_tts_bridge.py
   self._tts_quota_until = nil
 
-  -- Filter out system messages and status updates from TTS
-  local filtered_text = text
-  -- Remove model switch notifications (whole line, may span formats)
-  filtered_text = filtered_text:gsub("[^\n]*[Aa]uto%-switched[^\n]*\n?", "")
-  filtered_text = filtered_text:gsub("[^\n]*endpoint degraded[^\n]*\n?", "")
-  filtered_text = filtered_text:gsub("%*%([^%)]*%)", "") -- Remove *(status)* patterns
-  -- Strip HTML details/summary blocks (team swarm reports) entirely
-  filtered_text = filtered_text:gsub("<details[^>]*>.-</details>", "")
-  filtered_text = filtered_text:gsub("<summary[^>]*>.-</summary>", "")
-  filtered_text = filtered_text:gsub("<details[^>]*>.-$", "")
-  -- Strip swarm/status noise lines
-  filtered_text = filtered_text:gsub("[^\n]*%[STATUS[^\n]*\n?", "")
-  filtered_text = filtered_text:gsub("[^\n]*[Rr]unning %d+ team agents[^\n]*\n?", "")
-  filtered_text = filtered_text:gsub("[^\n]*Team Swarm[^\n]*\n?", "")
-  filtered_text = filtered_text:gsub("%[APPROVE%]", ""):gsub("%[REJECT%]", "")
-  filtered_text = filtered_text:gsub("%[HITL_APPROVAL_REQUIRED%]", "")
-  -- Remove markdown formatting for cleaner speech
-  filtered_text = filtered_text:gsub("%*%*([^%*]+)%*%*", "%1") -- **bold** -> bold
-  filtered_text = filtered_text:gsub("%*([^%*]+)%*", "%1") -- *italic* -> italic
-  filtered_text = filtered_text:gsub("`([^`]+)`", "%1") -- `code` -> code
-  filtered_text = filtered_text:gsub("^#+%s*", "") -- Remove markdown headers
+  -- Filter out system messages and status updates from TTS (modular helper)
+  local filtered_text = ag_voice_helpers and ag_voice_helpers.filter_tts_text(text) or tostring(text or "")
 
-  -- Skip if no meaningful content after filtering
-  if not filtered_text:match("%S") then return end
+  -- Skip if no meaningful content after filtering (unless closing a streamed turn)
+  if not filtered_text:match("%S") and not is_stream_end then return end
 
   local ok_json, json = pcall(require, "plugins.lsp.json")
   if not ok_json or not json or not json.encode then
@@ -4448,14 +4455,19 @@ function AGView:speak_tts(text, kind)
 
   local spd = (config.ai_sidebar and config.ai_sidebar.elevenlabs_speed) or 1.0
   local stab = (config.ai_sidebar and config.ai_sidebar.elevenlabs_stability) or 0.52
-  local enc_ok, payload = pcall(json.encode, {
+  local payload_tbl = {
     cmd = "speak",
     text = tostring(filtered_text),
     kind = kind or "final",
     voice_id = vid,
     speed = spd,
     stability = stab,
-  })
+  }
+  if kind == "stream" and opts then
+    payload_tbl.seq = tonumber(opts.seq) or 0
+    payload_tbl.done = (opts.done == true)
+  end
+  local enc_ok, payload = pcall(json.encode, payload_tbl)
   if not enc_ok or not payload then
     self:_set_voice_error("Failed to encode Voice TTS payload.", false)
     return
@@ -5004,6 +5016,9 @@ function AGView:_is_stall_ui_allowed(tab)
 end
 
 function AGView:_get_stall_info(now_t)
+  if ag_voice_helpers and ag_voice_helpers.get_stall_info then
+    return ag_voice_helpers.get_stall_info(self, now_t)
+  end
   if not self:_is_stall_ui_allowed() then return nil end
   local now = now_t or system.get_time()
   -- 1. Voice / STT stalls & cold-start loader
@@ -5102,6 +5117,7 @@ function AGView:_handle_stall_action(action_id)
   elseif action_id == "voice_stop" then
     self:stop_voice()
   elseif action_id == "tts_restart" then
+    self._tts_intentional_stop = true
     self:stop_tts()
     if self.tts_proc then
       pcall(function() self.tts_proc:kill() end)
@@ -5867,6 +5883,48 @@ function AGView:_poll_background_tasks()
         if #out_parts > 0 then
           tab._last_chunk_at = system.get_time()
           append_clean_ai_chunk(tab, table.concat(out_parts))
+          -- Keep voice replies on a SINGLE Edge TTS WebSocket when _subtitle_hold is active:
+          -- Microsoft Edge TTS throttles concurrent WebSockets (1.68s solo vs 8-12s concurrent!).
+          -- Text stays hidden until playback begins, then reveals smoothly at 40fps with zero gaps.
+          local is_active_tts_tab = (self.interview_active and tab == self.interview_tab) or (not self.interview_active and tab == self:state())
+          if is_active_tts_tab and not tab._subtitle_hold and not tab.stopped_by_user and not tab._tts_final_spoken and (tab._voice_turn or (config.ai_sidebar and config.ai_sidebar.voice_tts)) then
+            local full_buf = tab._ai_buf or ""
+            local is_err_buf = full_buf:find("^###%s*[⚠⛔⏱⏳]") or full_buf:find("^MISSING_API_KEY:") or full_buf:find("^%[TIMEOUT%]")
+            local _, fence_cnt = full_buf:gsub("```", "")
+            if not is_err_buf and (fence_cnt % 2 == 0) then
+              local spos = tab._tts_streamed_pos or 0
+              while spos < #full_buf do
+                local rem = full_buf:sub(spos + 1)
+                local seq = tab._tts_stream_seq or 0
+                local cut = nil
+                local min_len = (seq == 0) and 18 or 40
+                -- Prefer sentence boundaries (. ! ? followed by space/newline) or newline
+                local p_s, p_e = rem:find("[%.!?]%s+")
+                if p_s and p_s >= min_len then
+                  cut = p_e
+                else
+                  local nl = rem:find("\n+")
+                  if nl and nl >= min_len then
+                    cut = nl
+                  elseif seq == 0 and #rem >= 60 then
+                    -- Fast clause break for opening phrase so first audio plays ASAP
+                    local c_s, c_e = rem:find("[,;:]%s+", 28)
+                    if c_s and c_s <= 110 then
+                      cut = c_e
+                    end
+                  end
+                end
+                if not cut then break end
+                local seg = rem:sub(1, cut)
+                spos = spos + cut
+                tab._tts_streamed_pos = spos
+                if seg:match("%S") and not seg:match("^%*%(") then
+                  tab._tts_stream_seq = seq + 1
+                  self:speak_tts(seg, "stream", { seq = seq, done = false })
+                end
+              end
+            end
+          end
           core.redraw = true
         end
         local err_parts = {}
@@ -6123,13 +6181,22 @@ function AGView:_poll_background_tasks()
 
           if not task_failed and not tab.stopped_by_user and not tab._tts_final_spoken and (tab._voice_turn or (config.ai_sidebar and config.ai_sidebar.voice_tts)) then
             local spoken_txt = tab._ai_buf
-            if spoken_txt and spoken_txt:match("%S") and not spoken_txt:match("^%*%(") then
+            local streamed_seq = tab._tts_stream_seq or 0
+            if streamed_seq > 0 then
+              tab._tts_final_spoken = true
+              if tab._subtitle_hold then
+                tab._subtitle_done_at = system.get_time()
+              end
+              local tail = (spoken_txt or ""):sub((tab._tts_streamed_pos or 0) + 1)
+              self:speak_tts(tail, "stream", { seq = streamed_seq, done = true })
+            elseif spoken_txt and spoken_txt:match("%S") and not spoken_txt:match("^%*%(") then
               tab._tts_final_spoken = true
               if tab._subtitle_hold then
                 tab._subtitle_done_at = system.get_time()
               end
               self:speak_tts(spoken_txt, "final")
-
+            end
+            if tab._tts_final_spoken then
               -- Record interviewer answer into transcript for model-switch context
               if self.interview_active and self.interview_responses and #self.interview_responses > 0 then
                 local last = self.interview_responses[#self.interview_responses]
@@ -6804,8 +6871,17 @@ function core.quit(force)
       if c.process then pcall(function() c.process:kill() end) end
     end
     if instance.model_proc then pcall(function() instance.model_proc:kill() end) end
-    if instance.tts_proc then pcall(function() instance.tts_proc:kill() end) end
-    if instance.voice_proc then pcall(function() instance.voice_proc:kill() end) end
+    if instance.tts_proc then
+      instance._tts_intentional_stop = true
+      pcall(function() instance.tts_proc:write('{"cmd":"stop"}\n{"cmd":"quit"}\n') end)
+      pcall(function() instance.tts_proc:terminate() end)
+      pcall(function() instance.tts_proc:kill() end)
+    end
+    if instance.voice_proc then
+      pcall(function() instance.voice_proc:write("PAUSE\nQUIT\n") end)
+      pcall(function() instance.voice_proc:terminate() end)
+      pcall(function() instance.voice_proc:kill() end)
+    end
     if instance.temp_files then
       for _, fpath in ipairs(instance.temp_files) do
         pcall(os.remove, fpath)
@@ -7641,6 +7717,10 @@ function AGView:_draw_composer_actions(P, small_font, inp_x, inp_w, act_y, actio
 
   -- Draw Unified Voice Mode Button (Listening / Speaking Response / Idle)
   local vy = act_y + math.floor((action_row_h - mh) / 2)
+  if self.interview_active then
+    -- Subtle inline interview-mode indicator dot on the voice pill border
+    renderer.draw_rect(voice_x - 1, vy - 1, voice_w + 2, mh + 2, { P.fg_accent[1], P.fg_accent[2], P.fg_accent[3], 85 })
+  end
   if is_voice then
     local v_level_factor = math.min(1.0, math.max(0.0, ((self.voice_level or 0) - 300) / 1000))
     local v_pulse = (math.sin(self.tick / 6) + 1) / 2
@@ -13413,6 +13493,11 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     if ag_point_in(self._interview_teams_btn, mx, my) then
       config.ai_sidebar = config.ai_sidebar or {}
       config.ai_sidebar.use_teams_for_interview = not config.ai_sidebar.use_teams_for_interview
+      if not config.ai_sidebar.use_teams_for_interview then
+        self.interview_team = nil
+        self.interview_team_idx = 0
+        self._interview_last_speaker = nil
+      end
       core.redraw = true
       return true
     end
@@ -14653,6 +14738,8 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
         end
       end
       self._interview_last_speaker = nil
+      self.interview_team = nil
+      self.interview_team_idx = 0
       self.interview_questions_asked = 0
       self.interview_responses = {}
       self.interview_agent_notes = nil
@@ -17350,7 +17437,7 @@ function AGView:_wrap_interview_turn(q)
   -- Sequential team persona rotation (skip Review Synthesizer)
   local persona_ctx = ""
   local speaker_name = "Interviewer"
-  if self.interview_active and self.interview_team and #self.interview_team > 0 then
+  if self.interview_active and (config.ai_sidebar and config.ai_sidebar.use_teams_for_interview == true) and self.interview_team and #self.interview_team > 0 then
     self.interview_team_idx = (self.interview_team_idx or 0) + 1
     local speakers = {}
     for _, p in ipairs(self.interview_team) do
@@ -17565,6 +17652,7 @@ function AGView:_start_interview()
   self.interview_agent_notes = nil
   self.interview_team = nil
   self.interview_team_idx = 0
+  self._interview_last_speaker = nil
   self.interview_start_time = system.get_time()
   self.show_interview_modal = false
   self._interview_modal_logged = false
@@ -17676,6 +17764,8 @@ function AGView:_end_interview()
     end
   end
   self._interview_last_speaker = nil
+  self.interview_team = nil
+  self.interview_team_idx = 0
   local elapsed = system.get_time() - (self.interview_start_time or system.get_time())
   local elapsed_min = math.floor(elapsed / 60)
 
