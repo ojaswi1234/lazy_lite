@@ -3802,6 +3802,7 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
   self:state()._ai_displayed_chars = 0
   self:state().started_at          = os.time()
   self:state()._chat_start_time    = system.get_time()
+  self:state()._last_chunk_at      = system.get_time()
   self:state().progress_status     = nil
   self:state().warned_slow         = false
   self:state()._active_tool_id     = tool_id
@@ -3947,6 +3948,13 @@ function AGView:submit(prompt, is_auto_continuation, hidden)
       current_tab.has_session = true
       current_tab._chat_started_at = os.time()
       current_tab._chat_start_time = system.get_time()
+      current_tab._last_chunk_at = system.get_time()
+      current_tab._is_interview_turn = (self.interview_active == true)
+      local has_team_arg = false
+      for _, a in ipairs(final_argv or {}) do
+        if a == "--team-config" then has_team_arg = true; break end
+      end
+      current_tab._is_multi_agent = has_team_arg
       -- One-shot pointers used by resume/fork for this run; clear immediately so subsequent turns
       -- continue sequentially from the new head instead of rewinding to the old checkpoint.
       current_tab.checkpoint_id = nil
@@ -4289,6 +4297,7 @@ function AGView:_ensure_tts_proc()
                 self.tts_speaking = (evt.speaking == true)
                 if evt.speaking == true then
                   self._tts_synthesizing = false
+                  self._tts_synth_started_at = nil
                   self.voice_error = nil
                   self.voice_error_at = nil
                   -- Prevent speaker-to-mic feedback loop if mic was left open
@@ -4297,6 +4306,7 @@ function AGView:_ensure_tts_proc()
                   end
                 else
                   self._tts_synthesizing = false
+                  self._tts_synth_started_at = nil
                   local st = _active_sub_tab()
                   if st and st._subtitle_hold then
                     _release_subtitle_hold(st, true)
@@ -4306,12 +4316,16 @@ function AGView:_ensure_tts_proc()
               elseif evt.event == "status" then
                 if evt.state == "synthesizing" then
                   self._tts_synthesizing = true
+                  self._tts_synth_started_at = system.get_time()
+                  core.redraw = true
                 elseif evt.state == "tts_voice_retry" then
+                  self._tts_synth_started_at = system.get_time()
                   core.log("[Voice TTS] Retrying with %s", tostring(evt.voice or "default"))
                 end
               elseif evt.event == "error" and evt.message then
                 self.tts_speaking = false
                 self._tts_synthesizing = false
+                self._tts_synth_started_at = nil
                 saw_evt_err = true
                 local st = _active_sub_tab()
                 if st and st._subtitle_hold then
@@ -4361,6 +4375,7 @@ function AGView:_ensure_tts_proc()
         self.tts_proc = nil
         self.tts_speaking = false
         self._tts_synthesizing = false
+        self._tts_synth_started_at = nil
         local st = _active_sub_tab()
         if st and st._subtitle_hold then
           _release_subtitle_hold(st, true)
@@ -4465,6 +4480,7 @@ function AGView:stop_tts()
     _proc_write_ok(self.tts_proc, '{"cmd":"stop"}\n')
   end
   self._tts_synthesizing = false
+  self._tts_synth_started_at = nil
   self.tts_paused = false
   -- Release any active subtitle hold so stopping TTS never leaves an empty chat bubble
   local st = self._subtitle_tab or self:state()
@@ -4682,6 +4698,8 @@ function AGView:_ensure_voice_proc()
             local p_ok, evt = pcall(json.decode, line)
             if p_ok and type(evt) == "table" and evt.event then
               if evt.event == "level" then
+                self._voice_last_evt_at = system.get_time()
+                self._voice_ready = true
                 if self.voice_active then
                   self.voice_level = evt.rms or 0
                   if evt.speaking ~= nil then
@@ -4689,26 +4707,35 @@ function AGView:_ensure_voice_proc()
                   end
                 end
               elseif evt.event == "ready" then
+                self._voice_last_evt_at = system.get_time()
+                self._voice_ready = true
                 core.log("[VoiceDiag] ready backend=%s threshold=%s", tostring(evt.backend), tostring(evt.threshold))
                 self.voice_error = nil
                 self.voice_error_at = nil
+                core.redraw = true
               elseif evt.event == "status" then
+                self._voice_last_evt_at = system.get_time()
                 if evt.state == "speaking" and self.voice_active then
                   self.voice_speaking = true
                   self._voice_processing = false
+                  self._voice_proc_started_at = nil
                   core.redraw = true
                 elseif evt.state == "processing" then
                   self.voice_speaking = false
                   self._voice_processing = true
+                  self._voice_proc_started_at = system.get_time()
                   core.redraw = true
                 elseif evt.state == "listening" or evt.state == "paused" then
                   self.voice_speaking = false
                   self._voice_processing = false
+                  self._voice_proc_started_at = nil
                   core.redraw = true
                 elseif evt.state == "stt_fallback" then
                   core.log("[Voice STT] Switched to fallback backend: %s", tostring(evt.backend or "groq"))
                 end
               elseif evt.event == "error" then
+                self._voice_last_evt_at = system.get_time()
+                self._voice_proc_started_at = nil
                 core.error("[VoiceDiag] code=%s fatal=%s: %s", tostring(evt.code), tostring(evt.fatal), tostring(evt.message))
                 local code = evt.code or "stt"
                 local msg = evt.message or "Voice typing failed."
@@ -4723,6 +4750,7 @@ function AGView:_ensure_voice_proc()
                   self:stop_voice(true)
                 end
               elseif evt.event == "interim" and evt.text and #evt.text > 0 then
+                self._voice_last_evt_at = system.get_time()
                 if self.voice_active then
                   local ttab = _voice_target_tab()
                   ttab.input = evt.text
@@ -4730,6 +4758,8 @@ function AGView:_ensure_voice_proc()
                   core.redraw = true
                 end
               elseif evt.event == "final" and evt.text and #evt.text > 0 then
+                self._voice_last_evt_at = system.get_time()
+                self._voice_proc_started_at = nil
                 -- Accept transcripts that were already in-flight ("processing") even if user
                 -- clicked PAUSE while Cloudflare/Groq was finishing the HTTP request.
                 local accept_final = self.voice_active or self._voice_processing
@@ -4869,6 +4899,8 @@ function AGView:_ensure_voice_proc()
           end
         end
         self.voice_proc = nil
+        self._voice_ready = false
+        self._voice_proc_started_at = nil
         if self.voice_active then
           self.voice_active = false
           self.voice_speaking = false
@@ -4916,6 +4948,10 @@ function AGView:start_voice()
   self.voice_active = true
   self.voice_speaking = false
   self.voice_level = 0
+  local now_v = system.get_time()
+  self._voice_started_at = now_v
+  self._voice_last_evt_at = now_v
+  self._voice_proc_started_at = nil
   core.log("[Voice] 🎙️ Real-time voice typing active (Speak normally)")
   core.redraw = true
 end
@@ -4923,11 +4959,13 @@ end
 function AGView:stop_voice(silent)
   if not self.voice_active then
     self._voice_processing = false
+    self._voice_proc_started_at = nil
     return
   end
   self.voice_active = false
   self.voice_speaking = false
   self._voice_processing = false
+  self._voice_proc_started_at = nil
   self.voice_level = 0
   if self.voice_proc and self.voice_proc:running() then
     local ok_w = _proc_write_ok(self.voice_proc, "PAUSE\n")
@@ -4953,6 +4991,134 @@ function AGView:toggle_voice()
   else
     self:start_voice()
   end
+end
+
+-- ── Stall Detection & Action Helpers (Interview & Multi-Agent Modes Only) ──
+function AGView:_is_stall_ui_allowed(tab)
+  if self.interview_active == true then return true end
+  local st = tab or self:state()
+  if st and (st._is_interview_turn == true or st._is_multi_agent == true) then
+    return true
+  end
+  return false
+end
+
+function AGView:_get_stall_info(now_t)
+  if not self:_is_stall_ui_allowed() then return nil end
+  local now = now_t or system.get_time()
+  -- 1. Voice / STT stalls & cold-start loader
+  if self._voice_processing and self._voice_proc_started_at then
+    local p_age = now - self._voice_proc_started_at
+    if p_age >= 8.0 then
+      return {
+        kind = "voice_processing_stall",
+        is_stall = true,
+        elapsed = p_age,
+        label = string.format("Transcription stalled (%.0fs) — retrying or restart", p_age),
+        actions = {
+          { id = "voice_restart", label = "Restart" },
+          { id = "voice_stop",    label = "Stop" },
+        },
+      }
+    end
+  end
+  if self.voice_active and not self._voice_processing then
+    local last_ev = self._voice_last_evt_at or self._voice_started_at or now
+    local silence_ev = now - last_ev
+    if silence_ev >= 3.5 then
+      return {
+        kind = "voice_mic_stall",
+        is_stall = true,
+        elapsed = silence_ev,
+        label = string.format("Mic stalled (%.0fs) — no audio events", silence_ev),
+        actions = {
+          { id = "voice_restart", label = "Restart" },
+          { id = "voice_stop",    label = "Stop" },
+        },
+      }
+    elseif not self._voice_ready and (now - (self._voice_started_at or now)) >= 0.4 then
+      local start_age = now - (self._voice_started_at or now)
+      return {
+        kind = "voice_starting",
+        is_stall = false,
+        elapsed = start_age,
+        label = string.format("Starting microphone (%.1fs)...", start_age),
+        actions = {
+          { id = "voice_stop", label = "Cancel" },
+        },
+      }
+    end
+  end
+
+  -- 2. TTS synthesis stall
+  if self._tts_synthesizing and not self.tts_speaking and self._tts_synth_started_at then
+    local tts_age = now - self._tts_synth_started_at
+    if tts_age >= 6.0 then
+      return {
+        kind = "tts_stall",
+        is_stall = true,
+        elapsed = tts_age,
+        label = string.format("Speech synthesis stalled (%.0fs)", tts_age),
+        actions = {
+          { id = "tts_restart", label = "Reset" },
+          { id = "tts_stop",    label = "Stop" },
+        },
+      }
+    end
+  end
+
+  -- 3. Active AI response streaming stall (no stdout chunk or [STATUS:] for >= 12s)
+  local st = self:state()
+  if st and st.process and st.status == "running" then
+    local last_c = st._last_chunk_at or st._chat_start_time or now
+    local idle_c = now - last_c
+    if idle_c >= 12.0 then
+      return {
+        kind = "ai_stream_stall",
+        is_stall = true,
+        elapsed = idle_c,
+        label = string.format("No AI output for %.0fs — waiting or stalled", idle_c),
+        actions = {
+          { id = "ai_stop", label = "Stop" },
+        },
+      }
+    end
+  end
+
+  return nil
+end
+
+function AGView:_handle_stall_action(action_id)
+  if action_id == "voice_restart" then
+    self:stop_voice(true)
+    if self.voice_proc then
+      pcall(function() self.voice_proc:kill() end)
+      self.voice_proc = nil
+    end
+    self._voice_ready = false
+    self._voice_reader_proc = nil
+    core.log("[Voice] Restarting voice typing daemon...")
+    self:start_voice()
+  elseif action_id == "voice_stop" then
+    self:stop_voice()
+  elseif action_id == "tts_restart" then
+    self:stop_tts()
+    if self.tts_proc then
+      pcall(function() self.tts_proc:kill() end)
+      self.tts_proc = nil
+    end
+    self._tts_reader_proc = nil
+    core.log("[Voice TTS] Resetting speech synthesis engine...")
+    self:_ensure_tts_proc()
+  elseif action_id == "tts_stop" then
+    self:stop_tts()
+  elseif action_id == "ai_stop" then
+    local st = self:state()
+    if st and st.process then
+      self:_stop_tab(st, "\n\n[Stopped by user — stream stalled]")
+    end
+  end
+  core.redraw = true
 end
 
 -- ── Ephemeral Generated Image Card Helpers ────────────────────────────────────
@@ -5220,7 +5386,10 @@ local function sanitize_ai_output(out, tab)
   end
   out = out:gsub("[ \t]*%[STATUS:([^\n]*%])[ \t]*\n*", function(st_block)
     local st = (st_block:match("^(.-)%]%s*$") or st_block:gsub("%]%s*$", "")):match("^%s*(.-)%s*$")
-    if tab then tab.progress_status = st end
+    if tab then
+      tab.progress_status = st
+      tab._last_chunk_at = system.get_time()
+    end
     return ""
   end)
   if tab and #out > 0 then
@@ -5242,6 +5411,7 @@ local function sanitize_ai_output(out, tab)
   out = out:gsub("[ \t]*%[MCP%]%s*([^\n]*)\n*", function(mcp_msg)
     if tab and mcp_msg and #mcp_msg > 0 then
       tab.progress_status = mcp_msg
+      tab._last_chunk_at = system.get_time()
     end
     return ""
   end)
@@ -5249,6 +5419,7 @@ local function sanitize_ai_output(out, tab)
   out = out:gsub("[ \t]*%[INFO%]%s*([^\n]*)\n*", function(info_msg)
     if tab and info_msg and #info_msg > 0 then
       tab.progress_status = info_msg
+      tab._last_chunk_at = system.get_time()
     end
     return ""
   end)
@@ -5437,16 +5608,19 @@ function AGView:update()
     core.redraw = true
   end
 
-  -- Gentle 12fps pulse for elapsed clock while AI request is in-flight
-  if st_cur and st_cur.status == "running" then
-    if not self._last_run_pulse or (now_u - self._last_run_pulse) >= 0.083 then
+  -- Smooth wall-clock redraws: 60fps when stall/cold-start loader is visible, ~30fps while running/voice
+  local has_stall_ui = (self:_get_stall_info(now_u) ~= nil)
+  if has_stall_ui then
+    core.redraw = true
+  elseif st_cur and st_cur.status == "running" then
+    if not self._last_run_pulse or (now_u - self._last_run_pulse) >= 0.033 then
       self._last_run_pulse = now_u
       core.redraw = true
     end
   end
 
-  if self.voice_active or self.tts_speaking then
-    if not self._last_voice_redraw or (now_u - self._last_voice_redraw) >= 0.066 then
+  if self.voice_active or self.tts_speaking or self._tts_synthesizing then
+    if not self._last_voice_redraw or (now_u - self._last_voice_redraw) >= 0.033 then
       self._last_voice_redraw = now_u
       core.redraw = true
     end
@@ -5620,7 +5794,7 @@ function AGView:_poll_background_tasks()
           if fetch_tool_id == "cloud_api" then
             local nv_fallback = nil
             for _, m in ipairs(parsed) do
-              if m.name == "nvidia/nvidia/nemotron-3.5-bolt-e4b" then pick = m.name; tc.active_provider = "nvidia"; break end
+              if m.name == "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b" then pick = m.name; tc.active_provider = "nvidia"; break end
               if not nv_fallback and m.name:match("^nvidia[/\\]") then nv_fallback = m.name end
             end
             if not tc.active_provider and nv_fallback then
@@ -5691,6 +5865,7 @@ function AGView:_poll_background_tasks()
           end
         end
         if #out_parts > 0 then
+          tab._last_chunk_at = system.get_time()
           append_clean_ai_chunk(tab, table.concat(out_parts))
           core.redraw = true
         end
@@ -6374,7 +6549,7 @@ function AGView:_warm_model_cache()
       if id == "cloud_api" then
         local nv_fallback = nil
         for _, m in ipairs(self.model_list) do
-          if m.name == "nvidia/nvidia/nemotron-3.5-bolt-e4b" then pick = m.name; tc.active_provider = "nvidia"; break end
+          if m.name == "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b" then pick = m.name; tc.active_provider = "nvidia"; break end
           if not nv_fallback and m.name:match("^nvidia[/\\]") then nv_fallback = m.name end
         end
         if not tc.active_provider and nv_fallback then
@@ -6477,8 +6652,8 @@ local _CLOUD_PROVIDER_ORDER = {
 local _CLOUD_PROVIDER_DEFAULTS = {
   gemini    = { "gemini/gemini-2.5-flash", "gemini/gemini-2.5-pro", "gemini/gemini-2.5-flash-lite" },
   groq      = { "groq/qwen/qwen3.8-27b", "groq/llama-3.3-70b-versatile", "groq/llama-3.1-8b-instant" },
-  nvidia    = { "nvidia/nvidia/nemotron-3.5-bolt-e4b", "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "nvidia/nvidia/nemotron-3-ultra-550b-a55b" },
-  amd       = { "amd/DeepSeek-V4.1-Flash", "amd/Qwen3.8-27B", "amd/Gemma-4-31B-IT" },
+  nvidia    = { "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "nvidia/poolside/laguna-xs-2.1" },
+  amd       = { "amd/DeepSeek-V4.1-Flash", "amd/Qwen3.8-27B", "amd/MiniCPM-V-4.7-35B-A3B" },
   openai    = { "openai/gpt-4o", "openai/gpt-4o-mini", "openai/o4-mini" },
   anthropic = { "anthropic/claude-3-7-sonnet-20250219", "anthropic/claude-3-5-haiku-latest" },
   ollama    = { "ollama/llama3.3", "ollama/qwen2.5-coder", "ollama/mistral-large-3:675b" },
@@ -8397,8 +8572,98 @@ function AGView:draw()
     end
   end
 
-  -- Restrict chat history rendering to stop above the plan bar / queue strip / composer
-  local chat_bot = inp_y - (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) - (plan_total_h > 0 and (plan_total_h + 6 * SCALE) or 0) - pad
+  -- Live Stall / Cold-Start Loader Banner (0 px when healthy & idle, 60fps wall-clock smooth)
+  local stall_total_h = 0
+  self._stall_btns = {}
+  local now_st = system.get_time()
+  local stall_info = self:_get_stall_info(now_st)
+  if stall_info then
+    local sf = style.small_font or style.font
+    stall_total_h = math.floor(26 * SCALE)
+    local stack_off = (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) + (plan_total_h > 0 and (plan_total_h + 6 * SCALE) or 0)
+    local st_y = inp_y - stack_off - stall_total_h - 6 * SCALE
+    local accent_c = stall_info.is_stall and { 250, 189, 47 } or P.fg_accent
+    local pulse_s = (math.sin(now_st * 3.2) + 1) * 0.5
+    local bg_tint = stall_info.is_stall
+      and { 52, 42, 20, math.floor(218 + 26 * pulse_s) }
+      or P.bg_darker
+    renderer.draw_rect(inp_x, st_y, inp_w, stall_total_h, bg_tint)
+    draw_rect_outline(inp_x, st_y, inp_w, stall_total_h, { accent_c[1], accent_c[2], accent_c[3], math.floor(125 + 95 * pulse_s) })
+
+    -- Buttery Material/VS Code-style indeterminate sweep bar along top edge (eased in/out, soft tail)
+    local bar_h = math.max(2, math.floor(2 * SCALE))
+    local bar_w = math.max(32 * SCALE, math.floor(inp_w * 0.34))
+    local cycle = (now_st % 1.45) / 1.45
+    local eased = (cycle < 0.5)
+      and (4 * cycle * cycle * cycle)
+      or (1 - ((-2 * cycle + 2) ^ 3) / 2)
+    local start_x = inp_x - bar_w
+    local end_x = inp_x + inp_w
+    local bar_x = start_x + (end_x - start_x) * eased
+    core.push_clip_rect(inp_x, st_y, inp_w, bar_h)
+    renderer.draw_rect(inp_x, st_y, inp_w, bar_h, { accent_c[1], accent_c[2], accent_c[3], 32 })
+    local tail_w = math.floor(bar_w * 0.45)
+    local core_w = math.floor(bar_w * 0.55)
+    renderer.draw_rect(bar_x - tail_w * 0.55, st_y, tail_w, bar_h, { accent_c[1], accent_c[2], accent_c[3], 70 })
+    renderer.draw_rect(bar_x, st_y, bar_w, bar_h, { accent_c[1], accent_c[2], accent_c[3], 150 })
+    renderer.draw_rect(bar_x + bar_w - core_w, st_y, core_w, bar_h, { accent_c[1], accent_c[2], accent_c[3], 245 })
+    core.pop_clip_rect()
+
+    -- Action buttons on the right
+    local sbx = inp_x + inp_w - 6 * SCALE
+    local actions = stall_info.actions or {}
+    for ai = #actions, 1, -1 do
+      local act = actions[ai]
+      local bw = sf:get_width(act.label) + 12 * SCALE
+      local bh = math.floor(18 * SCALE)
+      sbx = sbx - bw
+      local by = st_y + math.floor((stall_total_h - bh) / 2)
+      local is_hov = (self.hover_stall_btn == act.id)
+      renderer.draw_rect(sbx, by, bw, bh, is_hov and P.bg_btn_hl or P.bg_input)
+      draw_rect_outline(sbx, by, bw, bh, is_hov and accent_c or P.border)
+      renderer.draw_text(sf, act.label, sbx + 6 * SCALE, by + math.floor((bh - sf:get_height()) / 2), is_hov and accent_c or P.fg)
+      self._stall_btns[act.id] = { x = sbx, y = by, w = bw, h = bh }
+      sbx = sbx - 4 * SCALE
+    end
+
+    -- Smooth continuous rotating 4-cell orb loader (cosine phase blend, zero frame snap)
+    local lx = inp_x + 8 * SCALE
+    local sq = math.max(3, math.floor(3 * SCALE))
+    local gap = math.max(1, math.floor(2 * SCALE))
+    local lsize = sq * 2 + gap
+    local ly = st_y + math.floor((stall_total_h - lsize) / 2)
+    local spin = (now_st * 4.2) % 4.0
+    local coords = {
+      { lx, ly },
+      { lx + sq + gap, ly },
+      { lx + sq + gap, ly + sq + gap },
+      { lx, ly + sq + gap },
+    }
+    for qi = 1, 4 do
+      local d = (spin - (qi - 1)) % 4.0
+      if d > 2.0 then d = 4.0 - d end
+      local wave = (math.cos(d * (math.pi / 2.0)) + 1.0) * 0.5
+      wave = wave * wave
+      local qa = math.floor(38 + 217 * wave)
+      local grow = wave * 0.7 * SCALE
+      renderer.draw_rect(
+        coords[qi][1] - grow * 0.5,
+        coords[qi][2] - grow * 0.5,
+        sq + grow,
+        sq + grow,
+        { accent_c[1], accent_c[2], accent_c[3], qa }
+      )
+    end
+
+    -- Label
+    local text_x = lx + lsize + 7 * SCALE
+    local max_lbl_w = math.max(20 * SCALE, sbx - text_x - 4 * SCALE)
+    local lbl = truncate_text(sf, stall_info.label, max_lbl_w)
+    renderer.draw_text(sf, lbl, text_x, st_y + math.floor((stall_total_h - sf:get_height()) / 2), stall_info.is_stall and { 255, 224, 130 } or P.fg)
+  end
+
+  -- Restrict chat history rendering to stop above the stall banner / plan bar / queue strip / composer
+  local chat_bot = inp_y - (q_total_h > 0 and (q_total_h + 6 * SCALE) or 0) - (plan_total_h > 0 and (plan_total_h + 6 * SCALE) or 0) - (stall_total_h > 0 and (stall_total_h + 6 * SCALE) or 0) - pad
 
   local drag_hover = self:_active_drag_info()
   local flash_active = (self._drop_flash_until or 0) > system.get_time()
@@ -9692,10 +9957,16 @@ function AGView:draw()
         return st
       end
 
-      -- Dynamic stage status text
+      -- Dynamic stage status text (switches to amber stall indicator when no chunks arrive >= 12s)
+      local st_tab = self:state()
+      local stream_idle = (st_tab and st_tab.process and st_tab._last_chunk_at)
+        and (system.get_time() - st_tab._last_chunk_at) or 0
+      local is_stream_stalled = self:_is_stall_ui_allowed(st_tab) and (stream_idle >= 12.0)
       local status_text
-      if self:state().progress_status and self:state().progress_status ~= "" then
-        status_text = compact_status(self:state().progress_status)
+      if is_stream_stalled then
+        status_text = string.format("Waiting / stalled (no output %.0fs)", stream_idle)
+      elseif st_tab.progress_status and st_tab.progress_status ~= "" then
+        status_text = compact_status(st_tab.progress_status)
       elseif elapsed < 1.2 then
         status_text = "Connecting (" .. prov_name .. ")"
       elseif elapsed < 3.5 then
@@ -9730,10 +10001,12 @@ function AGView:draw()
       local loader_y = has_vis_text and (line_y + 4 * SCALE) or (ty + msg_pad)
       local base_x = x + pad + msg_pad
       
-      -- Smooth 60fps opacity sine pulse on accent dot
-      local pulse = (math.sin(self.tick / 10) + 1) / 2
-      local alpha = math.floor(130 + 125 * pulse)
-      local dot_col = { P.fg_accent[1], P.fg_accent[2], P.fg_accent[3], alpha }
+      -- Smooth wall-clock opacity sine pulse on accent dot
+      local now_dot = system.get_time()
+      local pulse = (math.sin(now_dot * 4.5) + 1) * 0.5
+      local alpha = math.floor(115 + 140 * pulse)
+      local base_dot = is_stream_stalled and { 250, 189, 47 } or P.fg_accent
+      local dot_col = { base_dot[1], base_dot[2], base_dot[3], alpha }
       
       local tx = base_x
       local text_y = loader_y + math.floor((loader_h - loader_font:get_height()) / 2)
@@ -9741,7 +10014,7 @@ function AGView:draw()
       core.push_clip_rect(base_x, loader_y, avail_w, loader_h)
       draw_text_emoji(loader_font, "●", tx, text_y, dot_col)
       tx = tx + dot_w
-      renderer.draw_text(loader_font, status_text .. dots, tx, text_y, P.fg_dim or P.fg)
+      renderer.draw_text(loader_font, status_text .. dots, tx, text_y, is_stream_stalled and { 250, 189, 47 } or (P.fg_dim or P.fg))
       tx = tx + loader_font:get_width(status_text .. dots)
       renderer.draw_text(loader_font, time_str, tx, text_y, P.fg_muted)
       core.pop_clip_rect()
@@ -11136,6 +11409,7 @@ function AGView:on_mouse_moved(mx, my, ...)
   self.hover_auto_btn = false
   self.hover_ro_btn = false
   self.hover_voice_btn = false
+  self.hover_stall_btn = nil
   self.hover_model_btn = false
   self.hover_model_idx = nil
   self.hover_hitl = nil
@@ -11760,6 +12034,15 @@ function AGView:on_mouse_moved(mx, my, ...)
   if ag_point_in(self._auto_rect, mx, my) then self.hover_auto_btn = true; any_hand = true end
   if ag_point_in(self._ro_rect, mx, my) then self.hover_ro_btn = true; any_hand = true end
   if ag_point_in(self._voice_rect, mx, my) then self.hover_voice_btn = true; any_hand = true end
+  if self._stall_btns then
+    for sid, r in pairs(self._stall_btns) do
+      if ag_point_in(r, mx, my) then
+        self.hover_stall_btn = sid
+        any_hand = true
+        break
+      end
+    end
+  end
   if ag_point_in(self._tts_rect, mx, my) then self.hover_tts_btn = true; any_hand = true end
   if ag_point_in(self._model_rect, mx, my) then self.hover_model_btn = true; any_hand = true end
   if ag_point_in(self._tool_hdr_rect, mx, my) then self._tool_hdr_rect_hov = true; any_hand = true end
@@ -11801,7 +12084,7 @@ function AGView:on_mouse_moved(mx, my, ...)
                   .. tostring(self.hover_model_btn) .. tostring(self.hover_model_idx)
                   .. tostring(self.hover_copy_idx) .. tostring(self.hover_insert_idx) .. tostring(self.hover_starter_idx) .. tostring(self.hover_hitl) .. tostring(self.hover_gen_img)
                   .. tostring(self.hover_link_url)
-                  .. tostring(self.hover_ed_auto_btn) .. tostring(self.hover_auto_btn) .. tostring(self.hover_ro_btn) .. tostring(self.hover_voice_btn) .. tostring(self.hover_tts_btn)
+                  .. tostring(self.hover_ed_auto_btn) .. tostring(self.hover_auto_btn) .. tostring(self.hover_ro_btn) .. tostring(self.hover_voice_btn) .. tostring(self.hover_tts_btn) .. tostring(self.hover_stall_btn)
                   .. tostring(self.hover_queue_run_idx) .. tostring(self.hover_queue_del_idx) .. tostring(self.hover_tool_idx) .. tostring(self._tool_hdr_rect_hov)
                   .. tostring(self.hover_cloud_skill) .. tostring(self.hover_cloud_tools) .. tostring(self.hover_cloud_team)
                   .. tostring(self._usage_links_hover) .. tostring(self._api_hover_btn)
@@ -13487,7 +13770,7 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
                 local defaults = {
                   groq      = "groq/qwen/qwen3.8-27b",
                   gemini    = "gemini/gemini-2.5-flash",
-                  nvidia    = "nvidia/nvidia/nemotron-3.5-bolt-e4b",
+                  nvidia    = "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
                   amd       = "amd/DeepSeek-V4.1-Flash",
                   openai    = "openai/gpt-4o",
                   anthropic = "anthropic/claude-3-7-sonnet-20250219",
@@ -14220,6 +14503,16 @@ function AGView:on_mouse_pressed(button, mx, my, clicks)
     end
   end
 
+  -- Stall / Cold-Start Loader Banner buttons
+  if self._stall_btns then
+    for sid, r in pairs(self._stall_btns) do
+      if ag_point_in(r, mx, my) then
+        self:_handle_stall_action(sid)
+        return true
+      end
+    end
+  end
+
   -- On-demand /plan checklist strip buttons
   if self._plan_btns and self:state().plan then
     for pid, r in pairs(self._plan_btns) do
@@ -14878,7 +15171,7 @@ function AGView:_prompt_for_api_key(provider)
             local defaults = {
               groq      = "groq/qwen/qwen3.8-27b",
               gemini    = "gemini/gemini-2.5-flash",
-              nvidia    = "nvidia/nvidia/nemotron-3.5-bolt-e4b",
+              nvidia    = "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
               amd       = "amd/DeepSeek-V4.1-Flash",
               openai    = "openai/gpt-4o",
               anthropic = "anthropic/claude-3-7-sonnet-20250219",
@@ -17667,6 +17960,7 @@ function AGView:draw(...)
     self._ro_rect = nil
     self._voice_rect = nil
     self._tts_rect = nil
+    self._stall_btns = nil
     self._model_rect = nil
     self._input_rect = nil
     self._send_rect = nil

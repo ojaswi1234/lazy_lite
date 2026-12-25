@@ -306,19 +306,17 @@ def validate_keys(keys):
         pass
 
 NVIDIA_ACTIVE_MODELS = [
-    "nvidia/nemotron-3.5-bolt-e4b",
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "poolside/laguna-xs-2.1",
+    "nvidia/nemotron-3.5-bolt-e4b",
     "stepfun-ai/step-5-preview",
     "minimaxai/minimax-m3.1-flash",
-    "bigcode/starcoder2-15b",
-    "poolside/laguna-xs-2.1"
 ]
 
 def clean_nvidia_model(m_name):
     if not m_name:
-        return "nvidia/nemotron-3.5-bolt-e4b"
+        return "nvidia/nemotron-3.5-lightning-30b-a3b"
     if m_name in NVIDIA_ACTIVE_MODELS:
         return m_name
     if m_name.startswith("nvidia/"):
@@ -980,8 +978,8 @@ def list_models(provider, keys):
 
 RECOMMENDED_MODELS = {
     "groq": ["qwen/qwen3.8-27b", "llama-3.3-70b-versatile"],
-    "nvidia": ["nvidia/nemotron-3.5-bolt-e4b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "nvidia/nemotron-3.5-lightning-30b-a3b"],
-    "amd": ["DeepSeek-V4.1-Flash", "Qwen3.8-27B", "Gemma-4-31B-IT"],
+    "nvidia": ["nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "poolside/laguna-xs-2.1"],
+    "amd": ["DeepSeek-V4.1-Flash", "Qwen3.8-27B", "MiniCPM-V-4.7-35B-A3B"],
     "gemini": ["gemini-2.5-flash", "gemini-2.5-pro"],
     "openai": ["gpt-4o", "gpt-4o-mini"],
     "ollama": ["llama3.3", "mistral-large-3:675b", "qwen2.5-coder"],
@@ -4617,11 +4615,22 @@ async def run_agent_coro(provider, model_name, api_key, prompt, autopilot, read_
                 return ChatAnthropic(model_name=m_name, api_key=p_key, temperature=0.2, streaming=True)
             elif p_name == "nvidia":
                 from langchain_openai import ChatOpenAI
+                nv_kw = _openai_stream_kwargs(45.0)
+                if os.environ.get("LITEXL_ENABLE_THINKING") != "1" and m_name in (
+                    "nvidia/nemotron-3.5-lightning-30b-a3b",
+                    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                ):
+                    extra_b = {"chat_template_kwargs": {"enable_thinking": False}}
+                    fields = getattr(ChatOpenAI, "model_fields", {})
+                    if "extra_body" in fields:
+                        nv_kw["extra_body"] = extra_b
+                    else:
+                        nv_kw["model_kwargs"] = {"extra_body": extra_b}
                 return ChatOpenAI(
                     model_name=m_name,
                     api_key=p_key,
                     base_url="https://integrate.api.nvidia.com/v1",
-                    **_openai_stream_kwargs(90.0),
+                    **nv_kw,
                 )
             elif p_name == "amd":
                 from langchain_openai import ChatOpenAI
@@ -4629,7 +4638,7 @@ async def run_agent_coro(provider, model_name, api_key, prompt, autopilot, read_
                     model_name=m_name,
                     api_key=p_key,
                     base_url=AMD_BASE_URL,
-                    **_openai_stream_kwargs(90.0),
+                    **_openai_stream_kwargs(45.0),
                 )
             return None
 
@@ -5217,20 +5226,32 @@ HOW TO ACT:
                 full_msg = None
                 interceptor = StreamInterceptor(available_tools=avail_tools)
                 emitted_chars = 0
+                saw_reasoning = False
+                last_think_hb = 0.0
                 aiter = None
                 try:
                     aiter = target_llm.astream(msg_list).__aiter__()
                     while True:
+                        chunk_timeout = 25.0 if (emitted_chars == 0 and not saw_reasoning) else 90.0
                         try:
-                            chunk = await asyncio.wait_for(aiter.__anext__(), timeout=120.0)
+                            chunk = await asyncio.wait_for(aiter.__anext__(), timeout=chunk_timeout)
                         except StopAsyncIteration:
                             break
                         except asyncio.TimeoutError:
-                            raise TimeoutError(f"No streaming chunk received for 120.0s (stream stalled; chunks emitted={emitted_chars})")
+                            raise TimeoutError(f"No streaming chunk received for {chunk_timeout:.0f}s (stream stalled; chunks emitted={emitted_chars})")
                         if full_msg is None:
                             full_msg = chunk
                         else:
                             full_msg += chunk
+                        ak = getattr(chunk, "additional_kwargs", None) or {}
+                        r_txt = ak.get("reasoning_content") or ak.get("reasoning") or ""
+                        if r_txt and emitted_chars == 0:
+                            saw_reasoning = True
+                            now_hb = time.monotonic()
+                            if (now_hb - last_think_hb) >= 1.5:
+                                last_think_hb = now_hb
+                                sys.stdout.write("\n[STATUS:Thinking...]")
+                                sys.stdout.flush()
                         chunk_txt = _msg_content_to_text(getattr(chunk, "content", ""))
                         if chunk_txt:
                             safe_chunk = interceptor.feed_chunk(chunk_txt)
