@@ -37,6 +37,8 @@ FILES=(
     "fonts/NotoColorEmoji.ttf"
     "plugins/activity_bar.lua"
     "plugins/ag_modules/ag_voice_helpers.lua"
+    "plugins/ag_modules/ag_interview_room.lua"
+    "plugins/ag_modules/ag_leetcode_bridge.lua"
     "plugins/agent_capabilities.lua"
     "plugins/agent_guardrails.lua"
     "plugins/agent_helpers.lua"

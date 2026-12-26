@@ -57,8 +57,31 @@ def _tts_log(event: str, **kwargs):
 
 
 _VOICE_LANES = {
-    "female": ["en-US-AvaMultilingualNeural", "en-US-AriaNeural", "en-US-EmmaMultilingualNeural", "en-IN-NeerjaExpressiveNeural"],
-    "male": ["en-US-AndrewMultilingualNeural", "en-US-BrianMultilingualNeural"],
+    "female": [
+        "en-US-AvaMultilingualNeural",
+        "en-US-AriaNeural",
+        "en-US-EmmaMultilingualNeural",
+        "en-US-JennyNeural",
+        "en-US-MichelleNeural",
+        "en-IN-NeerjaExpressiveNeural",
+        "en-IN-NeerjaNeural",
+        "en-GB-HollieNeural",
+        "en-AU-NatashaNeural",
+        "en-IE-EmilyNeural",
+        "en-CA-ClaraNeural",
+    ],
+    "male": [
+        "en-US-AndrewMultilingualNeural",
+        "en-US-BrianMultilingualNeural",
+        "en-US-ChristopherNeural",
+        "en-US-GuyNeural",
+        "en-US-EricNeural",
+        "en-IN-PrabhatNeural",
+        "en-GB-OliverNeural",
+        "en-AU-WilliamMultilingualNeural",
+        "en-IE-ConnorNeural",
+        "en-CA-LiamNeural",
+    ],
 }
 
 
@@ -71,10 +94,12 @@ def _voice_siblings(voice_name: str) -> List[str]:
         out.append(DEFAULT_EDGE_VOICE)
     return out
 
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8", line_buffering=True)
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
 DEFAULT_VOICE_ID = "EXAVITQu4vr4xnSDxMaL"  # Sarah (warm, natural female narrator)
 DEFAULT_MODEL_ID = "eleven_flash_v2_5"
@@ -134,12 +159,31 @@ def _parse_elevenlabs_error(status_code: int, body_text: str) -> Tuple[str, str,
     return detail_status, detail_msg, err_code
 
 CURATED_VOICES = [
-    ("en-US-AvaMultilingualNeural", "Ava — Warm Natural Female (Default)"),
-    ("en-US-EmmaMultilingualNeural", "Emma — Calm & Clear Female"),
-    ("en-US-AriaNeural", "Aria — Expressive Female"),
-    ("en-IN-NeerjaExpressiveNeural", "Neerja — Expressive Indian English Female"),
-    ("en-US-AndrewMultilingualNeural", "Andrew — Warm Narrator Male"),
-    ("en-US-BrianMultilingualNeural", "Brian — Deep Crisp Male"),
+    # US English
+    ("en-US-AvaMultilingualNeural",      "Ava (US) — Warm Natural Female (Default)"),
+    ("en-US-EmmaMultilingualNeural",     "Emma (US) — Calm & Clear Female"),
+    ("en-US-AriaNeural",                 "Aria (US) — Expressive Female"),
+    ("en-US-JennyNeural",                "Jenny (US) — Friendly Conversational Female"),
+    ("en-US-MichelleNeural",             "Michelle (US) — Clear Narrator Female"),
+    ("en-US-AndrewMultilingualNeural",   "Andrew (US) — Warm Narrator Male"),
+    ("en-US-BrianMultilingualNeural",    "Brian (US) — Deep Crisp Male"),
+    ("en-US-ChristopherNeural",          "Christopher (US) — Authoritative Male"),
+    ("en-US-GuyNeural",                  "Guy (US) — Conversational Male"),
+    ("en-US-EricNeural",                 "Eric (US) — Steady Clear Male"),
+    # Indian English
+    ("en-IN-NeerjaExpressiveNeural",     "Neerja (IN) — Expressive Indian Female"),
+    ("en-IN-NeerjaNeural",               "Neerja (IN) — Warm Indian Female"),
+    ("en-IN-PrabhatNeural",              "Prabhat (IN) — Natural Indian Male"),
+    # UK / British English
+    ("en-GB-HollieNeural",               "Hollie (UK) — Natural British Female"),
+    ("en-GB-OliverNeural",               "Oliver (UK) — Natural British Male"),
+    # Australian / Irish / Canadian English
+    ("en-AU-NatashaNeural",              "Natasha (AU) — Australian Female"),
+    ("en-AU-WilliamMultilingualNeural",  "William (AU) — Australian Male"),
+    ("en-IE-EmilyNeural",                "Emily (IE) — Irish Female"),
+    ("en-IE-ConnorNeural",               "Connor (IE) — Irish Male"),
+    ("en-CA-ClaraNeural",                "Clara (CA) — Canadian Female"),
+    ("en-CA-LiamNeural",                 "Liam (CA) — Canadian Male"),
 ]
 
 # Natural Microsoft Edge Neural TTS voices (primary engine; accepts direct Edge short names
@@ -150,10 +194,10 @@ EDGE_VOICE_MAP = {
     "21m00Tcm4TlvDq8ikWAM": "en-US-EmmaMultilingualNeural",    # Rachel
     "9BWtsMINqrJLrRacOk9x": "en-US-AriaNeural",                # Aria
     "XB0fDUnXU5powFXDhCwa": "en-IN-NeerjaExpressiveNeural",    # Charlotte / Neerja
-    "JBFqnCBsd6RMkjVDRZzb": "en-US-AndrewMultilingualNeural",  # George / Technical
+    "JBFqnCBsd6RMkjVDRZzb": "en-US-BrianMultilingualNeural",   # George / Technical (fast & reliable)
     "pNInz6obpgDQGcFmaJgB": "en-US-BrianMultilingualNeural",   # Adam / Systems
     # Legacy Interview Mode role IDs (distinct natural voices per persona)
-    "L8fc0nX2ixLV6SQXn5la": "en-US-AndrewMultilingualNeural",  # Technical Evaluator (warm male)
+    "L8fc0nX2ixLV6SQXn5la": "en-US-BrianMultilingualNeural",   # Technical Evaluator (crisp reliable male)
     "AZnzlk1XvdvUeBnXmlld": "en-US-EmmaMultilingualNeural",    # Behavioral Assessor (calm female)
 }
 
@@ -239,31 +283,155 @@ def load_elevenlabs_key() -> str:
     return (os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("XI_API_KEY") or "").strip()
 
 
+def _fix_mojibake(s: str) -> str:
+    """Repair classic UTF-8 decoded as Windows-1252 mojibake (prevents TTS saying 'euro' for '—'/'–'/'’')."""
+    if not s:
+        return s
+    repls = (
+        ("â€”", ", "),   # em-dash
+        ("â€“", ", "),   # en-dash
+        ("â€•", ", "),   # horizontal bar
+        ("â€™", "'"),    # right single quote / apostrophe
+        ("â€˜", "'"),    # left single quote
+        ("â€œ", '"'),    # left double quote
+        ("â€\x9d", '"'), # right double quote
+        ("â€", '"'),    # right double quote (cp1252)
+        ("â€¦", "."),    # ellipsis
+        ("â€¢", " "),    # bullet
+        ("â†’", " to "), # right arrow
+        ("â†", " "),    # left arrow
+        ("â‰¤", " less than or equal to "),
+        ("â‰¥", " greater than or equal to "),
+        ("â‰ ", " not equal to "),
+        ("Â ", " "),     # non-breaking space
+        ("\u00a0", " "),
+        ("â€", " "),     # stray partial cp1252 euro mojibake prefix
+    )
+    for bad, good in repls:
+        if bad in s:
+            s = s.replace(bad, good)
+    # Normalize Unicode dashes/arrows/bullets directly
+    s = s.replace("—", ", ").replace("–", ", ").replace("―", ", ").replace("−", " minus ")
+    s = s.replace("→", " to ").replace("←", " ").replace("⇒", " implies ").replace("•", " ")
+    s = s.replace("‘", "'").replace("’", "'").replace("“", '"').replace("”", '"').replace("…", ".")
+    return s
+
+
+def _strip_code_and_ascii_lines(s: str) -> str:
+    """Drop raw code lines, markdown tables, comments, and ASCII diagrams so TTS only speaks prose."""
+    out_lines: List[str] = []
+    code_kw = re.compile(
+        r"^\s*(?:def|class|public|private|protected|static|void|int|long|float|double|boolean|bool|char|"
+        r"String|vector|unordered_map|let|const|var|func|fn|import|#include|package|struct|"
+        r"return|for\s*\(|while\s*\(|if\s*\(|else\s*\{|elif\s+|switch\s*\(|catch\s*\(|try\s*\{|SELECT\s+|"
+        r"INSERT\s+|UPDATE\s+|DELETE\s+|CREATE\s+TABLE|//|/\*|\*/|--\s)"
+    )
+    code_punct = re.compile(r"(?:[;{}]|=>|::|\(\s*\)|==|!=|<=|>=|\+\+|\.[A-Za-z_]\w*\()")
+    for raw in s.splitlines():
+        line = raw.strip()
+        if not line:
+            out_lines.append("")
+            continue
+        # Pure separator / box borders / ASCII rules
+        if re.match(r"^[\s\-_=+|/\\*#.:<>^v~]+$", line):
+            continue
+        # Markdown table row
+        if line.startswith("|") and line.endswith("|") and line.count("|") >= 2:
+            continue
+        # High ASCII-art / diagram symbol density
+        sym_cnt = sum(1 for ch in line if ch in "|/\\+=<>[]{}#*~^")
+        if sym_cnt >= 4 and (sym_cnt / max(1, len(line))) >= 0.20:
+            continue
+        # Indented code statements (2-space, 4-space, or tab indented)
+        if re.match(r"^(?:\t|  +)\S", raw) and (
+            (code_kw.match(line) and (code_punct.search(line) or line.endswith(":")))
+            or (re.match(r"^(?:\t| {4})\S", raw) and code_punct.search(line))
+        ):
+            continue
+        # Obvious code lines (even unindented)
+        if code_kw.match(line) and (code_punct.search(line) or line.endswith(":")):
+            continue
+        # Assignment / call-heavy single lines with semicolon or braces
+        if (line.endswith(";") or line.endswith("{") or line == "}") and len(line) <= 140:
+            continue
+        out_lines.append(raw)
+    return "\n".join(out_lines)
+
+
+def _norm_sentence_key(sent: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(sent or "").lower()).strip()
+
+
+def _dedupe_sentences(text: str, prev_keys: Optional[set] = None) -> Tuple[str, set]:
+    """Remove repeated sentences inside a response and verbatim repeats from the prior spoken turn."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p and p.strip()]
+    if not parts:
+        return "", set()
+    kept: List[str] = []
+    seen_now: set = set()
+    prev_set = prev_keys or set()
+    for p in parts:
+        key = _norm_sentence_key(p)
+        if not key:
+            continue
+        if key in seen_now:
+            continue
+        seen_now.add(key)
+        # Skip verbatim echoes of long sentences already spoken in the immediately prior turn
+        if len(key) >= 28 and key in prev_set:
+            continue
+        kept.append(p)
+    # Never silence the entire reply if every sentence matched prev_keys
+    if not kept:
+        kept_fallback: List[str] = []
+        fb_seen: set = set()
+        for p in parts:
+            key = _norm_sentence_key(p)
+            if key and key not in fb_seen:
+                fb_seen.add(key)
+                kept_fallback.append(p)
+        return " ".join(kept_fallback), fb_seen
+    return " ".join(kept), seen_now
+
+
 def sanitize_for_speech(text: str, kind: str = "final", max_chars: int = 1600) -> str:
     if not text:
         return ""
-    s = str(text)
+    s = _fix_mojibake(str(text))
 
-    # Remove control tags / Lite XL action cards
+    # Remove control tags / Lite XL action cards / Tutor Whiteboard / Coding directives
+    s = re.sub(r"\[TUTOR_BOARD[^\]]*\][\s\S]*?\[/TUTOR_BOARD\]", " ", s)
+    s = re.sub(r"\[TUTOR_BOARD[^\]]*\][\s\S]*$", " ", s)
+    s = re.sub(r"\[START_CODING[^\]]*\]", " ", s)
+    s = re.sub(r"\[END_CODING\]", " ", s)
     s = re.sub(r"\[LITEXL:[^\]]*\]?", "", s)
     s = re.sub(r"\[STATUS:[^\]]*\]?", "", s)
     s = re.sub(r"\[IMAGE_GEN:[^\]]*\]?", "", s)
     s = re.sub(r"\[HITL_APPROVAL_REQUIRED[^\]]*\]?", "", s)
     s = re.sub(r"\[(?:AGENT|MCP|INFO|WARNING|DIAGNOSTIC)\]\s*", "", s)
 
-    # Silently skip fenced code blocks (never speak invented words not shown on screen)
+    # Strip HTML detail/summary blocks & real HTML tags (preserve math comparisons like x < 10 and y > 5)
+    s = re.sub(r"<details[^>]*>[\s\S]*?</details>", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"<details[^>]*>[\s\S]*$", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?>", " ", s)
+
+    # Skip ALL fenced code blocks (closed AND unclosed!)
     s = re.sub(r"```[\s\S]*?```", " ", s)
+    s = re.sub(r"```[\s\S]*$", " ", s)
+
+    # Strip raw code statements, markdown tables, and ASCII diagrams
+    s = _strip_code_and_ascii_lines(s)
 
     # Simplify markdown links `[label](url)` -> `label`
     s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
     # Strip raw URLs except domain hint
     s = re.sub(r"https?://([^\s/]+)[^\s]*", r"\1", s)
 
-    # Strip inline code backticks and normalize common tech shorthand for natural speech
+    # Strip inline comments, inline code backticks, and normalize common tech shorthand
+    s = re.sub(r"/\*[\s\S]*?\*/", " ", s)
     s = s.replace("`", "")
     s = re.sub(r"\bk8s\b", "Kubernetes", s, flags=re.IGNORECASE)
     s = re.sub(r"\bCI/CD\b", "C I C D", s)
-    s = re.sub(r"\bpg\b", "Postgres", s, flags=re.IGNORECASE)
     s = s.replace("->", " to ").replace("!=", " not equal to ").replace("&&", " and ").replace("||", " or ")
 
     # Keep headings and bullet/numbered items crisp without injecting extra pause tags or commas
@@ -282,11 +450,12 @@ def sanitize_for_speech(text: str, kind: str = "final", max_chars: int = 1600) -
     # Strip common status emojis/symbols that can produce awkward pauses
     s = re.sub(r"[⚡⚠️✅❌🎙️🔊🔴📋📁🔖📄🌳✂🔒🚫]+", " ", s)
 
-    # Collapse markdown tables / pipes / rules / em-dashes / blank-line section breaks cleanly
+    # Collapse markdown tables / pipes / rules / standalone hyphens / blank-line section breaks cleanly
     s = re.sub(r"[—–]+", ", ", s)
-    s = re.sub(r"\|+", " ", s)
-    s = re.sub(r"-{3,}", " ", s)
-    s = re.sub(r"={3,}", " ", s)
+    s = re.sub(r"\s+[-]+\s+", ", ", s)
+    s = re.sub(r"[|\\{}^~]+", " ", s)
+    s = re.sub(r"-{2,}", " ", s)
+    s = re.sub(r"={2,}", " ", s)
     s = re.sub(r"\r?\n+", " ", s)
 
     # Strip any remaining <break .../> tags and normalize whitespace/punctuation
@@ -887,7 +1056,7 @@ class ElevenLabsTTSWorker:
 
     def _ensure_aio_loop(self):
         """Lazy single persistent asyncio loop + reusable aiohttp.TCPConnector (no per-call loop/TLS churn)."""
-        if self._aio_loop is not None:
+        if self._aio_loop is not None and not self._aio_loop.is_closed():
             return self._aio_loop
         import asyncio
         ready = threading.Event()
@@ -906,6 +1075,14 @@ class ElevenLabsTTSWorker:
                 loop.run_forever()
             finally:
                 try:
+                    pending = asyncio.all_tasks(loop)
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                except Exception:
+                    pass
+                try:
                     if self._aio_connector is not None:
                         loop.run_until_complete(self._aio_connector.close())
                 except Exception:
@@ -914,15 +1091,22 @@ class ElevenLabsTTSWorker:
 
         self._aio_thread = threading.Thread(target=_runner, daemon=True)
         self._aio_thread.start()
-        ready.wait(timeout=3.0)
+        if not ready.wait(timeout=3.0) or self._aio_loop is None or self._aio_loop.is_closed():
+            raise RuntimeError("Edge TTS asyncio loop failed to start")
         return self._aio_loop
 
     def _close_aio_loop(self):
         loop = self._aio_loop
+        t = getattr(self, "_aio_thread", None)
         self._aio_loop = None
-        if loop is not None:
+        if loop is not None and not loop.is_closed():
             try:
                 loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if t is not None and t.is_alive():
+            try:
+                t.join(timeout=2.0)
             except Exception:
                 pass
 
@@ -1049,8 +1233,16 @@ class ElevenLabsTTSWorker:
                                         raw_words.append((float(chunk.get("offset") or 0) / 10000.0, wt))
 
                         fut = asyncio.run_coroutine_threadsafe(_fetch(), loop)
-                        fut.result(timeout=22.0)
+                        try:
+                            fut.result(timeout=22.0)
+                        except Exception:
+                            try:
+                                fut.cancel()
+                            except Exception:
+                                pass
+                            raise
                         if ev.is_set():
+                            _tts_log("synth_cancel", voice=v_name, elapsed_ms=round((time.monotonic() - t0) * 1000.0, 1))
                             return None
                         if not buf:
                             raise RuntimeError("Edge Neural TTS returned empty audio.")
@@ -1059,7 +1251,7 @@ class ElevenLabsTTSWorker:
                         if not pcm_bytes:
                             raise RuntimeError("Failed to decode Edge TTS MP3 bytes.")
                         if ttfb_ms[0] is not None and ttfb_ms[0] > 4000.0:
-                            self._voice_cooldown[v_name] = time.monotonic() + 120.0
+                            self._voice_cooldown[v_name] = time.monotonic() + 300.0
                         _tts_log("synth_ok", voice=v_name, chars=len(plain), ttfb_ms=ttfb_ms[0], dl_ms=dl_ms, dur_ms=dur_ms, bytes=len(buf), words=len(word_timings))
                         if len(plain) <= 60:
                             with self.lock:
@@ -1070,20 +1262,24 @@ class ElevenLabsTTSWorker:
                         return pcm_bytes, dur_ms, word_timings
                     except Exception as exc:
                         last_exc = exc
-                        self._voice_cooldown[v_name] = time.monotonic() + 120.0
+                        # Cool down broken/1006/hung voices for 10 min so subsequent chunks stay snappy
+                        self._voice_cooldown[v_name] = time.monotonic() + 600.0
                         _tts_log("synth_err", voice=v_name, attempt=attempt, error=f"{type(exc).__name__}: {str(exc)[:140]}")
+                        # Never waste another 22s retrying a TimeoutError on the same hung voice
+                        if isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__:
+                            break
                         if attempt == 0 and not ev.wait(0.25):
                             continue
                         break
                 if v_idx == 0 and len(voices_to_try) > 1 and not ev.is_set():
                     emit("status", state="tts_voice_retry", backend="edge", voice=voices_to_try[1])
             if not ev.is_set():
-                emit("error", code="edge_tts", message=f"Edge Neural TTS error: {last_exc}")
+                emit("error", code="edge_tts", message=f"Edge Neural TTS error: {last_exc}", turn=self._active_turn)
             return None
         except Exception as exc:
             if not ev.is_set():
                 _tts_log("synth_fatal", error=str(exc)[:160])
-                emit("error", code="edge_tts", message=f"Edge Neural TTS error: {exc}")
+                emit("error", code="edge_tts", message=f"Edge Neural TTS error: {exc}", turn=self._active_turn)
             return None
 
     def _synthesize_edge_tts(self, text: str, voice_id: str, speed: float = 1.0, reason: str = "", cancel_evt: Optional[threading.Event] = None) -> Optional[str]:
@@ -1264,12 +1460,14 @@ class ElevenLabsTTSWorker:
         if cmd == "stop":
             with self.lock:
                 self._play_gen += 1
+                pg = self._play_gen
             self._paused = False
             self._stream_speaking = False
             self._stream_gen = -1
             self.interrupt_evt.set()
-            self._drain_queue()
+            self._drain_queue(kinds=None)
             self._clear_lookahead()
+            _tts_log("stop_recv", new_gen=pg)
             return
         if cmd == "pause":
             self._paused = True
@@ -1311,9 +1509,13 @@ class ElevenLabsTTSWorker:
                     self._drain_queue(kinds={"progress", "final", "stream"})
                     self._clear_lookahead()
                 else:
-                    # Follow-up sentences append seamlessly behind the active turn
+                    # Follow-up sentences append seamlessly ONLY if a streamed turn is still active;
+                    # drop late chunks arriving after stop/final (when _stream_gen == -1).
                     with self.lock:
-                        req["_gen"] = self._stream_gen if self._stream_gen >= 0 else self._play_gen
+                        if self._stream_gen < 0:
+                            _tts_log("speak_drop_stale_stream", seq=seq, play_gen=self._play_gen, turn=req.get("turn"))
+                            return
+                        req["_gen"] = self._stream_gen
             elif kind == "progress":
                 # Progress whispers never bump _play_gen (so they can't invalidate a queued final answer!)
                 with self.lock:
@@ -1339,6 +1541,7 @@ class ElevenLabsTTSWorker:
         is_stream_done = bool(req.get("done")) if is_stream else True
         is_final_or_end = (kind == "final") or (is_stream and is_stream_done)
         raw_text = req.get("text") or ""
+        req_turn = req.get("turn")
         voice_id = str(req.get("voice_id") or self.voice_id or DEFAULT_VOICE_ID).strip() or DEFAULT_VOICE_ID
         model_id = str(req.get("model_id") or self.model_id or DEFAULT_MODEL_ID).strip() or DEFAULT_MODEL_ID
         try:
@@ -1350,29 +1553,49 @@ class ElevenLabsTTSWorker:
         except (TypeError, ValueError):
             stability = 0.52
 
+        _tts_log("speak_recv", kind=kind, chars=len(raw_text), voice=voice_id, turn=req_turn, gen=req.get("_gen"))
+        self._active_turn = req_turn
         clean = sanitize_for_speech(raw_text, kind="final" if is_stream else kind)
+        if clean and (kind == "final" or is_stream):
+            prev_keys = getattr(self, "_last_spoken_keys", None) if kind == "final" else getattr(self, "_stream_seen_keys", set())
+            deduped, new_keys = _dedupe_sentences(clean, prev_keys)
+            if deduped != clean:
+                _tts_log("speak_deduped", before=len(clean), after=len(deduped), turn=req_turn)
+            clean = deduped
+            if kind == "final" and new_keys:
+                self._last_spoken_keys = new_keys
+                self._stream_seen_keys = set()
+            elif is_stream:
+                if int(req.get("seq") or 0) == 0:
+                    self._stream_seen_keys = set(new_keys)
+                else:
+                    self._stream_seen_keys = prev_keys | new_keys
         if not clean:
+            _tts_log("speak_empty", kind=kind, raw_len=len(raw_text), turn=req_turn)
             if prefetched_fut is not None:
                 try:
                     if prefetched_fut.done() and not prefetched_fut.cancelled():
                         lp = prefetched_fut.result()
-                        if lp and os.path.exists(lp):
+                        if isinstance(lp, str) and lp and os.path.exists(lp):
                             os.remove(lp)
+                    else:
+                        prefetched_fut.cancel()
                 except Exception:
                     pass
             if is_final_or_end:
-                emit("subtitle_done")
+                emit("subtitle_done", turn=req_turn)
                 was_sp = self._stream_speaking if is_stream else False
                 self._stream_speaking = False
                 if was_sp:
-                    emit("speaking", speaking=False, kind="final" if is_stream else kind)
+                    emit("speaking", speaking=False, kind="final" if is_stream else kind, turn=req_turn)
                 else:
-                    emit("speaking", speaking=False, kind="final" if is_stream else kind, skipped=True)
+                    emit("speaking", speaking=False, kind="final" if is_stream else kind, skipped=True, turn=req_turn)
             return
 
         with self.lock:
             cur_gen = req.get("_gen")
             if cur_gen != self._play_gen:
+                _tts_log("speak_drop_gen", cur_gen=cur_gen, play_gen=self._play_gen, turn=req_turn)
                 return
             # Per-utterance cancel event so orphaned prefetch threads never leak into the next turn
             cancel_evt = threading.Event()
@@ -1391,19 +1614,19 @@ class ElevenLabsTTSWorker:
             chunks = split_sentences(clean, max_chunk=240)
         if not chunks:
             if is_final_or_end:
-                emit("subtitle_done")
+                emit("subtitle_done", turn=req_turn)
                 was_sp = self._stream_speaking if is_stream else False
                 self._stream_speaking = False
                 if was_sp:
-                    emit("speaking", speaking=False, kind="final" if is_stream else kind)
+                    emit("speaking", speaking=False, kind="final" if is_stream else kind, turn=req_turn)
                 else:
-                    emit("speaking", speaking=False, kind="final" if is_stream else kind, skipped=True)
+                    emit("speaking", speaking=False, kind="final" if is_stream else kind, skipped=True, turn=req_turn)
             return
 
         # Signal synthesizing first so callers know Edge TTS is busy without
         # falsely marking audio as playing (keeps subtitle safety timeout honest).
         if not (is_stream and self._stream_speaking):
-            emit("status", state="synthesizing", kind="final" if is_stream else kind)
+            emit("status", state="synthesizing", kind="final" if is_stream else kind, turn=req_turn)
         speaking_emitted = self._stream_speaking if is_stream else False
         next_fut = prefetched_fut
         next_preopened: Optional[Tuple[str, int]] = req.pop("_preopened", None)
@@ -1500,17 +1723,21 @@ class ElevenLabsTTSWorker:
                     # right while seq=0 is still playing!
                     if is_stream and not is_stream_done and _cur_i == len(chunks) - 1:
                         _maybe_start_cross_lookahead(chunks[-1])
-                        lh = self._lookahead_item
+                        with self.lock:
+                            lh = self._lookahead_item
                         if lh is not None:
                             lh_req, lh_fut = lh
-                            if not lh_req.get("_preopened") and lh_fut.done() and not lh_fut.cancelled():
+                            with self.lock:
+                                has_po = bool(lh_req.get("_preopened"))
+                            if not has_po and lh_fut.done() and not lh_fut.cancelled():
                                 try:
                                     lh_path = lh_fut.result()
                                     if isinstance(lh_path, str) and lh_path and os.path.exists(lh_path):
                                         po = self.player.preopen_win(lh_path)
                                         if po is not None:
-                                            lh_req["_preopened"] = po
-                                            lh_req["_preopened_path"] = lh_path
+                                            with self.lock:
+                                                lh_req["_preopened"] = po
+                                                lh_req["_preopened_path"] = lh_path
                                 except Exception:
                                     pass
 
@@ -1528,9 +1755,9 @@ class ElevenLabsTTSWorker:
                             speaking_emitted = True
                             if is_stream:
                                 self._stream_speaking = True
-                            emit("speaking", speaking=True, kind=_k)
+                            emit("speaking", speaking=True, kind=_k, turn=req_turn)
                         if _k == "final" and _t:
-                            kw = {"text": _t, "idx": _i, "total": _n, "dur_ms": int(dur_ms or 0)}
+                            kw = {"text": _t, "idx": _i, "total": _n, "dur_ms": int(dur_ms or 0), "turn": req_turn}
                             if _w:
                                 kw["words"] = _w
                             emit("subtitle", **kw)
@@ -1546,7 +1773,7 @@ class ElevenLabsTTSWorker:
                             on_tick=_tick_lookahead,
                         )
                         if not ok_pcm:
-                            emit("error", code="audio", message="PCM audio output unavailable")
+                            emit("error", code="audio", message="PCM audio output unavailable", turn=req_turn)
                     else:
                         self.player.play_mp3(
                             cur_path,
@@ -1563,7 +1790,7 @@ class ElevenLabsTTSWorker:
                         except Exception:
                             pass
         except Exception as exc:
-            emit("error", code="audio", message=f"TTS playback error: {exc}")
+            emit("error", code="audio", message=f"TTS playback error: {exc}", turn=req_turn)
         finally:
             if next_preopened is not None:
                 self.player.close_alias(next_preopened[0])
@@ -1579,16 +1806,16 @@ class ElevenLabsTTSWorker:
                     pass
             emit_kind = "final" if is_stream else kind
             if is_final_or_end:
-                emit("subtitle_done")
+                emit("subtitle_done", turn=req_turn)
                 self._stream_speaking = False
                 if speaking_emitted:
-                    emit("speaking", speaking=False, kind=emit_kind)
+                    emit("speaking", speaking=False, kind=emit_kind, turn=req_turn)
                 else:
-                    emit("speaking", speaking=False, kind=emit_kind, skipped=True)
+                    emit("speaking", speaking=False, kind=emit_kind, skipped=True, turn=req_turn)
             elif cancel_evt.is_set() and not self.running:
                 self._stream_speaking = False
                 if speaking_emitted:
-                    emit("speaking", speaking=False, kind=emit_kind)
+                    emit("speaking", speaking=False, kind=emit_kind, turn=req_turn)
 
     def _prewarm_edge(self):
         try:
@@ -1633,11 +1860,19 @@ class ElevenLabsTTSWorker:
 
         try:
             while self.running:
-                # Drain any prefetched cross-request streamed turn immediately (0ms wait!)
-                if self._lookahead_item is not None:
-                    lh_req, lh_fut = self._lookahead_item
-                    self._lookahead_item = None
-                    if lh_req.get("_gen") == self._play_gen:
+                # Drain any prefetched cross-request streamed turn safely under lock (0ms wait!)
+                lh = None
+                nxt = None
+                with self.lock:
+                    if self._lookahead_item is not None:
+                        lh = self._lookahead_item
+                        self._lookahead_item = None
+                    elif self._pending_stream_reqs:
+                        nxt = self._pending_stream_reqs.pop(0)
+                    cur_play_gen = self._play_gen
+                if lh is not None:
+                    lh_req, lh_fut = lh
+                    if lh_req.get("_gen") == cur_play_gen:
                         self._speak_request(lh_req, prefetched_fut=lh_fut)
                         continue
                     try:
@@ -1645,13 +1880,15 @@ class ElevenLabsTTSWorker:
                             lp = lh_fut.result()
                             if isinstance(lp, str) and lp and os.path.exists(lp):
                                 os.remove(lp)
+                        else:
+                            lh_fut.cancel()
                     except Exception:
                         pass
-                if self._pending_stream_reqs:
-                    nxt = self._pending_stream_reqs.pop(0)
-                    if nxt.get("_gen") == self._play_gen:
+                    continue
+                if nxt is not None:
+                    if nxt.get("_gen") == cur_play_gen:
                         self._speak_request(nxt)
-                        continue
+                    continue
                 try:
                     req = self.cmd_queue.get(timeout=0.1)
                 except queue.Empty:
@@ -1665,6 +1902,10 @@ class ElevenLabsTTSWorker:
             self.interrupt_evt.set()
             self._clear_lookahead()
             try:
+                self._prefetch_pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            try:
                 self.pcm_player.close()
             except Exception:
                 pass
@@ -1672,10 +1913,6 @@ class ElevenLabsTTSWorker:
             try:
                 if self._client:
                     self._client.close()
-            except Exception:
-                pass
-            try:
-                self._prefetch_pool.shutdown(wait=False)
             except Exception:
                 pass
             shutil.rmtree(self._tmp_dir, ignore_errors=True)

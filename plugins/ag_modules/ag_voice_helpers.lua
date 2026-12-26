@@ -42,19 +42,29 @@ function M.filter_tts_text(text)
   local s = tostring(text)
   s = s:gsub("[^\n]*[Aa]uto%-switched[^\n]*\n?", "")
   s = s:gsub("[^\n]*endpoint degraded[^\n]*\n?", "")
-  s = s:gsub("%*%([^%)]*%)", "")
+  s = s:gsub("%*%([^%)]*%)%*", "")
   s = s:gsub("<details[^>]*>.-</details>", "")
   s = s:gsub("<summary[^>]*>.-</summary>", "")
   s = s:gsub("<details[^>]*>.-$", "")
   s = s:gsub("[^\n]*%[STATUS[^\n]*\n?", "")
   s = s:gsub("[^\n]*[Rr]unning %d+ team agents[^\n]*\n?", "")
-  s = s:gsub("[^\n]*Team Swarm[^\n]*\n?", "")
+  s = s:gsub("[^\n]*^%s*[%*#]*%s*Team Swarm:[^\n]*\n?", "")
+  s = s:gsub("%[LITEXL:[^%]]*%]", "")
+  s = s:gsub("%[LITEXL:[^\n]*$", "")
+  s = s:gsub("%[IMAGE_GEN:[^%]]*%]", "")
+  s = s:gsub("%[AGENT%]%s*", ""):gsub("%[MCP%]%s*", ""):gsub("%[INFO%]%s*", ""):gsub("%[WARNING%]%s*", ""):gsub("%[DIAGNOSTIC%]%s*", "")
   s = s:gsub("%[APPROVE%]", ""):gsub("%[REJECT%]", "")
   s = s:gsub("%[HITL_APPROVAL_REQUIRED%]", "")
+  s = s:gsub("%[START_CODING[^%]]*%]", "")
+  s = s:gsub("%[END_CODING%]", "")
+  s = s:gsub("%[TUTOR_BOARD[^%]]*%][%s%S]-%[/TUTOR_BOARD%]", "")
+  s = s:gsub("%[TUTOR_BOARD[^%]]*%][%s%S]-$", "")
+  s = s:gsub("```[%s%S]-```", " ")
+  s = s:gsub("```[%s%S]-$", " ")
   s = s:gsub("%*%*([^%*]+)%*%*", "%1")
   s = s:gsub("%*([^%*]+)%*", "%1")
   s = s:gsub("`([^`]+)`", "%1")
-  s = s:gsub("^#+%s*", "")
+  s = s:gsub("^#+%s*", ""):gsub("\n#+%s*", "\n")
   return s
 end
 
@@ -132,7 +142,7 @@ function M.get_stall_info(view, now_t)
     end
   end
 
-  local st = view.state and view:state()
+  local st = (view.interview_active and view.interview_tab) or (view.state and view:state())
   if st and st.process and st.status == "running" then
     local last_c = st._last_chunk_at or st._chat_start_time or now
     local idle_c = now - last_c
